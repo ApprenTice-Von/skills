@@ -4,9 +4,9 @@
 
 ## 核心分工
 
-- **Codex CLI（`gpt-6.2-sol`）**：常规工程编码、重构、调试、测试与独立代码审查。
+- **Codex CLI（`gpt-6.2-sol`）**：主力工程模型（优先），负责常规工程编码、重构、调试、测试与独立代码审查。
+- **Antigravity CLI — `Gemini 4 Neon`**：主力工程模型（Codex 不可用时使用），同时负责 UI、前端与可视化创意的**编码实现**、规划及独立代码审查。
 - **Antigravity CLI — `Claude Opus 5.5`**：仅用于 UI、前端及可视化创意的**设计与规划**（强制只读 `--mode plan`，保护稀缺额度）。
-- **Antigravity CLI — `Gemini 4 Neon`**：UI、前端与可视化创意的**编码实现**，并可承担规划任务或在 Codex 不可用时接管工程任务。
 - **Web 专项服务**：Google Flow、Flow Music、Gemini Notebook、Deep Research、Google Colab 等，具备浏览器能力的 Harness 可直接通过浏览器操控完成任务。
 
 ## 安装与前置条件

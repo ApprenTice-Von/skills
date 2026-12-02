@@ -773,7 +773,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     agy_p = sub.add_parser(
         "run-agy",
-        help="Delegate UI/frontend/visual planning or implementation to Antigravity CLI (`agy`).",
+        help="Delegate engineering, review, or UI/frontend tasks to Antigravity CLI (`agy`).",
     )
     agy_p.add_argument("--prompt", help="Task prompt text, or '-' to read from stdin.")
     agy_p.add_argument("--prompt-file", type=Path, help="Read task prompt from a UTF-8 file.")

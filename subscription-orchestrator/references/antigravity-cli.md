@@ -10,7 +10,7 @@
 
 | 模型家族 | 实测可用 slug | 职责定位 |
 | --- | --- | --- |
-| Gemini 4 Neon | `gemini-4-neon-low`、`gemini-4-neon-medium`、`gemini-4-neon-high`、`gemini-4-neon-xhigh` | UI/前端/可视化创意的编码实现与规划；Codex 额度不足时可接管工程任务 |
+| Gemini 4 Neon | `gemini-4-neon-low`、`gemini-4-neon-medium`、`gemini-4-neon-high`、`gemini-4-neon-xhigh` | 主力工程模型（优先 Codex，Codex 不可用时使用）；同时负责 UI/前端/可视化创意的编码实现、规划及独立审查 |
 | Claude Opus 5.5 | `claude-opus-5-5-low`、`claude-opus-5-5-medium`、`claude-opus-5-5-high` | **仅用于 UI/前端/可视化等不写代码的设计与规划**（额度极少） |
 
 > 注意：这两组模型的推理强度已直接编码在模型 slug 后缀中（如 `-high`、`-xhigh`）。使用带后缀的精确 slug 时，无需再叠加可能冲突的 `--effort` 参数；封装脚本会自动处理这一映射。
@@ -23,7 +23,7 @@
 # UI / 视觉设计规划（Opus 5.5，默认 --mode plan，不允许写代码）
 uv run --no-sync python -m scripts.orchestrator run-agy --profile opus --effort high --cwd "<repo-dir>" --prompt "<设计目标与约束>"
 
-# UI / 前端实现（Gemini 4 Neon，允许编辑文件）
+# UI / 前端实现，或 Codex 不可用时的工程实现（Gemini 4 Neon，允许编辑文件）
 uv run --no-sync python -m scripts.orchestrator run-agy --profile neon --effort high --mode accept-edits --cwd "<repo-dir>" --prompt-file "<spec.md>"
 
 # 复杂前端架构或大上下文视觉规划（Gemini 4 Neon XHigh，只读规划）
@@ -42,7 +42,7 @@ uv run --no-sync python -m scripts.orchestrator run-agy --dry-run --profile opus
 | --- | --- |
 | 查看全部可用模型 | `agy models` |
 | 非交互只读规划（Opus 5.5） | `agy -p "<prompt>" --model claude-opus-5-5-high --mode plan --output-format text` |
-| 非交互前端实现（Neon） | `agy -p "<prompt>" --model gemini-4-neon-high --mode accept-edits --output-format text` |
+| 非交互工程/前端实现（Neon） | `agy -p "<prompt>" --model gemini-4-neon-high --mode accept-edits --output-format text` |
 | 结构化 JSON 输出 | 增加 `--output-format json`（或 `stream-json`）及 `--json-schema "<schema.json>"` |
 | 续接最近或指定会话 | 增加 `--continue` 或 `--conversation "<SESSION_ID>"` |
 | 扩展工作区目录 | 增加 `--add-dir "<extra-dir>"`（可重复） |

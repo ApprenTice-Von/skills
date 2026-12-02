@@ -14,7 +14,7 @@ metadata:
 
 | 任务类型 | 首选 Harness / 资源 | 模型与模式 | 说明 |
 | --- | --- | --- | --- |
-| 常规工程编码、重构、调试、单测 | Codex CLI | `gpt-6.2-sol`（写入用 `workspace-write`） | 工程开发主力；已在 Codex 内时直接执行 |
+| 常规工程编码、重构、调试、单测 | Codex CLI（优先）；Antigravity (`agy`) | `gpt-6.2-sol`（写入用 `workspace-write`）；`Gemini 4 Neon`（写入用 `--mode accept-edits`） | 两者均为主力工程模型；优先使用 Codex，不可用时使用 Neon |
 | 独立代码审查 / 交叉验证 | 非主写方 Harness | Codex `exec review`（`gpt-6.2-sol`）或 Antigravity `Neon`（`plan`） | 由未参与编写的一侧执行独立复核 |
 | UI、前端、可视化创意的**设计/规划（不编码）** | Antigravity (`agy`) | `Claude Opus 5.5`（`--mode plan`）或 `Gemini 4 Neon` | Opus 5.5 额度极少，严格只用于不写代码的设计与规划 |
 | UI、前端、可视化创意的**编码实现** | Antigravity (`agy`) | `Gemini 4 Neon`（`--mode accept-edits`） | Opus 5.5 与 Neon 的前端可视化水平均高于 GPT；Neon 亦可兼做规划 |
@@ -23,7 +23,7 @@ metadata:
 
 路由约束：
 
-- **避免无谓调度**：单文件小改、简单只读查询，或当前所处 Harness 本身就是首选路由时，直接在当前 Harness 完成。
+- **避免无谓调度**：单文件小改、简单只读查询，或当前所处 Harness 已是该任务的最高优先级可用路由时，直接在当前 Harness 完成。
 - **严禁递归套娃**：若环境存在 `ORCHESTRATOR_CHILD_HARNESS=1` 或提示词包含 `[Orchestrator Guard]`，不得再调用 `codex`、`agy` 或本 Skill 的 `run-*` 子命令。
 - **思考强度按复杂度选择**：
   - `low` / `medium`：明确小改、常规格式化、简单问答或轻量规划。
@@ -49,7 +49,7 @@ uv run --no-sync python -m scripts.orchestrator probe
 
 ### 2. 调用另一侧 Harness
 
-常规工程编码或代码审查（委托给 Codex `gpt-6.2-sol`）：
+常规工程编码或代码审查（优先委托给 Codex `gpt-6.2-sol`）：
 
 ```powershell
 # 独立代码审查（默认只读、gpt-6.2-sol、high）
@@ -59,13 +59,13 @@ uv run --no-sync python -m scripts.orchestrator run-codex --review --uncommitted
 uv run --no-sync python -m scripts.orchestrator run-codex --sandbox workspace-write --effort high --cwd "<repo-dir>" --prompt "<自包含任务说明>"
 ```
 
-UI/前端规划与实现（委托给 Antigravity `agy`）：
+UI/前端规划与实现，或 Codex 不可用时的工程编码与审查（委托给 Antigravity `agy`）：
 
 ```powershell
 # UI / 视觉设计规划（Opus 5.5，强制 --mode plan，不写代码）
 uv run --no-sync python -m scripts.orchestrator run-agy --profile opus --effort high --cwd "<repo-dir>" --prompt "<设计规划要求>"
 
-# UI / 前端编码实现（Gemini 4 Neon）
+# UI / 前端实现，或 Codex 不可用时的工程实现（Gemini 4 Neon）
 uv run --no-sync python -m scripts.orchestrator run-agy --profile neon --effort high --mode accept-edits --cwd "<repo-dir>" --prompt "<实现要求>"
 ```
 
@@ -96,9 +96,9 @@ uv run --no-sync python -m scripts.orchestrator run-agy --profile neon --effort 
 ## 额度不足与降级规则
 
 - 任一 Harness 返回退出码 `3`、限额报错或探测状态非 `ready` 时，**本轮任务内不再继续调用该 Harness**，不盲目重试。
-- 降级顺序：
+- 切换与降级顺序：
   - `Claude Opus 5.5` 额度不足 → 改用 `Gemini 4 Neon`（`--profile neon --mode plan`）做规划与设计；
-  - Antigravity 整体额度不足 → 前端/设计任务降级回 Codex（在汇报中说明视觉方案可能需人工微调）或提示用户改用对应 Web 入口；
-  - Codex 额度不足 → 工程开发与审查降级回 Antigravity `Gemini 4 Neon`（避免为常规编码消耗 Opus 5.5）。
+  - Antigravity 整体不可用或额度不足 → 前端/设计任务降级回 Codex（在汇报中说明视觉方案可能需人工微调）或提示用户改用对应 Web 入口；
+  - Codex 不可用或额度不足 → 常规工程开发与审查切换至 Antigravity `Gemini 4 Neon`（同为主力工程模型；避免为常规编码消耗 Opus 5.5）。
 - **严禁静默切付费 API**：不得在订阅额度不足时使用 `OPENAI_API_KEY`、`GEMINI_API_KEY` 或 `GOOGLE_API_KEY` 走独立计费接口，也不得未经确认启用额外付费 Credits。
-- 发生降级时，向用户明确说明原因、替代执行方及潜在差异。
+- 发生切换或降级时，向用户明确说明原因、替代执行方及潜在差异。
