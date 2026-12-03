@@ -27,9 +27,28 @@ uv run --no-sync python -m scripts.orchestrator run-codex --review --uncommitted
 uv run --no-sync python -m scripts.orchestrator run-codex --review --base main --cwd "<repo-dir>"
 uv run --no-sync python -m scripts.orchestrator run-codex --review --commit <sha> --cwd "<repo-dir>"
 
+# 命令行图像生成（自动前置 `$imagegen` 并开启 workspace-write）
+uv run --no-sync python -m scripts.orchestrator codex-imagegen --output "out/cover.png" --ref-image "ref/style.png" --size "512x512" --cwd "<dir>" --prompt "<画面描述>"
+
+# 批量任务队列与断点续跑（每条完成即原子保存状态；遇限额退出码 3 立即停住，下次同命令续跑）
+uv run --no-sync python -m scripts.orchestrator run-codex-batch --queue "tasks.jsonl" --cwd "<repo-dir>" --max-tasks 5
+
 # 预览将执行的精确命令（不实际调用）
 uv run --no-sync python -m scripts.orchestrator run-codex --dry-run --sandbox workspace-write --prompt "test"
 ```
+
+### 批量队列格式（`run-codex-batch`）
+
+`--queue` 支持 JSONL（每行一条 JSON 对象）或 JSON（数组或 `{"tasks": [...]}`）。每条任务需提供唯一 `id`，可选 `kind` 为 `exec`（默认）、`review` 或 `imagegen`：
+
+```json
+{"id": "audit-runtime", "kind": "exec", "effort": "xhigh", "output_file": "reports/runtime.md", "prompt": "只读审计 crates/runtime 的并发与边界问题"}
+{"id": "cover-v1", "kind": "imagegen", "output": "out/cover.png", "size": "512x512", "images": ["ref/style.png"], "prompt": "扁平几何风徽章图标"}
+{"id": "review-head", "kind": "review", "uncommitted": true, "effort": "xhigh"}
+```
+
+- 状态文件默认为 `<queue>.state.json`（可用 `--state` 指定）。已标记 `done` 的任务自动跳过，标记 `quota_exhausted` 的任务在下次运行自动重试，标记 `failed` 的任务需显式传 `--retry-failed` 才重试。
+- 可用 `--stop-on-error` 在首个非限额错误处停止，用 `--max-tasks N` 限制单次执行的任务数，用 `--dry-run` 预览完整执行计划而不改动状态。
 
 ## 原始 CLI 命令速查
 

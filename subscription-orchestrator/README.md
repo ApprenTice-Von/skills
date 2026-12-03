@@ -29,9 +29,9 @@ uv run --no-sync python -m scripts.orchestrator probe
 
 ## 安全与计费边界
 
-- `run-codex` 与 `run-agy` 默认剔除子进程中的 `OPENAI_API_KEY`、`GEMINI_API_KEY` 和 `GOOGLE_API_KEY`，避免订阅限额时意外落到按量计费 API。
+- 各委派子命令（`run-codex`、`codex-imagegen`、`run-codex-batch`、`run-agy`）默认剔除子进程中的 `OPENAI_API_KEY`、`GEMINI_API_KEY` 和 `GOOGLE_API_KEY`，避免订阅限额时意外落到按量计费 API。
 - 子进程自动携带 `ORCHESTRATOR_CHILD_HARNESS=1` 与防递归提示词，防止两个 Harness 互相嵌套调用。
-- 检测到额度不足时返回退出码 `3`，Agent 立即停用对应 Harness 并降级。
+- 检测到额度不足时返回退出码 `3`，单次调用立即停用并降级，批量队列则落盘进度并在下个额度窗口续跑。
 
 ## 进一步阅读
 

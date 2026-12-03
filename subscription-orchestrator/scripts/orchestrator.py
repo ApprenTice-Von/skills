@@ -9,12 +9,18 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 ToolName = Literal["codex", "agy"]
+BatchTaskKind = Literal["exec", "review", "imagegen"]
+CodexSandbox = Literal["read-only", "workspace-write", "danger-full-access"]
+CODEX_SANDBOXES: tuple[str, ...] = ("read-only", "workspace-write", "danger-full-access")
+BATCH_TASK_KINDS: tuple[str, ...] = ("exec", "review", "imagegen")
 
 EXIT_OK = 0
 EXIT_EXEC_ERROR = 1
@@ -82,6 +88,31 @@ class ProbeReport:
     agy: HarnessProbe
     billing_risk_env: list[str]
     nested_child_env: bool
+
+
+@dataclass(frozen=True)
+class BatchTask:
+    task_id: str
+    kind: BatchTaskKind = "exec"
+    prompt: str | None = None
+    prompt_file: Path | None = None
+    cwd: Path | None = None
+    sandbox: str | None = None
+    effort: str | None = None
+    model: str | None = None
+    output: Path | None = None
+    output_file: Path | None = None
+    output_schema: Path | None = None
+    images: tuple[Path, ...] = ()
+    size: str | None = None
+    uncommitted: bool = False
+    base: str | None = None
+    commit: str | None = None
+    title: str | None = None
+    ephemeral: bool | None = None
+    skip_git_repo_check: bool | None = None
+    json_output: bool = False
+    timeout: int | None = None
 
 
 def find_executable(
@@ -329,6 +360,68 @@ def build_codex_command(
 
     stdin_payload = decorate_prompt(prompt, include_guard=include_guard)
     return (cmd, stdin_payload)
+
+
+def format_imagegen_prompt(
+    prompt: str,
+    *,
+    output: Path,
+    size: str | None = None,
+    ref_images: Sequence[Path] = (),
+    include_guard: bool = True,
+) -> str:
+    """Format a Codex `$imagegen` prompt with target output path and anti-recursion guard."""
+    cleaned = prompt.strip()
+    if not cleaned:
+        raise OrchestratorError("Image generation prompt must not be empty.", EXIT_USAGE_OR_POLICY)
+    if not cleaned.startswith("$imagegen"):
+        cleaned = f"$imagegen {cleaned}"
+
+    lines = [cleaned, f"Save the generated image to: {output}"]
+    if size and size.strip():
+        lines.append(f"Target size / aspect ratio: {size.strip()}")
+    if ref_images:
+        lines.append("Use the attached reference image(s) to preserve style and consistency.")
+    if include_guard:
+        lines.append("")
+        lines.append(ANTI_RECURSION_GUARD)
+    return "\n".join(lines)
+
+
+def build_codex_imagegen_command(
+    executable: Path,
+    *,
+    prompt: str,
+    output: Path,
+    ref_images: Sequence[Path] = (),
+    size: str | None = None,
+    model: str = DEFAULT_CODEX_MODEL,
+    effort: str = "medium",
+    cwd: Path | None = None,
+    ephemeral: bool = False,
+    skip_git_repo_check: bool = False,
+    include_guard: bool = True,
+) -> tuple[list[str], str | None]:
+    """Construct a Codex CLI `$imagegen` command using `workspace-write`."""
+    formatted_prompt = format_imagegen_prompt(
+        prompt,
+        output=output,
+        size=size,
+        ref_images=ref_images,
+        include_guard=include_guard,
+    )
+    return build_codex_command(
+        executable,
+        prompt=formatted_prompt,
+        model=model,
+        effort=effort,
+        sandbox="workspace-write",
+        cwd=cwd,
+        images=ref_images,
+        ephemeral=ephemeral,
+        skip_git_repo_check=skip_git_repo_check,
+        include_guard=False,
+    )
 
 
 def build_agy_command(
@@ -711,6 +804,519 @@ def _execute_delegated(
     return EXIT_OK
 
 
+def _as_optional_str(value: Any, *, field: str, task_id: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise OrchestratorError(
+            f"Batch task '{task_id}' field '{field}' must be a non-empty string.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    return value
+
+
+def _as_optional_path(value: Any, *, field: str, task_id: str) -> Path | None:
+    raw = _as_optional_str(value, field=field, task_id=task_id)
+    return Path(raw) if raw is not None else None
+
+
+def _as_optional_bool(value: Any, *, field: str, task_id: str) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise OrchestratorError(
+            f"Batch task '{task_id}' field '{field}' must be a boolean.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    return value
+
+
+def _as_optional_int(value: Any, *, field: str, task_id: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise OrchestratorError(
+            f"Batch task '{task_id}' field '{field}' must be a positive integer.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    return value
+
+
+def _parse_batch_task(raw: Any, *, index: int, queue_dir: Path) -> BatchTask:
+    if not isinstance(raw, dict):
+        raise OrchestratorError(
+            f"Batch queue entry #{index} must be a JSON object.", EXIT_USAGE_OR_POLICY
+        )
+
+    raw_id = raw.get("id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise OrchestratorError(
+            f"Batch queue entry #{index} requires a non-empty string 'id'.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    task_id = raw_id.strip()
+
+    raw_kind = raw.get("kind", "exec")
+    if not isinstance(raw_kind, str) or raw_kind not in BATCH_TASK_KINDS:
+        raise OrchestratorError(
+            f"Batch task '{task_id}' field 'kind' must be one of {', '.join(BATCH_TASK_KINDS)}.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    kind: BatchTaskKind = raw_kind  # type: ignore[assignment]
+
+    prompt = _as_optional_str(raw.get("prompt"), field="prompt", task_id=task_id)
+    prompt_file = _as_optional_path(raw.get("prompt_file"), field="prompt_file", task_id=task_id)
+    if prompt is not None and prompt_file is not None:
+        raise OrchestratorError(
+            f"Batch task '{task_id}' cannot specify both 'prompt' and 'prompt_file'.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    if prompt_file is not None and not prompt_file.is_absolute():
+        candidate = queue_dir / prompt_file
+        if candidate.is_file():
+            prompt_file = candidate
+
+    sandbox = _as_optional_str(raw.get("sandbox"), field="sandbox", task_id=task_id)
+    if sandbox is not None and sandbox not in CODEX_SANDBOXES:
+        raise OrchestratorError(
+            f"Batch task '{task_id}' field 'sandbox' must be one of {', '.join(CODEX_SANDBOXES)}.",
+            EXIT_USAGE_OR_POLICY,
+        )
+
+    effort = _as_optional_str(raw.get("effort"), field="effort", task_id=task_id)
+    if effort is not None and effort not in CODEX_EFFORTS:
+        raise OrchestratorError(
+            f"Batch task '{task_id}' field 'effort' must be one of {', '.join(CODEX_EFFORTS)}.",
+            EXIT_USAGE_OR_POLICY,
+        )
+
+    raw_images = raw.get("images")
+    if raw_images is None:
+        raw_images = raw.get("ref_images")
+    images: list[Path] = []
+    if raw_images is not None:
+        if not isinstance(raw_images, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_images
+        ):
+            raise OrchestratorError(
+                f"Batch task '{task_id}' field 'images' must be a list of non-empty paths.",
+                EXIT_USAGE_OR_POLICY,
+            )
+        images = [Path(item) for item in raw_images]
+
+    output = _as_optional_path(raw.get("output"), field="output", task_id=task_id)
+    output_file = _as_optional_path(raw.get("output_file"), field="output_file", task_id=task_id)
+    if kind == "imagegen" and output is None:
+        raise OrchestratorError(
+            f"Batch imagegen task '{task_id}' requires 'output' target path.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    if kind in {"exec", "imagegen"} and prompt is None and prompt_file is None:
+        raise OrchestratorError(
+            f"Batch {kind} task '{task_id}' requires 'prompt' or 'prompt_file'.",
+            EXIT_USAGE_OR_POLICY,
+        )
+
+    uncommitted = _as_optional_bool(raw.get("uncommitted"), field="uncommitted", task_id=task_id)
+    json_output = _as_optional_bool(raw.get("json"), field="json", task_id=task_id)
+
+    return BatchTask(
+        task_id=task_id,
+        kind=kind,
+        prompt=prompt,
+        prompt_file=prompt_file,
+        cwd=_as_optional_path(raw.get("cwd"), field="cwd", task_id=task_id),
+        sandbox=sandbox,
+        effort=effort,
+        model=_as_optional_str(raw.get("model"), field="model", task_id=task_id),
+        output=output,
+        output_file=output_file,
+        output_schema=_as_optional_path(
+            raw.get("output_schema"), field="output_schema", task_id=task_id
+        ),
+        images=tuple(images),
+        size=_as_optional_str(raw.get("size"), field="size", task_id=task_id),
+        uncommitted=bool(uncommitted),
+        base=_as_optional_str(raw.get("base"), field="base", task_id=task_id),
+        commit=_as_optional_str(raw.get("commit"), field="commit", task_id=task_id),
+        title=_as_optional_str(raw.get("title"), field="title", task_id=task_id),
+        ephemeral=_as_optional_bool(raw.get("ephemeral"), field="ephemeral", task_id=task_id),
+        skip_git_repo_check=_as_optional_bool(
+            raw.get("skip_git_repo_check"), field="skip_git_repo_check", task_id=task_id
+        ),
+        json_output=bool(json_output),
+        timeout=_as_optional_int(raw.get("timeout"), field="timeout", task_id=task_id),
+    )
+
+
+def load_batch_queue(queue_path: Path) -> list[BatchTask]:
+    """Load a Codex batch queue from JSON (array or `{\"tasks\": [...]}`) or JSONL."""
+    try:
+        raw_text = queue_path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise OrchestratorError(
+            f"Failed to read batch queue '{queue_path}': {exc}", EXIT_USAGE_OR_POLICY
+        ) from exc
+
+    stripped = raw_text.strip()
+    if not stripped:
+        raise OrchestratorError(f"Batch queue '{queue_path}' is empty.", EXIT_USAGE_OR_POLICY)
+
+    raw_items: list[Any]
+    if queue_path.suffix.lower() == ".jsonl":
+        raw_items = []
+        for lineno, line in enumerate(raw_text.splitlines(), start=1):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                raw_items.append(json.loads(text))
+            except json.JSONDecodeError as exc:
+                raise OrchestratorError(
+                    f"Invalid JSON on line {lineno} of '{queue_path}': {exc}",
+                    EXIT_USAGE_OR_POLICY,
+                ) from exc
+    else:
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            raw_items = []
+            for lineno, line in enumerate(raw_text.splitlines(), start=1):
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    raw_items.append(json.loads(text))
+                except json.JSONDecodeError as exc:
+                    raise OrchestratorError(
+                        f"Invalid JSON on line {lineno} of '{queue_path}': {exc}",
+                        EXIT_USAGE_OR_POLICY,
+                    ) from exc
+        else:
+            if isinstance(parsed, list):
+                raw_items = parsed
+            elif isinstance(parsed, dict) and isinstance(parsed.get("tasks"), list):
+                raw_items = parsed["tasks"]
+            else:
+                raise OrchestratorError(
+                    f"Batch queue '{queue_path}' must be a JSON array, "
+                    '`{"tasks": [...]}` object, or JSONL.',
+                    EXIT_USAGE_OR_POLICY,
+                )
+
+    tasks: list[BatchTask] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(raw_items, start=1):
+        task = _parse_batch_task(entry, index=idx, queue_dir=queue_path.parent)
+        if task.task_id in seen_ids:
+            raise OrchestratorError(
+                f"Duplicate task id '{task.task_id}' in batch queue '{queue_path}'.",
+                EXIT_USAGE_OR_POLICY,
+            )
+        seen_ids.add(task.task_id)
+        tasks.append(task)
+    return tasks
+
+
+def load_batch_state(state_path: Path, *, queue_path: Path) -> dict[str, Any]:
+    """Load an existing batch checkpoint state or initialize an empty one."""
+    if not state_path.is_file():
+        return {"queue": str(queue_path), "updated_at": None, "tasks": {}}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise OrchestratorError(
+            f"Failed to read batch state '{state_path}': {exc}", EXIT_USAGE_OR_POLICY
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("tasks"), dict):
+        raise OrchestratorError(
+            f"Batch state '{state_path}' has invalid structure; expected an object with 'tasks'.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    return data
+
+
+def save_batch_state(state_path: Path, state: Mapping[str, Any]) -> None:
+    """Atomically write batch checkpoint state to disk."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=state_path.parent,
+            prefix=f".{state_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_path, state_path)
+    except OSError as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise OrchestratorError(
+            f"Failed to save batch state '{state_path}': {exc}", EXIT_EXEC_ERROR
+        ) from exc
+
+
+def _resolve_batch_task_command(
+    exe: Path,
+    task: BatchTask,
+    *,
+    default_model: str,
+    default_effort: str,
+    default_sandbox: str,
+    default_cwd: Path | None,
+    default_ephemeral: bool,
+    default_skip_git_repo_check: bool,
+    include_guard: bool,
+) -> tuple[list[str], str | None, Path | None]:
+    model = task.model or default_model
+    cwd = task.cwd if task.cwd is not None else default_cwd
+    ephemeral = default_ephemeral if task.ephemeral is None else task.ephemeral
+    skip_git = (
+        default_skip_git_repo_check
+        if task.skip_git_repo_check is None
+        else task.skip_git_repo_check
+    )
+
+    if task.kind == "imagegen":
+        prompt = _read_prompt(task.prompt, task.prompt_file, required=True)
+        assert prompt is not None
+        assert task.output is not None
+        effort = task.effort or "medium"
+        cmd, stdin_payload = build_codex_imagegen_command(
+            exe,
+            prompt=prompt,
+            output=task.output,
+            ref_images=task.images,
+            size=task.size,
+            model=model,
+            effort=effort,
+            cwd=cwd,
+            ephemeral=ephemeral,
+            skip_git_repo_check=skip_git,
+            include_guard=include_guard,
+        )
+        return (cmd, stdin_payload, None)
+
+    effort = task.effort or default_effort
+    if task.kind == "review":
+        prompt = _read_prompt(task.prompt, task.prompt_file, required=False)
+        cmd, stdin_payload = build_codex_command(
+            exe,
+            prompt=prompt,
+            model=model,
+            effort=effort,
+            review=True,
+            uncommitted=task.uncommitted,
+            base=task.base,
+            commit=task.commit,
+            title=task.title,
+            output_file=task.output_file,
+            output_schema=task.output_schema,
+            ephemeral=ephemeral,
+            skip_git_repo_check=skip_git,
+            json_output=task.json_output,
+            include_guard=include_guard,
+        )
+        return (cmd, stdin_payload, cwd)
+
+    prompt = _read_prompt(task.prompt, task.prompt_file, required=True)
+    cmd, stdin_payload = build_codex_command(
+        exe,
+        prompt=prompt,
+        model=model,
+        effort=effort,
+        sandbox=task.sandbox or default_sandbox,
+        cwd=cwd,
+        images=task.images,
+        output_file=task.output_file,
+        output_schema=task.output_schema,
+        ephemeral=ephemeral,
+        skip_git_repo_check=skip_git,
+        json_output=task.json_output,
+        include_guard=include_guard,
+    )
+    return (cmd, stdin_payload, None)
+
+
+def run_codex_batch(
+    exe: Path,
+    *,
+    queue_path: Path,
+    state_path: Path,
+    default_model: str = DEFAULT_CODEX_MODEL,
+    default_effort: str = "high",
+    default_sandbox: str = "read-only",
+    default_cwd: Path | None = None,
+    default_ephemeral: bool = True,
+    default_skip_git_repo_check: bool = False,
+    default_timeout: int | None = None,
+    retry_failed: bool = False,
+    stop_on_error: bool = False,
+    max_tasks: int | None = None,
+    include_guard: bool = True,
+    dry_run: bool = False,
+    executor: Callable[..., int] | None = None,
+) -> int:
+    """Execute a resumable sequential Codex batch queue with quota-aware checkpointing."""
+    if max_tasks is not None and max_tasks <= 0:
+        raise OrchestratorError("--max-tasks must be a positive integer.", EXIT_USAGE_OR_POLICY)
+
+    tasks = load_batch_queue(queue_path)
+    state = load_batch_state(state_path, queue_path=queue_path)
+    task_records: dict[str, Any] = state["tasks"]
+
+    skipped_done = 0
+    skipped_failed = 0
+    eligible: list[BatchTask] = []
+    for task in tasks:
+        existing = task_records.get(task.task_id)
+        existing_status = existing.get("status") if isinstance(existing, dict) else None
+        if existing_status == "done":
+            skipped_done += 1
+            continue
+        if existing_status == "failed" and not retry_failed:
+            skipped_failed += 1
+            continue
+        eligible.append(task)
+
+    selected = eligible[:max_tasks] if max_tasks is not None else eligible
+    deferred_count = len(eligible) - len(selected)
+
+    resolved: list[tuple[BatchTask, list[str], str | None, Path | None]] = []
+    for task in selected:
+        cmd, stdin_payload, proc_cwd = _resolve_batch_task_command(
+            exe,
+            task,
+            default_model=default_model,
+            default_effort=default_effort,
+            default_sandbox=default_sandbox,
+            default_cwd=default_cwd,
+            default_ephemeral=default_ephemeral,
+            default_skip_git_repo_check=default_skip_git_repo_check,
+            include_guard=include_guard,
+        )
+        resolved.append((task, cmd, stdin_payload, proc_cwd))
+
+    if dry_run:
+        plan = {
+            "queue": str(queue_path),
+            "state": str(state_path),
+            "total_tasks": len(tasks),
+            "skipped_done": skipped_done,
+            "skipped_failed": skipped_failed,
+            "deferred": deferred_count,
+            "planned_tasks": [
+                {
+                    "id": task.task_id,
+                    "kind": task.kind,
+                    "cwd": str(proc_cwd) if proc_cwd else None,
+                    "command": cmd,
+                    "stdin_bytes": len(stdin_payload.encode("utf-8")) if stdin_payload else 0,
+                }
+                for task, cmd, stdin_payload, proc_cwd in resolved
+            ],
+        }
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return EXIT_OK
+
+    if os.environ.get("ORCHESTRATOR_CHILD_HARNESS") == "1":
+        raise OrchestratorError(
+            "Blocked recursive harness call: ORCHESTRATOR_CHILD_HARNESS=1 is already set.",
+            EXIT_USAGE_OR_POLICY,
+        )
+
+    child_env = build_child_env(os.environ, strip_keys=("OPENAI_API_KEY",))
+    run_fn = _execute_delegated if executor is None else executor
+
+    completed_done = 0
+    completed_failed = 0
+    quota_stopped = False
+
+    for idx, (task, cmd, stdin_payload, proc_cwd) in enumerate(resolved, start=1):
+        print(
+            f"[batch {idx}/{len(resolved)}] running id={task.task_id} kind={task.kind}",
+            file=sys.stderr,
+        )
+        timeout = task.timeout if task.timeout is not None else default_timeout
+        rc = run_fn(
+            "codex",
+            cmd,
+            stdin_payload=stdin_payload,
+            cwd=proc_cwd,
+            child_env=child_env,
+            timeout=timeout,
+            dry_run=False,
+        )
+        now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        if rc == EXIT_OK:
+            status = "done"
+            completed_done += 1
+        elif rc == EXIT_QUOTA_EXHAUSTED:
+            status = "quota_exhausted"
+            quota_stopped = True
+        else:
+            status = "failed"
+            completed_failed += 1
+
+        record: dict[str, Any] = {
+            "status": status,
+            "exit_code": rc,
+            "kind": task.kind,
+            "finished_at": now,
+        }
+        if task.output is not None:
+            record["output"] = str(task.output)
+        if task.output_file is not None:
+            record["output_file"] = str(task.output_file)
+
+        task_records[task.task_id] = record
+        state["queue"] = str(queue_path)
+        state["updated_at"] = now
+        save_batch_state(state_path, state)
+
+        print(
+            f"[batch {idx}/{len(resolved)}] id={task.task_id} status={status} exit_code={rc}",
+            file=sys.stderr,
+        )
+
+        if quota_stopped:
+            remaining = len(resolved) - idx + 1 + deferred_count
+            print(
+                f"[batch] paused on QUOTA_EXHAUSTED: done={completed_done} "
+                f"failed={completed_failed} skipped_done={skipped_done} "
+                f"skipped_failed={skipped_failed} remaining={remaining} state={state_path}",
+                file=sys.stderr,
+            )
+            return EXIT_QUOTA_EXHAUSTED
+
+        if rc != EXIT_OK and stop_on_error:
+            remaining = len(resolved) - idx + deferred_count
+            print(
+                f"[batch] stopped on error: done={completed_done} "
+                f"failed={completed_failed} skipped_done={skipped_done} "
+                f"skipped_failed={skipped_failed} remaining={remaining} state={state_path}",
+                file=sys.stderr,
+            )
+            return EXIT_EXEC_ERROR
+
+    print(
+        f"[batch] finished: done={completed_done} failed={completed_failed} "
+        f"skipped_done={skipped_done} skipped_failed={skipped_failed} "
+        f"deferred={deferred_count} state={state_path}",
+        file=sys.stderr,
+    )
+    return EXIT_EXEC_ERROR if completed_failed > 0 else EXIT_OK
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m scripts.orchestrator",
@@ -770,6 +1376,106 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-guard", action="store_true", help="Omit anti-recursion prompt guard."
     )
     codex_p.add_argument("--dry-run", action="store_true", help="Print resolved command only.")
+
+    img_p = sub.add_parser(
+        "codex-imagegen",
+        help="Generate or edit local image files via Codex built-in `$imagegen` skill.",
+    )
+    img_p.add_argument("--prompt", help="Image description text, or '-' to read from stdin.")
+    img_p.add_argument("--prompt-file", type=Path, help="Read image prompt from a UTF-8 file.")
+    img_p.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        required=True,
+        help="Target output image path (e.g. out/cover.png).",
+    )
+    img_p.add_argument(
+        "-i",
+        "--ref-image",
+        type=Path,
+        action="append",
+        default=[],
+        help="Attach reference image(s) for style consistency or editing.",
+    )
+    img_p.add_argument("--size", help="Optional target size or aspect hint (e.g. 512x512, 16:9).")
+    img_p.add_argument("--model", default=DEFAULT_CODEX_MODEL, help="Codex model slug.")
+    img_p.add_argument(
+        "--effort",
+        choices=CODEX_EFFORTS,
+        default="medium",
+        help="Reasoning effort (default: medium).",
+    )
+    img_p.add_argument("--cwd", type=Path, help="Working directory for the delegated task.")
+    img_p.add_argument("--ephemeral", action="store_true", help="Do not persist session.")
+    img_p.add_argument(
+        "--skip-git-repo-check",
+        action="store_true",
+        help="Allow running outside a Git repository.",
+    )
+    img_p.add_argument("--timeout", type=int, help="Optional timeout in seconds.")
+    img_p.add_argument("--no-guard", action="store_true", help="Omit anti-recursion prompt guard.")
+    img_p.add_argument("--dry-run", action="store_true", help="Print resolved command only.")
+
+    batch_p = sub.add_parser(
+        "run-codex-batch",
+        help="Run a resumable sequential Codex batch queue (JSON/JSONL) with quota checkpointing.",
+    )
+    batch_p.add_argument(
+        "--queue",
+        type=Path,
+        required=True,
+        help='Path to JSON array / {"tasks": [...]} or JSONL task queue file.',
+    )
+    batch_p.add_argument(
+        "--state",
+        type=Path,
+        help="Checkpoint state file path (defaults to '<queue>.state.json').",
+    )
+    batch_p.add_argument("--model", default=DEFAULT_CODEX_MODEL, help="Default Codex model slug.")
+    batch_p.add_argument(
+        "--effort",
+        choices=CODEX_EFFORTS,
+        default="high",
+        help="Default reasoning effort for exec/review tasks (default: high).",
+    )
+    batch_p.add_argument(
+        "--sandbox",
+        choices=CODEX_SANDBOXES,
+        default="read-only",
+        help="Default sandbox mode for exec tasks (default: read-only).",
+    )
+    batch_p.add_argument("--cwd", type=Path, help="Default working directory for tasks.")
+    batch_p.add_argument(
+        "--persist-sessions",
+        action="store_true",
+        help="Keep Codex session files instead of passing --ephemeral by default.",
+    )
+    batch_p.add_argument(
+        "--skip-git-repo-check",
+        action="store_true",
+        help="Default --skip-git-repo-check for tasks outside a Git repo.",
+    )
+    batch_p.add_argument("--timeout", type=int, help="Default per-task timeout in seconds.")
+    batch_p.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Retry tasks previously marked as failed in the state file.",
+    )
+    batch_p.add_argument(
+        "--stop-on-error",
+        action="store_true",
+        help="Stop immediately on the first non-quota task error.",
+    )
+    batch_p.add_argument(
+        "--max-tasks",
+        type=int,
+        help="Maximum number of eligible tasks to execute in this invocation.",
+    )
+    batch_p.add_argument(
+        "--no-guard", action="store_true", help="Omit anti-recursion prompt guard."
+    )
+    batch_p.add_argument("--dry-run", action="store_true", help="Print resolved batch plan only.")
 
     agy_p = sub.add_parser(
         "run-agy",
@@ -882,6 +1588,69 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cwd=args.cwd if args.review else None,
                 child_env=child_env,
                 timeout=args.timeout,
+                dry_run=args.dry_run,
+            )
+
+        if args.command == "codex-imagegen":
+            exe = find_executable("codex")
+            if exe is None:
+                raise OrchestratorError(
+                    "Codex CLI not found. Install Codex CLI or check PATH before delegating.",
+                    EXIT_USAGE_OR_POLICY,
+                )
+            prompt = _read_prompt(args.prompt, args.prompt_file, required=True)
+            assert prompt is not None
+            cmd, stdin_payload = build_codex_imagegen_command(
+                exe,
+                prompt=prompt,
+                output=args.output,
+                ref_images=args.ref_image,
+                size=args.size,
+                model=args.model,
+                effort=args.effort,
+                cwd=args.cwd,
+                ephemeral=args.ephemeral,
+                skip_git_repo_check=args.skip_git_repo_check,
+                include_guard=not args.no_guard,
+            )
+            child_env = build_child_env(os.environ, strip_keys=("OPENAI_API_KEY",))
+            return _execute_delegated(
+                "codex",
+                cmd,
+                stdin_payload=stdin_payload,
+                cwd=None,
+                child_env=child_env,
+                timeout=args.timeout,
+                dry_run=args.dry_run,
+            )
+
+        if args.command == "run-codex-batch":
+            exe = find_executable("codex")
+            if exe is None:
+                raise OrchestratorError(
+                    "Codex CLI not found. Install Codex CLI or check PATH before delegating.",
+                    EXIT_USAGE_OR_POLICY,
+                )
+            state_path = (
+                args.state
+                if args.state is not None
+                else args.queue.with_name(f"{args.queue.name}.state.json")
+            )
+            return run_codex_batch(
+                exe,
+                queue_path=args.queue,
+                state_path=state_path,
+                default_model=args.model,
+                default_effort=args.effort,
+                default_sandbox=args.sandbox,
+                default_cwd=args.cwd,
+                default_ephemeral=not args.persist_sessions,
+                default_skip_git_repo_check=args.skip_git_repo_check,
+                default_timeout=args.timeout,
+                retry_failed=args.retry_failed,
+                stop_on_error=args.stop_on_error,
+                max_tasks=args.max_tasks,
+                include_guard=not args.no_guard,
                 dry_run=args.dry_run,
             )
 

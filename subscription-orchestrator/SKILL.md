@@ -57,6 +57,12 @@ uv run --no-sync python -m scripts.orchestrator run-codex --review --uncommitted
 
 # 工程实现（显式开启 workspace-write）
 uv run --no-sync python -m scripts.orchestrator run-codex --sandbox workspace-write --effort high --cwd "<repo-dir>" --prompt "<自包含任务说明>"
+
+# 命令行图像生成或参考图衍生（自动开启 workspace-write 并注入 $imagegen）
+uv run --no-sync python -m scripts.orchestrator codex-imagegen --output "<out.png>" --ref-image "<ref.png>" --size "512x512" --cwd "<dir>" --prompt "<画面描述>"
+
+# 可断点续跑的批量任务队列（支持 exec / review / imagegen，遇限额退出码 3 自动落盘暂停）
+uv run --no-sync python -m scripts.orchestrator run-codex-batch --queue "<tasks.jsonl>" --state "<tasks.state.json>" --cwd "<repo-dir>"
 ```
 
 UI/前端规划与实现，或 Codex 不可用时的工程编码与审查（委托给 Antigravity `agy`）：

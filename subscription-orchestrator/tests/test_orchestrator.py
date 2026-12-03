@@ -321,3 +321,220 @@ def test_main_blocks_recursive_call_and_reports_quota_exit_code(
     monkeypatch.setattr(subprocess, "run", fake_run)
     rc_quota = orch.main(["run-agy", "--profile", "neon", "--prompt", "implement UI"])
     assert rc_quota == orch.EXIT_QUOTA_EXHAUSTED
+
+
+def test_build_codex_imagegen_command_puts_skill_first_and_enables_write(tmp_path: Path) -> None:
+    exe = tmp_path / "codex.exe"
+    ref = tmp_path / "ref.png"
+    out = tmp_path / "out" / "cover.png"
+
+    cmd, stdin_payload = orch.build_codex_imagegen_command(
+        exe,
+        prompt="Anime style mascot holding a compass",
+        output=out,
+        ref_images=[ref],
+        size="512x512",
+        cwd=tmp_path,
+        ephemeral=True,
+    )
+    assert "-s" in cmd and cmd[cmd.index("-s") + 1] == "workspace-write"
+    assert "-i" in cmd and cmd[cmd.index("-i") + 1] == str(ref)
+    assert "--ephemeral" in cmd
+    assert stdin_payload is not None
+    assert stdin_payload.startswith("$imagegen Anime style mascot holding a compass")
+    assert str(out) in stdin_payload
+    assert "512x512" in stdin_payload
+    assert "[Orchestrator Guard]" in stdin_payload
+
+
+def test_load_batch_queue_supports_jsonl_and_validates_entries(tmp_path: Path) -> None:
+    queue_file = tmp_path / "tasks.jsonl"
+    prompt_file = tmp_path / "p1.txt"
+    prompt_file.write_text("Summarize module responsibilities", encoding="utf-8")
+    queue_file.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "t1", "prompt_file": "p1.txt", "effort": "xhigh"}),
+                "",
+                json.dumps(
+                    {
+                        "id": "t2",
+                        "kind": "imagegen",
+                        "prompt": "Minimalist icon",
+                        "output": "icons/app.png",
+                        "size": "512x512",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    tasks = orch.load_batch_queue(queue_file)
+    assert [t.task_id for t in tasks] == ["t1", "t2"]
+    assert tasks[0].prompt_file == prompt_file
+    assert tasks[0].effort == "xhigh"
+    assert tasks[1].kind == "imagegen"
+    assert tasks[1].output == Path("icons/app.png")
+
+    bad_dup = tmp_path / "dup.json"
+    bad_dup.write_text(
+        json.dumps([{"id": "x", "prompt": "a"}, {"id": "x", "prompt": "b"}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(orch.OrchestratorError) as exc_dup:
+        orch.load_batch_queue(bad_dup)
+    assert exc_dup.value.exit_code == orch.EXIT_USAGE_OR_POLICY
+
+    bad_img = tmp_path / "bad_img.json"
+    bad_img.write_text(
+        json.dumps({"tasks": [{"id": "img1", "kind": "imagegen", "prompt": "no output"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(orch.OrchestratorError) as exc_img:
+        orch.load_batch_queue(bad_img)
+    assert exc_img.value.exit_code == orch.EXIT_USAGE_OR_POLICY
+
+
+def test_run_codex_batch_pauses_on_quota_and_resumes_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ORCHESTRATOR_CHILD_HARNESS", raising=False)
+    exe = tmp_path / "codex.exe"
+    exe.write_bytes(b"")
+    queue_file = tmp_path / "queue.jsonl"
+    state_file = tmp_path / "queue.state.json"
+    queue_file.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "task-1", "prompt": "Check module A"}),
+                json.dumps(
+                    {
+                        "id": "task-2",
+                        "kind": "imagegen",
+                        "prompt": "Cover art",
+                        "output": str(tmp_path / "cover.png"),
+                    }
+                ),
+                json.dumps({"id": "task-3", "kind": "review", "uncommitted": True}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Dry-run does not create state file
+    rc_dry = orch.run_codex_batch(exe, queue_path=queue_file, state_path=state_file, dry_run=True)
+    assert rc_dry == orch.EXIT_OK
+    assert not state_file.exists()
+
+    # First run: task-1 succeeds, task-2 hits quota -> stops immediately with exit code 3
+    run1_calls: list[list[str]] = []
+
+    def exec_run1(_label: str, cmd: list[str], **_kwargs: object) -> int:
+        run1_calls.append(cmd)
+        if len(run1_calls) == 1:
+            return orch.EXIT_OK
+        return orch.EXIT_QUOTA_EXHAUSTED
+
+    rc_first = orch.run_codex_batch(
+        exe, queue_path=queue_file, state_path=state_file, executor=exec_run1
+    )
+    assert rc_first == orch.EXIT_QUOTA_EXHAUSTED
+    assert len(run1_calls) == 2
+
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["tasks"]["task-1"]["status"] == "done"
+    assert saved["tasks"]["task-2"]["status"] == "quota_exhausted"
+    assert "task-3" not in saved["tasks"]
+
+    # Second run: skips task-1, retries task-2, runs task-3 -> completes with exit code 0
+    run2_calls: list[list[str]] = []
+
+    def exec_run2(_label: str, cmd: list[str], **_kwargs: object) -> int:
+        run2_calls.append(cmd)
+        return orch.EXIT_OK
+
+    rc_second = orch.run_codex_batch(
+        exe, queue_path=queue_file, state_path=state_file, executor=exec_run2
+    )
+    assert rc_second == orch.EXIT_OK
+    assert len(run2_calls) == 2
+    assert "review" in run2_calls[1]
+
+    saved_after = json.loads(state_file.read_text(encoding="utf-8"))
+    assert all(
+        saved_after["tasks"][tid]["status"] == "done" for tid in ("task-1", "task-2", "task-3")
+    )
+
+
+def test_run_codex_batch_retry_failed_and_main_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_codex = tmp_path / "codex.exe"
+    fake_codex.write_bytes(b"")
+    monkeypatch.setenv("ORCHESTRATOR_CODEX_BIN", str(fake_codex))
+    monkeypatch.delenv("ORCHESTRATOR_CHILD_HARNESS", raising=False)
+
+    # codex-imagegen CLI dry-run
+    rc_img_dry = orch.main(
+        [
+            "codex-imagegen",
+            "--prompt",
+            "Flat geometric emblem",
+            "--output",
+            str(tmp_path / "emblem.png"),
+            "--size",
+            "512x512",
+            "--dry-run",
+        ]
+    )
+    assert rc_img_dry == orch.EXIT_OK
+
+    # Failure checkpointing + retry_failed behavior
+    queue_file = tmp_path / "jobs.json"
+    state_file = tmp_path / "jobs.state.json"
+    queue_file.write_text(
+        json.dumps([{"id": "j1", "prompt": "fail once"}, {"id": "j2", "prompt": "succeed"}]),
+        encoding="utf-8",
+    )
+
+    attempts: list[int] = []
+
+    def fail_first(_label: str, _cmd: list[str], **_kwargs: object) -> int:
+        attempts.append(1)
+        return orch.EXIT_EXEC_ERROR if len(attempts) == 1 else orch.EXIT_OK
+
+    rc_fail = orch.run_codex_batch(
+        fake_codex, queue_path=queue_file, state_path=state_file, executor=fail_first
+    )
+    assert rc_fail == orch.EXIT_EXEC_ERROR
+    assert len(attempts) == 2
+
+    # Without retry_failed: nothing eligible runs
+    retry_calls: list[int] = []
+
+    def count_calls(_label: str, _cmd: list[str], **_kwargs: object) -> int:
+        retry_calls.append(1)
+        return orch.EXIT_OK
+
+    rc_skip = orch.run_codex_batch(
+        fake_codex, queue_path=queue_file, state_path=state_file, executor=count_calls
+    )
+    assert rc_skip == orch.EXIT_OK
+    assert retry_calls == []
+
+    # With retry_failed: retries j1 and marks it done
+    rc_retry = orch.run_codex_batch(
+        fake_codex,
+        queue_path=queue_file,
+        state_path=state_file,
+        retry_failed=True,
+        executor=count_calls,
+    )
+    assert rc_retry == orch.EXIT_OK
+    assert retry_calls == [1]
+    assert json.loads(state_file.read_text(encoding="utf-8"))["tasks"]["j1"]["status"] == "done"
