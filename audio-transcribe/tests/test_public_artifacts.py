@@ -629,10 +629,10 @@ def test_publication_failure_preserves_previous_files(
     caplog.set_level(logging.INFO, logger=get_logger("scripts.artifacts").name)
     if phase == "validation":
 
-        def validate(path):
+        def validate(path, *, manifest=None):
             if path.parent.name.startswith(".publication-"):
                 raise ResultValidationError("candidate rejected")
-            return load_result(path)
+            return load_result(path, manifest=manifest)
 
         monkeypatch.setattr("scripts.artifacts.load_result", validate)
     else:

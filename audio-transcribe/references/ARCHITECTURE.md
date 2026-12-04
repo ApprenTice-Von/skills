@@ -76,7 +76,7 @@ plan 是 chunk 布局的唯一权威，`plan_id` 绑定 source、请求、执行
 
 ## 公共 contract 与发布
 
-`audio-transcribe-contract` 0.4.0 接受公共 schema 4。两个公共文件可保持字节和相对路径一起移动，不依赖模型、原音频或 workspace。旧 schema 不自动迁移、不删除；需要新格式时重新运行生产入口。
+`audio-transcribe-contract` 0.4.1 接受公共 schema 4。两个公共文件可保持字节和相对路径一起移动，不依赖模型、原音频或 workspace。旧 schema 不自动迁移、不删除；需要新格式时重新运行生产入口。
 
 manifest 包含音频身份、resolved request、正文相对路径及 SHA-256；正文包含一致的身份、Provider、语言、duration、`segments` 与 `items`。消费者必需字段严格验证；六类来源配置为有限 JSON 对象并参与 canonical digest，loader 不解释生产端模型、batch、worker 或切片策略。生产端负责实际配置合法性。
 

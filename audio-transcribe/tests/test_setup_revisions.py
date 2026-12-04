@@ -27,7 +27,7 @@ def test_dependency_profiles_and_sources_are_explicit_and_mutually_exclusive() -
     uv = config["tool"]["uv"]
     assert uv["sources"]["audio-transcribe-contract"] == {
         "git": "https://github.com/Apprentice-Geo/skills.git",
-        "tag": "audio-transcribe-contract-v0.4.0",
+        "tag": "audio-transcribe-contract-v0.4.1",
         "subdirectory": "audio-transcribe/packages/audio-transcribe-contract",
     }
     assert uv["sources"]["torch"] == [

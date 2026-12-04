@@ -4,8 +4,8 @@ requires-python = "==3.12.*"
 
 [[package]]
 name = "audio-transcribe-contract"
-version = "0.4.0"
-source = { git = "https://github.com/Apprentice-Geo/skills.git?subdirectory=audio-transcribe%2Fpackages%2Faudio-transcribe-contract&tag=audio-transcribe-contract-v0.4.0#b3252fa9e34e03792647d8ac8c4d642b699c1e2b" }
+version = "0.4.1"
+source = { git = "https://github.com/Apprentice-Geo/skills.git?subdirectory=audio-transcribe%2Fpackages%2Faudio-transcribe-contract&tag=audio-transcribe-contract-v0.4.1#5bd03392ffe6e93247c2b284d518227a58f2c2e5" }
 
 [[package]]
 name = "colorama"
@@ -133,7 +133,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "audio-transcribe-contract", git = "https://github.com/Apprentice-Geo/skills.git?subdirectory=audio-transcribe%2Fpackages%2Faudio-transcribe-contract&tag=audio-transcribe-contract-v0.4.0" },
+    { name = "audio-transcribe-contract", git = "https://github.com/Apprentice-Geo/skills.git?subdirectory=audio-transcribe%2Fpackages%2Faudio-transcribe-contract&tag=audio-transcribe-contract-v0.4.1" },
     { name = "packaging", specifier = ">=24" },
 ]
 

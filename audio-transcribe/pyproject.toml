@@ -3,7 +3,7 @@ name = "audio-transcribe"
 version = "0.2.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "audio-transcribe-contract==0.4.0",
+    "audio-transcribe-contract==0.4.1",
     "faster-whisper==1.2.1",
     "ffmpeg-binaries-compat",
     "numpy",
@@ -64,7 +64,7 @@ url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
 [tool.uv.sources]
-audio-transcribe-contract = { git = "https://github.com/Apprentice-Geo/skills.git", tag = "audio-transcribe-contract-v0.4.0", subdirectory = "audio-transcribe/packages/audio-transcribe-contract" }
+audio-transcribe-contract = { git = "https://github.com/Apprentice-Geo/skills.git", tag = "audio-transcribe-contract-v0.4.1", subdirectory = "audio-transcribe/packages/audio-transcribe-contract" }
 torch = [
     { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-cu126", extra = "qwen3-asr" },

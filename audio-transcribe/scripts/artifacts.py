@@ -6,7 +6,7 @@ import math
 import os
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator, cast
+from typing import Any, Generator
 
 from audio_transcribe_contract import (
     PUBLIC_SCHEMA_VERSION,
@@ -15,9 +15,6 @@ from audio_transcribe_contract import (
     TranscriptionResult,
     load_manifest,
     load_result,
-)
-from audio_transcribe_contract import (
-    _loader as contract_loader,
 )
 
 from scripts.asr.alignment import (
@@ -111,10 +108,7 @@ def load_verified_result(
     manifest: ResultManifest,
 ) -> TranscriptionResult:
     """Validate transcript body against an already validated manifest."""
-    loader = getattr(contract_loader, "_load_result_from_manifest", None)
-    if callable(loader):
-        return cast(TranscriptionResult, loader(manifest_path, manifest))
-    return load_result(manifest_path)
+    return load_result(manifest_path, manifest=manifest)
 
 
 def write_workspace_result(
