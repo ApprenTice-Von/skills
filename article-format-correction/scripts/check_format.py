@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Literal
 
 from markdown_it import MarkdownIt
+from markdown_it.rules_inline import image as _md_image
+from markdown_it.rules_inline import link as _md_link
+from markdown_it.rules_inline.state_inline import StateInline
 
 Severity = Literal["error", "warning"]
 
@@ -51,10 +54,10 @@ FORBIDDEN_PUNCT_RE = re.compile("[" + "".join(re.escape(k) for k in FORBIDDEN_PU
 # Half-width punctuation directly adjacent to CJK characters (conservative to avoid false positives).
 HALFWIDTH_PUNCT_IN_CJK_RE = re.compile(rf"(?<=[{CJK_CHAR}])([,;!?()])|([,;!?()])(?=[{CJK_CHAR}])")
 
-# Inline link / image: [text](target) or ![alt](target)
-INLINE_LINK_RE = re.compile(r"(?P<prefix>!?\[(?:[^\]\\]|\\.)*\])\((?P<inner>[^)\n]+)\)")
 # Reference link definition: [label]: target
-REF_DEF_RE = re.compile(r"^[ ]{0,3}\[(?P<label>[^\]\n]+)\]:[ \t]*(?P<target>\S+)(?:[ \t]+.*)?$")
+REF_DEF_RE = re.compile(
+    r"^[ ]{0,3}\[(?P<label>[^\]\n]+)\]:[ \t]*(?P<target><[^>\n]+>|\S+)(?:[ \t]+.*)?$"
+)
 
 # Inline math: single $ ... $ (not $$ ... $$ and not escaped \$).
 INLINE_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\$)(?P<body>[^$\n]+?)(?<!\\)\$(?!\$)")
@@ -302,18 +305,182 @@ def _is_likely_currency(line: str, start: int, end: int) -> bool:
     return bool(re.match(r"^\d+(?:[.,]\d+)?\s+\S", body))
 
 
-def _extract_link_target(inner: str) -> tuple[str, str]:
-    """Split link destination from optional title; return (destination, rest)."""
-    stripped = inner.strip()
-    if stripped.startswith("<"):
-        close = stripped.find(">")
-        if close != -1:
-            return stripped[: close + 1], stripped[close + 1 :]
-    # Otherwise destination is up to first unescaped whitespace (unless path contains spaces with no title).
-    quote_match = re.search(r"""\s+(["'][^"']*["']|\([^)]*\))\s*$""", stripped)
-    if quote_match:
-        return stripped[: quote_match.start()].strip(), stripped[quote_match.start() :]
-    return stripped, ""
+@dataclass(frozen=True)
+class _InlineLinkSpan:
+    paren_start: int
+    paren_end: int
+    dest_start: int
+    dest_end: int
+    raw_dest: str
+
+
+def _parse_unbracketed_spaced_target(
+    src: str, open_paren: int, dest_start: int, maximum: int
+) -> _InlineLinkSpan | None:
+    """Recover unbracketed inline targets containing spaces (e.g. `![图](./a b.png)`)."""
+    if dest_start >= maximum or src[dest_start] == "<":
+        return None
+    pos = dest_start
+    level = 0
+    while pos < maximum:
+        ch = src[pos]
+        if ch == "\\" and pos + 1 < maximum:
+            pos += 2
+            continue
+        if ch in ("\n", "<", ">"):
+            return None
+        if ch == "(":
+            level += 1
+        elif ch == ")":
+            if level == 0:
+                break
+            level -= 1
+        pos += 1
+    else:
+        return None
+
+    close_paren = pos
+    inner = src[dest_start:close_paren].rstrip(" \t")
+    if not inner:
+        return None
+    quote_match = re.search(r"""\s+(["'][^"']*["']|\([^)]*\))\s*$""", inner)
+    dest = inner[: quote_match.start()].rstrip(" \t") if quote_match else inner
+    if not dest:
+        return None
+    return _InlineLinkSpan(
+        paren_start=open_paren,
+        paren_end=close_paren + 1,
+        dest_start=dest_start,
+        dest_end=dest_start + len(dest),
+        raw_dest=dest,
+    )
+
+
+def _parse_inline_link_target(state: StateInline, open_paren: int) -> _InlineLinkSpan | None:
+    """Parse `(destination [title])` from `open_paren` using MarkdownIt helpers."""
+    src = state.src
+    maximum = state.posMax
+    pos = open_paren + 1
+    while pos < maximum and src[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= maximum:
+        return None
+    if src[pos] == ")":
+        return _InlineLinkSpan(
+            paren_start=open_paren,
+            paren_end=pos + 1,
+            dest_start=pos,
+            dest_end=pos,
+            raw_dest="",
+        )
+
+    dest_start = pos
+    dest_res = state.md.helpers.parseLinkDestination(src, dest_start, maximum)
+    if dest_res.ok:
+        dest_end = dest_res.pos
+        pos = dest_end
+        space_start = pos
+        while pos < maximum and src[pos] in (" ", "\t"):
+            pos += 1
+        if pos < maximum and pos != space_start:
+            title_res = state.md.helpers.parseLinkTitle(src, pos, maximum)
+            if title_res.ok:
+                pos = title_res.pos
+                while pos < maximum and src[pos] in (" ", "\t"):
+                    pos += 1
+        if pos < maximum and src[pos] == ")":
+            return _InlineLinkSpan(
+                paren_start=open_paren,
+                paren_end=pos + 1,
+                dest_start=dest_start,
+                dest_end=dest_end,
+                raw_dest=src[dest_start:dest_end],
+            )
+
+    return _parse_unbracketed_spaced_target(src, open_paren, dest_start, maximum)
+
+
+def _inline_link_rule(state: StateInline, silent: bool) -> bool:
+    if state.src[state.pos] != "[":
+        return False
+    label_start = state.pos + 1
+    label_end = state.md.helpers.parseLinkLabel(state, state.pos, True)
+    if label_end >= 0 and label_end + 1 < state.posMax and state.src[label_end + 1] == "(":
+        span = _parse_inline_link_target(state, label_end + 1)
+        if span is not None:
+            if not silent:
+                base = state.env.get("base_offset", 0)
+                state.env["inline_links"].append(
+                    _InlineLinkSpan(
+                        paren_start=base + span.paren_start,
+                        paren_end=base + span.paren_end,
+                        dest_start=base + span.dest_start,
+                        dest_end=base + span.dest_end,
+                        raw_dest=span.raw_dest,
+                    )
+                )
+                old_max = state.posMax
+                state.pos = label_start
+                state.posMax = label_end
+                state.linkLevel += 1
+                state.md.inline.tokenize(state)
+                state.linkLevel -= 1
+                state.posMax = old_max
+            state.pos = span.paren_end
+            return True
+    return _md_link(state, silent)
+
+
+def _inline_image_rule(state: StateInline, silent: bool) -> bool:
+    if (
+        state.src[state.pos] != "!"
+        or state.pos + 1 >= state.posMax
+        or state.src[state.pos + 1] != "["
+    ):
+        return False
+    label_start = state.pos + 2
+    label_end = state.md.helpers.parseLinkLabel(state, state.pos + 1, False)
+    if label_end >= 0 and label_end + 1 < state.posMax and state.src[label_end + 1] == "(":
+        span = _parse_inline_link_target(state, label_end + 1)
+        if span is not None:
+            if not silent:
+                base = state.env.get("base_offset", 0)
+                state.env["inline_links"].append(
+                    _InlineLinkSpan(
+                        paren_start=base + span.paren_start,
+                        paren_end=base + span.paren_end,
+                        dest_start=base + span.dest_start,
+                        dest_end=base + span.dest_end,
+                        raw_dest=span.raw_dest,
+                    )
+                )
+                nested_env = {
+                    "inline_links": state.env["inline_links"],
+                    "base_offset": base + label_start,
+                }
+                state.md.inline.parse(state.src[label_start:label_end], state.md, nested_env, [])
+            state.pos = span.paren_end
+            return True
+    return _md_image(state, silent)
+
+
+def _build_inline_link_parser() -> MarkdownIt:
+    parser = MarkdownIt()
+    parser.inline.ruler.at("link", _inline_link_rule)
+    parser.inline.ruler.at("image", _inline_image_rule)
+    return parser
+
+
+_INLINE_LINK_PARSER = _build_inline_link_parser()
+
+
+def _extract_inline_links(line: str) -> list[_InlineLinkSpan]:
+    env: dict[str, object] = {"inline_links": [], "base_offset": 0}
+    _INLINE_LINK_PARSER.parseInline(line, env)
+    links = env["inline_links"]
+    assert isinstance(links, list)
+    links.sort(key=lambda item: item.paren_start)
+    return links
 
 
 def _check_line(line: str, line_no: int, display_path: str) -> list[Issue]:
@@ -341,12 +508,12 @@ def _check_line(line: str, line_no: int, display_path: str) -> list[Issue]:
             )
         return issues
 
-    # Step 3: check inline links/images angle brackets, and mask link targets so URLs aren't prose-checked.
+    # Step 3: check inline links/images angle brackets via MarkdownIt, and mask link targets.
     masked_chars = list(no_code)
-    for m in INLINE_LINK_RE.finditer(no_code):
-        dest, _rest = _extract_link_target(m.group("inner"))
+    for span in _extract_inline_links(line):
+        dest = span.raw_dest
         if dest and not (dest.startswith("<") and dest.endswith(">")):
-            col = m.start("inner") + 1
+            col = span.dest_start + 1
             issues.append(
                 Issue(
                     path=display_path,
@@ -359,7 +526,7 @@ def _check_line(line: str, line_no: int, display_path: str) -> list[Issue]:
                 )
             )
         # Mask the `(inner)` part so URLs / file paths inside links are not checked as prose.
-        for k in range(m.start("inner") - 1, m.end()):
+        for k in range(span.paren_start, span.paren_end):
             masked_chars[k] = "\u0000"
 
     after_links = "".join(masked_chars)

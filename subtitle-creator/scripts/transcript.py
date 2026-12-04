@@ -84,23 +84,23 @@ def _show_time_range(
     return first, last
 
 
-def _load_bound(job_path: Path, results_dir: Path | None):
-    if not job_path.is_absolute():
-        raise SubtitleJobError("subtitle job path must be absolute")
-    job_path = job_path.resolve()
-    job = load_job(job_path)
+def _load_bound_baseline(
+    job_path: Path, job: dict[str, Any], results_dir: Path | None
+) -> tuple[bytes, dict[str, Any]]:
     validate_job_identity(job_path, job, results_dir=results_dir)
     if job["status"] != "transcription_bound":
         raise SubtitleJobError("subtitle job has no bound transcription")
     artifacts = job["artifacts"]
     baseline_path = Path(artifacts["before_correction"])
+    if not baseline_path.is_file():
+        raise SubtitleJobError("before-correction artifact digest mismatch")
     baseline_bytes = baseline_path.read_bytes()
     if hashlib.sha256(baseline_bytes).hexdigest() != artifacts["before_correction_sha256"]:
         raise SubtitleJobError("before-correction artifact digest mismatch")
     baseline = read_json_object(baseline_path, decimal_numbers=True)
     compare_normalized_correction(baseline, baseline)
     normalized_subtitle_segments(baseline)
-    return job_path, job, baseline_bytes, baseline
+    return baseline_bytes, baseline
 
 
 def _validate_edits(edits: Any) -> list[dict[str, Any]]:
@@ -190,11 +190,12 @@ def operate(
         and (segment_id == "all" or not isinstance(text, str) or not text.strip())
     ):
         raise SubtitleJobError("edit requires an integer id and non-blank text")
-    job_path, job, baseline_bytes, baseline = _load_bound(job_path, results_dir)
-    ids = [edit["id"] for edit in edits] if edits is not None else [segment_id]
-    if any(isinstance(item, int) and item >= len(baseline["segments"]) for item in ids):
-        raise SubtitleJobError("segment id does not exist")
+    if not job_path.is_absolute():
+        raise SubtitleJobError("subtitle job path must be absolute")
+    job_path = job_path.resolve()
+    job = load_job(job_path)
     if command == "reset" and segment_id == "all":
+        baseline_bytes, baseline = _load_bound_baseline(job_path, job, results_dir)
         normalized_path = Path(job["artifacts"]["normalized_transcript"])
         try:
             current = read_json_object(normalized_path, decimal_numbers=True)
@@ -207,11 +208,15 @@ def operate(
         return publish_transcript(
             job_path, job, normalized_bytes=baseline_bytes, results_dir=results_dir
         )
-    validate_job(job_path, job, results_dir=results_dir, allow_stale_derived=True)
-    normalized = read_json_object(
-        Path(job["artifacts"]["normalized_transcript"]), decimal_numbers=True
-    )
+    transcripts = validate_job(job_path, job, results_dir=results_dir, allow_stale_derived=True)
+    if transcripts is None:
+        raise SubtitleJobError("subtitle job has no bound transcription")
+    baseline = transcripts.baseline
+    normalized = transcripts.normalized
     segments = normalized["segments"]
+    ids = [edit["id"] for edit in edits] if edits is not None else [segment_id]
+    if any(isinstance(item, int) and item >= len(segments) for item in ids):
+        raise SubtitleJobError("segment id does not exist")
     if command == "show":
         if time_range is not None:
             first, last = time_range

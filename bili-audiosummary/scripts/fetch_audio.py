@@ -132,10 +132,10 @@ def select_cached_subtitle_files(
     return sort_subtitle_files(usable_files, preferred_languages)
 
 
-def select_valid_srt_files(
+def select_valid_srt_entries(
     paths: list[Path], preferred_languages: list[str], context: str
-) -> list[Path]:
-    valid_files: list[Path] = []
+) -> list[tuple[Path, list[dict[str, Any]]]]:
+    valid_entries: list[tuple[Path, list[dict[str, Any]]]] = []
     for path in sort_subtitle_files(paths, preferred_languages):
         segments, error = subtitle_transcript.probe_srt(path)
         if segments is None:
@@ -146,8 +146,17 @@ def select_valid_srt_files(
                 error,
             )
             continue
-        valid_files.append(path)
-    return valid_files
+        valid_entries.append((path, segments))
+    return valid_entries
+
+
+def select_valid_srt_files(
+    paths: list[Path], preferred_languages: list[str], context: str
+) -> list[Path]:
+    return [
+        path
+        for path, _ in select_valid_srt_entries(paths, preferred_languages, context)
+    ]
 
 
 def add_cookie_options(ydl_options: dict[str, Any], options: FetchOptions) -> None:
@@ -254,25 +263,26 @@ def download_subtitles(
     subtitle_dir: Path,
     video_id: str,
     options: FetchOptions,
+    *,
+    parsed_subtitles: dict[Path, list[dict[str, Any]]] | None = None,
 ) -> list[Path]:
     ensure_dir(subtitle_dir)
     preferred_languages = resolve_subtitle_langs(options)
-    cached_subtitle_files = select_valid_srt_files(
-        select_cached_subtitle_files(
-            list_current_files(subtitle_dir, video_id),
-            preferred_languages,
-        ),
-        preferred_languages,
-        "Cached",
-    )
-    if cached_subtitle_files:
-        logger.info("Using cached subtitle files: %d", len(cached_subtitle_files))
-        return cached_subtitle_files
-
     cached_srt_files = select_cached_subtitle_files(
         list_current_files(subtitle_dir, video_id),
         preferred_languages,
     )
+    cached_entries = select_valid_srt_entries(
+        cached_srt_files,
+        preferred_languages,
+        "Cached",
+    )
+    if cached_entries:
+        logger.info("Using cached subtitle files: %d", len(cached_entries))
+        if parsed_subtitles is not None:
+            parsed_subtitles.update(cached_entries)
+        return [path for path, _ in cached_entries]
+
     if cached_srt_files:
         logger.warning(
             "Warning: cached subtitle files are invalid; attempting to re-download subtitles."
@@ -303,13 +313,15 @@ def download_subtitles(
         preferred_languages,
     )
     subtitle_srt_files = [path for path in subtitle_files if is_usable_subtitle(path)]
-    valid_subtitle_srt_files = select_valid_srt_files(
+    valid_entries = select_valid_srt_entries(
         subtitle_srt_files,
         preferred_languages,
         "Available",
     )
-    if valid_subtitle_srt_files:
-        return valid_subtitle_srt_files
+    if valid_entries:
+        if parsed_subtitles is not None:
+            parsed_subtitles.update(valid_entries)
+        return [path for path, _ in valid_entries]
 
     non_srt_subtitle_files = [
         path for path in subtitle_files if not is_usable_subtitle(path)
@@ -495,10 +507,15 @@ def run_fetch(args: argparse.Namespace | FetchOptions) -> dict[str, Any]:
     raw_metadata_path = paths["resource"] / "metadata.raw.json"
     write_json(raw_metadata_path, info)
 
-    subtitle_files = []
+    subtitle_files: list[Path] = []
+    parsed_subtitles: dict[Path, list[dict[str, Any]]] = {}
     if not options.skip_subtitles:
         subtitle_files = download_subtitles(
-            canonical_url, paths["subtitle"], video_id, options
+            canonical_url,
+            paths["subtitle"],
+            video_id,
+            options,
+            parsed_subtitles=parsed_subtitles,
         )
 
     should_download_audio = not options.skip_audio
@@ -529,6 +546,7 @@ def run_fetch(args: argparse.Namespace | FetchOptions) -> dict[str, Any]:
         "manifest_path": manifest_path,
         "audio_files": audio_files,
         "subtitle_files": subtitle_files,
+        "parsed_subtitles": parsed_subtitles,
         "log_path": session.log_path if session is not None else None,
     }
 

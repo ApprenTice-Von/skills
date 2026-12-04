@@ -123,18 +123,20 @@ def subtitle_to_transcript(
     output_dir: Path,
     *,
     report_zero_duration: bool = True,
+    segments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     status(logger, "[Stage] Build transcript from subtitle")
     suffix = subtitle_path.suffix.lower()
     if suffix != ".srt":
         raise ValueError(f"Unsupported subtitle format: {subtitle_path}")
 
-    segments, error = probe_srt(
-        subtitle_path,
-        report_zero_duration=report_zero_duration,
-    )
     if segments is None:
-        raise ValueError(error or "Subtitle SRT is empty or invalid.")
+        segments, error = probe_srt(
+            subtitle_path,
+            report_zero_duration=report_zero_duration,
+        )
+        if segments is None:
+            raise ValueError(error or "Subtitle SRT is empty or invalid.")
     video_id = manifest.get("id") or subtitle_path.stem
     output_stem = f"{video_id}_transcript"
     json_path = output_dir / f"{output_stem}.json"

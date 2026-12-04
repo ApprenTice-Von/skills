@@ -121,10 +121,6 @@ def generate_subtitle(
         warn=True,
     )
     _atomic_write(subtitle_path, expected_subtitle)
-    if subtitle_path.read_bytes() != expected_subtitle:
-        raise SubtitleJobError(
-            "subtitle artifact timeline or text does not match normalized transcript"
-        )
 
     job["changed_segment_ids"] = transcripts.changed_segment_ids
     job["subtitle_options"] = options

@@ -159,17 +159,6 @@ def _canonical_sha256(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-    except OSError as exc:
-        raise ResultValidationError("Unable to read a public artifact.") from exc
-    return digest.hexdigest()
-
-
 def _artifact_path(root: Path, value: Any, name: str) -> Path:
     if not isinstance(value, str) or not value:
         raise ResultValidationError(f"artifacts.{name} must be a relative path.")

@@ -53,11 +53,13 @@ def load_json_or_none(path: Path) -> Any | None:
 
 def load_matching_plan(
     path: Path,
-    audio_path: Path,
     provider_request: dict[str, Any],
     execution_identity_factory: Any,
     vad_parameters: Any,
     planning_parameters: Any,
+    *,
+    audio_id: str,
+    audio_size: int,
 ) -> AsrPipelinePlan | None:
     data = load_json_or_none(path)
     try:
@@ -66,7 +68,8 @@ def load_matching_plan(
     except (OSError, TypeError, ValueError):
         return None
     if (
-        not plan.source.file_matches(audio_path)
+        plan.source.audio_id != audio_id
+        or plan.source.size != audio_size
         or not _same_json_value(plan.provider_request, provider_request)
         or not _same_json_value(plan.execution_policy, expected_execution)
         or plan.vad_parameters != vad_parameters

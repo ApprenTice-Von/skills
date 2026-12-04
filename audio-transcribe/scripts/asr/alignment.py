@@ -214,23 +214,6 @@ def validate_alignment(
         previous_end = item.end
 
 
-def validate_alignment_contract(
-    text: str,
-    alignment_items: list[AlignmentItem],
-    duration: float,
-    *,
-    chunk_index: int | str,
-    language: str,
-) -> None:
-    """Compatibility wrapper while pipeline callers move to AlignedTranscript."""
-    validate_alignment(
-        AlignedTranscript(text, tuple(alignment_items)),
-        duration,
-        chunk_index=chunk_index,
-        language=language,
-    )
-
-
 def _validate_provider_candidate(
     alignment: AlignedTranscript,
     *,

@@ -76,18 +76,30 @@ def make_fetch_args(options: PipelineOptions) -> FetchOptions:
 def select_usable_subtitle(
     subtitle_files: list[Path],
     preferred_languages: list[str],
-) -> Path | None:
+    *,
+    parsed_subtitles: dict[Path, list[dict[str, Any]]] | None = None,
+) -> tuple[Path, list[dict[str, Any]]] | None:
     sorted_subtitle_files = fetch_audio.sort_subtitle_files(
         subtitle_files,
         preferred_languages,
     )
+    resolved_cache = (
+        {Path(path).resolve(): segments for path, segments in parsed_subtitles.items()}
+        if parsed_subtitles
+        else {}
+    )
     for candidate_path in sorted_subtitle_files:
+        if parsed_subtitles and candidate_path in parsed_subtitles:
+            return candidate_path, parsed_subtitles[candidate_path]
+        resolved_candidate = candidate_path.resolve()
+        if resolved_candidate in resolved_cache:
+            return candidate_path, resolved_cache[resolved_candidate]
         segments, error = subtitle_transcript.probe_srt(
             candidate_path,
             report_zero_duration=False,
         )
         if segments is not None:
-            return candidate_path
+            return candidate_path, segments
         logger.warning(
             "Subtitle is unusable: %s (%s)",
             path_to_posix(candidate_path),
@@ -309,19 +321,20 @@ def _run_pipeline_unlocked(
         os.unlink(preparing_job_path)
     stage = "prepare_transcript"
     try:
-        subtitle_path = None
+        selected_subtitle = None
         if not options.skip_subtitles:
             subtitle_files = [
                 Path(path)
                 for path in (fetch_result.get("subtitle_files") or [])
                 if fetch_audio.is_usable_subtitle(Path(path))
             ]
-            subtitle_path = select_usable_subtitle(
+            selected_subtitle = select_usable_subtitle(
                 subtitle_files,
                 fetch_audio.resolve_subtitle_langs(fetch_args),
+                parsed_subtitles=fetch_result.get("parsed_subtitles"),
             )
 
-        if subtitle_path is None:
+        if selected_subtitle is None:
             stage = "prepare_audio"
             job = _prepare_job_audio_unlocked(
                 job_path, job, paths=options.paths, cookies=options.cookies
@@ -333,12 +346,14 @@ def _run_pipeline_unlocked(
             ]
             job = {**job, "status": "needs_transcription"}
         else:
+            subtitle_path, subtitle_segments = selected_subtitle
             transcript_result = subtitle_transcript.subtitle_to_transcript(
                 subtitle_path=subtitle_path,
                 manifest=read_json(fetch_result["manifest_path"]),
                 metadata=read_json(fetch_result["metadata_path"]),
                 output_dir=result_dir,
                 report_zero_duration=False,
+                segments=subtitle_segments,
             )
             stage = "build_prompt"
             status(logger, "[Stage] Build summary prompt")

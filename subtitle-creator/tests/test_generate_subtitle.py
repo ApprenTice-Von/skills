@@ -329,21 +329,6 @@ def test_generate_rebuilds_damaged_srt(
     assert job["status"] == "transcription_bound"
 
 
-def test_generate_rejects_incorrect_written_subtitle(correction_job, monkeypatch):
-    job_path = correction_job[0]
-    original_job = job_path.read_bytes()
-
-    def write_incorrect_subtitle(path, _content):
-        path.write_bytes(b"incorrect output")
-
-    monkeypatch.setattr(generate_subtitle, "_atomic_write", write_incorrect_subtitle)
-
-    with pytest.raises(subtitle_job.SubtitleJobError, match="subtitle artifact timeline or text"):
-        generate_subtitle.generate_subtitle(job_path)
-
-    assert job_path.read_bytes() == original_job
-
-
 def test_generate_publishes_job_last(
     correction_job: tuple[Path, Path, Path, Path, dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,

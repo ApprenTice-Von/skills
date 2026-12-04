@@ -797,3 +797,90 @@ def test_existing_subtitle_job_rejects_conflicting_input_selection(
     assert (
         first["job_path"].parent / "transcript.md"
     ).read_bytes() == before_transcript
+
+
+def test_pipeline_parses_cached_srt_once_and_re_downloads_corrupt_cache(
+    workspace_tmp_path: Path,
+    mocker,
+) -> None:
+    subtitle_dir = workspace_tmp_path / "results" / "BVTEST" / "resource" / "subtitle"
+    subtitle_dir.mkdir(parents=True)
+    srt_path = subtitle_dir / "BVTEST.zh-Hans.srt"
+    srt_path.write_text(
+        "1\n00:00:00,000 --> 00:00:01,500\n缓存字幕。\n",
+        encoding="utf-8",
+    )
+
+    mocker.patch(
+        "scripts.fetch_audio.extract_metadata",
+        return_value={
+            "id": "BVTEST",
+            "title": "测试视频",
+            "webpage_url": "https://www.bilibili.com/video/BVTEST/",
+        },
+    )
+    probe_spy = mocker.spy(run_pipeline.subtitle_transcript, "probe_srt")
+    parse_spy = mocker.spy(run_pipeline.subtitle_transcript, "parse_srt")
+
+    prepared = run_pipeline.run_pipeline(make_args())
+
+    assert prepared["job"]["status"] == "prompt_ready"
+    assert probe_spy.call_count == 1
+    assert parse_spy.call_count == 1
+    transcript = read_json(
+        prepared["job_path"].parent / prepared["job"]["transcript"]["path"]
+    )
+    assert transcript["segments"] == [
+        {"id": 0, "start": 0.0, "end": 1.5, "text": "缓存字幕。"}
+    ]
+
+    # Corrupt cached SRT triggers re-download and parses the redownloaded file once.
+    bad_dir = workspace_tmp_path / "results" / "BVBAD" / "resource" / "subtitle"
+    bad_dir.mkdir(parents=True)
+    bad_srt = bad_dir / "BVBAD.zh-Hans.srt"
+    bad_srt.write_text("not a valid srt", encoding="utf-8")
+
+    mocker.patch(
+        "scripts.fetch_audio.extract_metadata",
+        return_value={
+            "id": "BVBAD",
+            "title": "坏缓存视频",
+            "webpage_url": "https://www.bilibili.com/video/BVBAD/",
+        },
+    )
+    mocker.patch("scripts.fetch_audio.make_base_options", return_value={})
+
+    class RedownloadYoutubeDL:
+        def __init__(self, _options) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            pass
+
+        def download(self, _urls) -> None:
+            bad_srt.write_text(
+                "1\n00:00:01,000 --> 00:00:02,000\n重新下载的字幕。\n",
+                encoding="utf-8",
+            )
+
+    mocker.patch("scripts.fetch_audio.YoutubeDL", RedownloadYoutubeDL)
+    probe_spy.reset_mock()
+    parse_spy.reset_mock()
+
+    recovered = run_pipeline.run_pipeline(
+        make_args(url="https://www.bilibili.com/video/BVBAD/")
+    )
+
+    assert recovered["job"]["status"] == "prompt_ready"
+    # Once on corrupt cached file, once on freshly downloaded file (not 3x).
+    assert probe_spy.call_count == 2
+    assert parse_spy.call_count == 2
+    recovered_transcript = read_json(
+        recovered["job_path"].parent / recovered["job"]["transcript"]["path"]
+    )
+    assert recovered_transcript["segments"] == [
+        {"id": 0, "start": 1.0, "end": 2.0, "text": "重新下载的字幕。"}
+    ]

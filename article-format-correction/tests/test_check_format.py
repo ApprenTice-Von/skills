@@ -74,6 +74,31 @@ def test_link_angle_brackets_inline_image_and_ref() -> None:
     ]
 
 
+def test_link_angle_brackets_handles_parens_and_escaped_brackets() -> None:
+    clean_doc = """参考 [link](<https://example.com/a(b)c>) 与 ![图](<https://example.com/a(b)c.png> "a ) title")。
+转义示例 \\[literal](example) 和 \\[literal](https://example.com/a(b)c) 不应误报。
+[ref]: <./a b.png>
+"""
+    assert check_text(clean_doc) == []
+
+    bad_doc = """\\\\[real](https://example.com/a(b)c)
+[![图](./a b.png)](<https://example.com>)
+"""
+    issues = check_text(bad_doc)
+    assert [(i.line, i.rule, i.snippet) for i in issues] == [
+        (
+            1,
+            "link-angle-brackets",
+            "(https://example.com/a(b)c) → (<https://example.com/a(b)c>)",
+        ),
+        (
+            2,
+            "link-angle-brackets",
+            "(./a b.png) → (<./a b.png>)",
+        ),
+    ]
+
+
 def test_math_delimiter_space_and_currency_exemption() -> None:
     doc = "公式 $ x + 1 $ 有空格，但价格 $100 和 $200 不是公式，正确公式是 $x+1$。"
     issues = check_text(doc)

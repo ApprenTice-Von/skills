@@ -284,6 +284,23 @@ def test_load_manifest_does_not_certify_body(workspace_tmp_path: Path) -> None:
         load_result(path)
 
 
+def test_load_result_accepts_prevalidated_manifest_without_rereading_manifest(
+    workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from audio_transcribe_contract import _loader
+
+    path = _write_result(workspace_tmp_path / "result")
+    manifest = load_manifest(path)
+    monkeypatch.setattr(
+        _loader,
+        "load_manifest",
+        lambda _path: pytest.fail("manifest should not be re-read"),
+    )
+    loaded = load_result(path, manifest=manifest)
+    assert loaded.manifest == manifest
+    assert loaded.transcript_path == (path.parent / "transcript.json").resolve()
+
+
 @pytest.mark.parametrize("field", ["log", "workspace", "raw_timestamps"])
 def test_manifest_rejects_legacy_artifact_references(
     workspace_tmp_path: Path, field: str

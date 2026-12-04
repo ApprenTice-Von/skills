@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from collections.abc import Hashable, Sequence
 from typing import Any
 
 from scripts.text_normalization import (
@@ -41,22 +42,43 @@ def unit_digest(units: list[str]) -> str:
     return hashlib.sha256("\0".join(units).encode("utf-8")).hexdigest()
 
 
-def edit_distance(left: list[str], right: list[str]) -> int:
+def edit_distance(left: Sequence[Hashable], right: Sequence[Hashable]) -> int:
     if len(left) > len(right):
         left, right = right, left
-    previous = list(range(len(left) + 1))
-    for row, right_item in enumerate(right, 1):
-        current = [row]
-        for column, left_item in enumerate(left, 1):
-            current.append(
-                min(
-                    current[-1] + 1,
-                    previous[column] + 1,
-                    previous[column - 1] + (left_item != right_item),
-                )
-            )
-        previous = current
-    return previous[-1]
+    m = len(left)
+    if m == 0:
+        return len(right)
+    if not right:
+        return m
+
+    peq: dict[Hashable, int] = {}
+    bit = 1
+    for token in left:
+        peq[token] = peq.get(token, 0) | bit
+        bit <<= 1
+
+    mask = bit - 1
+    high_bit = bit >> 1
+    pv = mask
+    mv = 0
+    score = m
+
+    for token in right:
+        eq = peq.get(token, 0)
+        xv = eq | mv
+        xh = ((((eq & pv) + pv) ^ pv) | eq) & mask
+        ph = mv | ((xh | pv) ^ mask)
+        mh = pv & xh
+        if ph & high_bit:
+            score += 1
+        elif mh & high_bit:
+            score -= 1
+        ph = ((ph << 1) | 1) & mask
+        mh = (mh << 1) & mask
+        pv = mh | ((xv | ph) ^ mask)
+        mv = ph & xv
+
+    return score
 
 
 def compare_text(project: str, native: str, language: str) -> dict[str, Any]:

@@ -670,3 +670,55 @@ def test_uncertain_commit_keeps_both_snapshots(task, monkeypatch, caplog, commit
     for job in (old_job, candidate_job):
         subtitle_job.validate_job(job_path, job)
     assert "keeping both snapshots" in caplog.text
+
+
+def test_show_edit_and_single_reset_avoid_redundant_reads_and_validations(task, monkeypatch):
+    job_path = task[0]
+    job = subtitle_job.load_job(job_path)
+    baseline_path = Path(job["artifacts"]["before_correction"])
+    normalized_path = Path(job["artifacts"]["normalized_transcript"])
+
+    reads: list[Path] = []
+    hashes: list[Path] = []
+    original_read = subtitle_job.read_json_object
+    original_hash = subtitle_job.sha256_file
+
+    def record_read(path, **kwargs):
+        reads.append(Path(path).resolve())
+        return original_read(path, **kwargs)
+
+    def record_hash(path):
+        hashes.append(Path(path).resolve())
+        return original_hash(path)
+
+    monkeypatch.setattr(subtitle_job, "read_json_object", record_read)
+    monkeypatch.setattr(transcript, "read_json_object", record_read)
+    monkeypatch.setattr(subtitle_job, "sha256_file", record_hash)
+
+    # show: reads job, baseline, normalized once; hashes baseline once.
+    output = transcript.operate("show", job_path, 0)
+    assert output["target_id"] == 0
+    assert reads.count(job_path) == 1
+    assert reads.count(baseline_path) == 1
+    assert reads.count(normalized_path) == 1
+    assert hashes == [baseline_path]
+
+    # edit: reads old normalized once + candidate normalized once (no pre-validate_job extra reads).
+    reads.clear()
+    hashes.clear()
+    edited_path = transcript.operate("edit", job_path, 0, text="单次读取校正")
+    assert reads.count(job_path) == 1
+    assert reads.count(normalized_path) == 1
+    assert reads.count(edited_path) == 1
+    assert reads.count(baseline_path) == 2  # once for initial validate_job, once for candidate
+    assert hashes == [baseline_path, baseline_path]
+
+    # single-segment reset: same single-pass behavior.
+    reads.clear()
+    hashes.clear()
+    reset_path = transcript.operate("reset", job_path, 0)
+    assert reads.count(job_path) == 1
+    assert reads.count(edited_path) == 1
+    assert reads.count(reset_path) == 1
+    assert reads.count(baseline_path) == 2
+    assert hashes == [baseline_path, baseline_path]

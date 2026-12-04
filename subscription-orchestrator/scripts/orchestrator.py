@@ -21,6 +21,31 @@ BatchTaskKind = Literal["exec", "review", "imagegen"]
 CodexSandbox = Literal["read-only", "workspace-write", "danger-full-access"]
 CODEX_SANDBOXES: tuple[str, ...] = ("read-only", "workspace-write", "danger-full-access")
 BATCH_TASK_KINDS: tuple[str, ...] = ("exec", "review", "imagegen")
+BATCH_TASK_FIELDS: frozenset[str] = frozenset(
+    {
+        "id",
+        "kind",
+        "prompt",
+        "prompt_file",
+        "cwd",
+        "sandbox",
+        "effort",
+        "model",
+        "output",
+        "output_file",
+        "output_schema",
+        "images",
+        "size",
+        "uncommitted",
+        "base",
+        "commit",
+        "title",
+        "ephemeral",
+        "skip_git_repo_check",
+        "json",
+        "timeout",
+    }
+)
 
 EXIT_OK = 0
 EXIT_EXEC_ERROR = 1
@@ -856,6 +881,13 @@ def _parse_batch_task(raw: Any, *, index: int, queue_dir: Path) -> BatchTask:
         )
     task_id = raw_id.strip()
 
+    unknown_fields = sorted(set(raw) - BATCH_TASK_FIELDS)
+    if unknown_fields:
+        raise OrchestratorError(
+            f"Batch task '{task_id}' contains unsupported field(s): {', '.join(unknown_fields)}.",
+            EXIT_USAGE_OR_POLICY,
+        )
+
     raw_kind = raw.get("kind", "exec")
     if not isinstance(raw_kind, str) or raw_kind not in BATCH_TASK_KINDS:
         raise OrchestratorError(
@@ -891,8 +923,6 @@ def _parse_batch_task(raw: Any, *, index: int, queue_dir: Path) -> BatchTask:
         )
 
     raw_images = raw.get("images")
-    if raw_images is None:
-        raw_images = raw.get("ref_images")
     images: list[Path] = []
     if raw_images is not None:
         if not isinstance(raw_images, list) or not all(
@@ -979,30 +1009,21 @@ def load_batch_queue(queue_path: Path) -> list[BatchTask]:
     else:
         try:
             parsed = json.loads(stripped)
-        except json.JSONDecodeError:
-            raw_items = []
-            for lineno, line in enumerate(raw_text.splitlines(), start=1):
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    raw_items.append(json.loads(text))
-                except json.JSONDecodeError as exc:
-                    raise OrchestratorError(
-                        f"Invalid JSON on line {lineno} of '{queue_path}': {exc}",
-                        EXIT_USAGE_OR_POLICY,
-                    ) from exc
+        except json.JSONDecodeError as exc:
+            raise OrchestratorError(
+                f"Invalid JSON in batch queue '{queue_path}': {exc}",
+                EXIT_USAGE_OR_POLICY,
+            ) from exc
+        if isinstance(parsed, list):
+            raw_items = parsed
+        elif isinstance(parsed, dict) and isinstance(parsed.get("tasks"), list):
+            raw_items = parsed["tasks"]
         else:
-            if isinstance(parsed, list):
-                raw_items = parsed
-            elif isinstance(parsed, dict) and isinstance(parsed.get("tasks"), list):
-                raw_items = parsed["tasks"]
-            else:
-                raise OrchestratorError(
-                    f"Batch queue '{queue_path}' must be a JSON array, "
-                    '`{"tasks": [...]}` object, or JSONL.',
-                    EXIT_USAGE_OR_POLICY,
-                )
+            raise OrchestratorError(
+                f"Batch queue '{queue_path}' must be a JSON array or "
+                '`{"tasks": [...]}` object (use a .jsonl extension for JSONL).',
+                EXIT_USAGE_OR_POLICY,
+            )
 
     tasks: list[BatchTask] = []
     seen_ids: set[str] = set()
@@ -1018,10 +1039,15 @@ def load_batch_queue(queue_path: Path) -> list[BatchTask]:
     return tasks
 
 
+def _normalize_queue_path(path: Path | str) -> str:
+    return os.path.normcase(str(Path(path).resolve()))
+
+
 def load_batch_state(state_path: Path, *, queue_path: Path) -> dict[str, Any]:
     """Load an existing batch checkpoint state or initialize an empty one."""
+    resolved_queue = str(queue_path.resolve())
     if not state_path.is_file():
-        return {"queue": str(queue_path), "updated_at": None, "tasks": {}}
+        return {"queue": resolved_queue, "updated_at": None, "tasks": {}}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1031,6 +1057,17 @@ def load_batch_state(state_path: Path, *, queue_path: Path) -> dict[str, Any]:
     if not isinstance(data, dict) or not isinstance(data.get("tasks"), dict):
         raise OrchestratorError(
             f"Batch state '{state_path}' has invalid structure; expected an object with 'tasks'.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    recorded_queue = data.get("queue")
+    if not isinstance(recorded_queue, str) or not recorded_queue.strip():
+        raise OrchestratorError(
+            f"Batch state '{state_path}' is missing a valid 'queue' path.",
+            EXIT_USAGE_OR_POLICY,
+        )
+    if _normalize_queue_path(recorded_queue) != _normalize_queue_path(queue_path):
+        raise OrchestratorError(
+            f"Batch state '{state_path}' belongs to queue '{recorded_queue}', not '{queue_path}'.",
             EXIT_USAGE_OR_POLICY,
         )
     return data
@@ -1279,7 +1316,7 @@ def run_codex_batch(
             record["output_file"] = str(task.output_file)
 
         task_records[task.task_id] = record
-        state["queue"] = str(queue_path)
+        state["queue"] = str(queue_path.resolve())
         state["updated_at"] = now
         save_batch_state(state_path, state)
 

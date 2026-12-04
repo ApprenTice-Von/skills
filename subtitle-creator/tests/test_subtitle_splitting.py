@@ -323,13 +323,14 @@ def test_invalid_cli_options_do_not_publish(task, flag, value, capsys):
     assert not (job_path.parent / "subtitle.srt").exists()
 
 
-def test_invalid_saved_options_are_rejected(task):
+@pytest.mark.parametrize("legacy_value", [Decimal("1.1"), Decimal("1.2")])
+def test_invalid_saved_options_are_rejected(task, legacy_value):
     job_path = task[0]
     generate_subtitle.generate_subtitle(job_path)
     job = subtitle_job.load_job(job_path)
-    job["subtitle_options"]["tail_factor"] = Decimal("1.2")
+    job["subtitle_options"]["tail_factor"] = legacy_value
     subtitle_job.atomic_write_json(job_path, job)
-    with pytest.raises(SubtitleJobError, match="tail_factor"):
+    with pytest.raises(SubtitleJobError, match="invalid fields"):
         generate_subtitle.generate_subtitle(job_path)
 
 
@@ -411,30 +412,3 @@ def test_json_generation_restores_corrected_job_without_srt(task, capsys):
     srt = generate_subtitle.generate_subtitle(job_path, output_format="srt")
     assert srt.suffix == ".srt"
     assert "00:00:00,000 --> 00:00:00,800" in srt.read_text(encoding="utf-8-sig")
-
-
-def test_legacy_reading_tail_options_keep_corrections_and_regenerate(task, capsys):
-    job_path = task[0]
-    transcript.operate("edit", job_path, 0, text="假乙丙")
-    generate_subtitle.generate_subtitle(job_path, target_chars=1)
-    job = subtitle_job.load_job(job_path)
-    baseline = Path(job["artifacts"]["before_correction"]).read_bytes()
-    job["subtitle_options"]["tail_factor"] = Decimal("1.1")
-    subtitle_job.atomic_write_json(job_path, job)
-    old_subtitle = Path(job["artifacts"]["subtitle"])
-    old_subtitle.write_text(
-        "1\n00:00:00,000 --> 00:00:00,880\n假\n\n"
-        "2\n00:00:01,000 --> 00:00:01,880\n乙\n\n"
-        "3\n00:00:02,000 --> 00:00:03,100\n丙\n",
-        encoding="utf-8-sig",
-    )
-    original_job = job_path.read_bytes()
-    assert open_subtitle_job.main([str(task[2])]) == 0
-    assert json.loads(capsys.readouterr().out)["subtitle"] is None
-    assert job_path.read_bytes() == original_job
-    subtitle = generate_subtitle.generate_subtitle(job_path, output_format="json")
-    updated = subtitle_job.load_job(job_path)
-    assert "tail_factor" not in updated["subtitle_options"]
-    assert updated["changed_segment_ids"] == [0]
-    assert Path(updated["artifacts"]["before_correction"]).read_bytes() == baseline
-    assert json.loads(subtitle.read_text(encoding="utf-8"))["cues"][0]["endMs"] == 800

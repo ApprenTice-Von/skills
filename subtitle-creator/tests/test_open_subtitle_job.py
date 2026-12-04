@@ -128,7 +128,6 @@ def seed_transcription_bound_job(
             "target_chars": 24,
             "target_seconds": 6,
             "min_gap": 0.2,
-            "tail_factor": 1.1,
         },
     }
     job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")

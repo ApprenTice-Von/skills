@@ -494,6 +494,16 @@ def test_production_recovers_from_chunks_without_model(
     audio = workspace_tmp_path / "audio.bin"
     audio.write_bytes(b"audio")
     monkeypatch.setattr(WhisperProvider, "prepare", lambda *_: object())
+    audio_opens = 0
+    original_open = Path.open
+
+    def count_audio_open(path: Path, *args, **kwargs):
+        nonlocal audio_opens
+        if path == audio:
+            audio_opens += 1
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count_audio_open)
 
     def transcribe(_self, _model, _samples, layout):
         return ChunkTranscript(
@@ -515,6 +525,7 @@ def test_production_recovers_from_chunks_without_model(
         "vad_detector": lambda _audio: [(0, 16_000)],
     }
     manifest_path = run_transcribe(audio, **kwargs).manifest_path
+    assert audio_opens == 1
     original_manifest = manifest_path.read_bytes()
     body = manifest_path.parent / "transcript.json"
     original_body = body.read_bytes()
@@ -542,7 +553,9 @@ def test_production_recovers_from_chunks_without_model(
         "transcribe_one",
         lambda *_: pytest.fail("inference ran for chunk recovery"),
     )
+    audio_opens = 0
     run_transcribe(audio, **kwargs)
+    assert audio_opens == 1
     result = load_result(manifest_path)
     if changed_chunk:
         assert result.transcript["segments"][0]["text"] == "再见。"
@@ -1147,3 +1160,59 @@ def test_non_zh_workspace_only_applies_nfkc(workspace_tmp_path: Path) -> None:
     )
 
     assert read_json(workspace_path)["text"] == "A臺灣"
+
+
+def test_cache_hit_and_workspace_recovery_avoid_duplicate_manifest_and_workspace_reads(
+    workspace_tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import audio_transcribe_contract._loader as contract_loader
+
+    import scripts.artifacts as artifacts_mod
+    import scripts.transcribe as transcribe_mod
+
+    audio = workspace_tmp_path / "audio.bin"
+    audio.write_bytes(b"audio")
+    kwargs = {
+        "language": "zh",
+        "provider": "faster-whisper",
+        "results_dir": workspace_tmp_path / "results",
+        "decoder": lambda _path: _samples(),
+        "engine": _engine_calls([]),
+    }
+    manifest_path = run_transcribe(audio, **kwargs).manifest_path
+
+    # 1. Cache hit: manifest loaded once, workspace never loaded.
+    manifest_paths: list[Path] = []
+    workspace_loads = 0
+    real_load_manifest = contract_loader.load_manifest
+    real_load_workspace = artifacts_mod.load_workspace_result
+
+    def count_manifest(path):
+        manifest_paths.append(Path(path).resolve())
+        return real_load_manifest(path)
+
+    def count_workspace(*args, **kwargs):
+        nonlocal workspace_loads
+        workspace_loads += 1
+        return real_load_workspace(*args, **kwargs)
+
+    monkeypatch.setattr(contract_loader, "load_manifest", count_manifest)
+    monkeypatch.setattr(artifacts_mod, "load_manifest", count_manifest)
+    monkeypatch.setattr(artifacts_mod, "load_workspace_result", count_workspace)
+    monkeypatch.setattr(transcribe_mod, "load_workspace_result", count_workspace)
+
+    assert run_transcribe(audio, **kwargs).manifest_path == manifest_path
+    assert manifest_paths == [manifest_path]
+    assert workspace_loads == 0
+
+    # 2. Recovery from valid workspace when body is damaged:
+    # existing manifest loaded once (plus staged candidate validation),
+    # workspace validated once.
+    (manifest_path.parent / "transcript.json").write_bytes(b"damaged")
+    manifest_paths.clear()
+    workspace_loads = 0
+    assert run_transcribe(audio, **kwargs).manifest_path == manifest_path
+    assert manifest_paths.count(manifest_path) == 1
+    assert workspace_loads == 1
+    load_result(manifest_path)

@@ -13,12 +13,10 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 import numpy as np
-from audio_transcribe_contract import (
-    ResultValidationError,
-    load_result,
-)
+from audio_transcribe_contract import ResultValidationError
 
 from scripts.artifacts import (
+    load_verified_result,
     load_workspace_result,
     matching_manifest,
     publish_result,
@@ -347,9 +345,12 @@ def run_transcribe(
     }
 
     with result_lock(result_dir):
-        if matching_manifest(manifest_path, audio=audio, request=request) is not None:
+        previous_manifest = matching_manifest(
+            manifest_path, audio=audio, request=request
+        )
+        if previous_manifest is not None:
             try:
-                load_result(manifest_path)
+                load_verified_result(manifest_path, previous_manifest)
             except ResultValidationError:
                 pass
             else:
@@ -372,10 +373,10 @@ def run_transcribe(
                 config_digest,
             )
             workspace_path = result_dir / "workspace" / "result.json"
-            workspace_valid = False
+            workspace_result = None
             if workspace_path.exists():
                 try:
-                    load_workspace_result(
+                    workspace_result = load_workspace_result(
                         workspace_path,
                         expected_audio_id=audio_id,
                         expected_config_digest=config_digest,
@@ -387,10 +388,8 @@ def run_transcribe(
                     logger.warning(
                         "Workspace result invalid: rebuilding from pipeline state."
                     )
-                else:
-                    workspace_valid = True
             pipeline_outcome: PipelineOutcome | None = None
-            if not workspace_valid:
+            if workspace_result is None:
                 if normalized_audio is None:
                     samples = decoder(audio_path)
                     if len(samples) != sample_count:
@@ -413,6 +412,7 @@ def run_transcribe(
                             provider_strategy,
                             policy,
                             audio_id=audio_id,
+                            audio_size=size,
                             config_digest=config_digest,
                             prepared_audio=normalized_audio,
                             prepared_vad=speech_intervals,
@@ -428,6 +428,7 @@ def run_transcribe(
                             provider_strategy,
                             policy,
                             audio_id=audio_id,
+                            audio_size=size,
                             config_digest=config_digest,
                             prepared_audio=normalized_audio,
                             prepared_vad=speech_intervals,
@@ -452,7 +453,7 @@ def run_transcribe(
                             report.first_start,
                             report.last_end,
                         )
-                    write_workspace_result(
+                    workspace_result = write_workspace_result(
                         workspace_path,
                         audio_id=audio_id,
                         config_digest=config_digest,
@@ -467,6 +468,9 @@ def run_transcribe(
                 audio=audio,
                 request=request,
                 replace_existing=True,
+                previous_manifest=previous_manifest,
+                existing_bundle_checked=True,
+                workspace_result=workspace_result,
             ).resolve()
             return TranscribeOutcome(manifest, pipeline_outcome)
 

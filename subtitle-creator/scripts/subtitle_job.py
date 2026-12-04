@@ -246,16 +246,7 @@ def _validate_items(payload: dict[str, Any]) -> None:
 
 
 def validate_subtitle_options(options: Any) -> dict[str, Any]:
-    if not isinstance(options, dict):
-        raise SubtitleJobError("subtitle_options has invalid fields")
-    options = dict(options)
-    # 兼容旧任务的 tail_factor 字段，保留校正与切分参数。
-    legacy_tail = options.pop("tail_factor", Decimal("1.1"))
-    if isinstance(legacy_tail, float):
-        legacy_tail = Decimal(str(legacy_tail))
-    if _decimal_number(legacy_tail, "tail_factor") != Decimal("1.1"):
-        raise SubtitleJobError("legacy tail_factor must be 1.1")
-    if set(options) != set(DEFAULT_SUBTITLE_OPTIONS):
+    if not isinstance(options, dict) or set(options) != set(DEFAULT_SUBTITLE_OPTIONS):
         raise SubtitleJobError("subtitle_options has invalid fields")
     if type(options["target_chars"]) is not int or options["target_chars"] <= 0:
         raise SubtitleJobError("target_chars must be a positive integer")
@@ -657,10 +648,7 @@ def publish_transcript(
         new_job = {
             **job,
             "status": "transcription_bound",
-            "changed_segment_ids": compare_normalized_correction(
-                read_json_object(baseline_path, decimal_numbers=True),
-                read_json_object(normalized_path, decimal_numbers=True),
-            ),
+            "changed_segment_ids": [],
             "artifacts": {
                 "normalized_transcript": str(normalized_path),
                 "before_correction": str(baseline_path),
@@ -668,7 +656,11 @@ def publish_transcript(
                 "subtitle": None,
             },
         }
-        validate_job(job_path, new_job, results_dir=results_dir)
+        transcripts = validate_job(
+            job_path, new_job, results_dir=results_dir, allow_stale_derived=True
+        )
+        assert transcripts is not None
+        new_job["changed_segment_ids"] = transcripts.changed_segment_ids
     except BaseException:
         # 清理失败只记录警告，保留原始发布异常。
         _cleanup_transcript_files(job_path.parent, candidate_paths)

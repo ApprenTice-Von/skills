@@ -36,13 +36,20 @@ def load_manifest(path: str | Path) -> ResultManifest:
     return cast(ResultManifest, manifest_payload)
 
 
-def load_result(path: str | Path) -> TranscriptionResult:
-    """Read and validate a portable bundle, without logs or private workspace files."""
-    manifest = load_manifest(path)
-    manifest_path = Path(path).resolve()
+def _load_result_from_manifest(
+    path: str | Path,
+    manifest: ResultManifest,
+) -> TranscriptionResult:
+    """Read and validate the transcript artifact against an already validated manifest."""
+    try:
+        manifest_path = Path(path).resolve()
+    except (OSError, RuntimeError, TypeError) as exc:
+        raise ResultValidationError("Invalid result manifest path.") from exc
     transcript_path = _artifact_path(
         manifest_path.parent, manifest["artifacts"]["transcript"], "transcript"
     )
+    if transcript_path == manifest_path:
+        raise ResultValidationError("Transcript must be separate from the manifest.")
     if not transcript_path.is_file():
         raise ResultValidationError("transcript artifact must be a file.")
 
@@ -75,3 +82,13 @@ def load_result(path: str | Path) -> TranscriptionResult:
         manifest=manifest,
         transcript=transcript,
     )
+
+
+def load_result(
+    path: str | Path,
+    *,
+    manifest: ResultManifest | None = None,
+) -> TranscriptionResult:
+    """Read and validate a portable bundle, without logs or private workspace files."""
+    resolved_manifest = load_manifest(path) if manifest is None else manifest
+    return _load_result_from_manifest(path, resolved_manifest)

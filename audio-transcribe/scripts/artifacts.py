@@ -6,14 +6,18 @@ import math
 import os
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator
+from typing import Any, Generator, cast
 
 from audio_transcribe_contract import (
     PUBLIC_SCHEMA_VERSION,
     ResultManifest,
     ResultValidationError,
+    TranscriptionResult,
     load_manifest,
     load_result,
+)
+from audio_transcribe_contract import (
+    _loader as contract_loader,
 )
 
 from scripts.asr.alignment import (
@@ -99,6 +103,20 @@ def _resolve_artifact_path(manifest_path: Path, relative_path: Any) -> Path:
     return resolved
 
 
+type WorkspaceResult = tuple[AlignedTranscript, float, str, str]
+
+
+def load_verified_result(
+    manifest_path: Path,
+    manifest: ResultManifest,
+) -> TranscriptionResult:
+    """Validate transcript body against an already validated manifest."""
+    loader = getattr(contract_loader, "_load_result_from_manifest", None)
+    if callable(loader):
+        return cast(TranscriptionResult, loader(manifest_path, manifest))
+    return load_result(manifest_path)
+
+
 def write_workspace_result(
     workspace_path: Path,
     *,
@@ -109,7 +127,7 @@ def write_workspace_result(
     duration: float,
     provider: str,
     language: str,
-) -> None:
+) -> WorkspaceResult:
     alignment = AlignedTranscript(text, tuple(items))
     if not text.strip() or not items:
         raise ResultValidationError(
@@ -141,6 +159,7 @@ def write_workspace_result(
             ],
         },
     )
+    return (alignment, duration, provider, language)
 
 
 def load_workspace_result(
@@ -249,15 +268,19 @@ def _public_payload(
     provider: Any,
     language: Any,
     duration: Any,
+    workspace_result: WorkspaceResult | None = None,
 ) -> dict[str, Any]:
-    alignment, duration, provider, language = load_workspace_result(
-        workspace_path,
-        expected_audio_id=audio_id,
-        expected_config_digest=config_digest,
-        expected_provider=provider,
-        expected_language=language,
-        expected_duration=duration,
-    )
+    if workspace_result is None:
+        alignment, duration, provider, language = load_workspace_result(
+            workspace_path,
+            expected_audio_id=audio_id,
+            expected_config_digest=config_digest,
+            expected_provider=provider,
+            expected_language=language,
+            expected_duration=duration,
+        )
+    else:
+        alignment, duration, provider, language = workspace_result
     return {
         "schema_version": PUBLIC_SCHEMA_VERSION,
         "audio_id": audio_id,
@@ -299,6 +322,9 @@ def publish_result(
     audio: dict[str, Any],
     request: dict[str, Any],
     replace_existing: bool = False,
+    previous_manifest: ResultManifest | None = None,
+    existing_bundle_checked: bool = False,
+    workspace_result: WorkspaceResult | None = None,
 ) -> Path:
     """Validate a staged bundle, then publish its body and manifest last.
 
@@ -309,14 +335,17 @@ def publish_result(
     manifest_path = result_dir / "manifest.json"
     if manifest_path.exists() and not replace_existing:
         raise ResultValidationError("A complete result manifest already exists.")
-    previous = matching_manifest(manifest_path, audio=audio, request=request)
-    if previous is not None:
-        try:
-            load_result(manifest_path)
-        except ResultValidationError:
-            pass
-        else:
-            return manifest_path
+    if existing_bundle_checked:
+        previous = previous_manifest
+    else:
+        previous = matching_manifest(manifest_path, audio=audio, request=request)
+        if previous is not None:
+            try:
+                load_verified_result(manifest_path, previous)
+            except ResultValidationError:
+                pass
+            else:
+                return manifest_path
     transcript = _public_payload(
         result_dir / "workspace" / "result.json",
         audio_id=audio["id"],
@@ -324,6 +353,7 @@ def publish_result(
         provider=request.get("provider"),
         language=request.get("language"),
         duration=audio.get("duration"),
+        workspace_result=workspace_result,
     )
     transcript_bytes = pretty_json_bytes(transcript) + b"\n"
     digest = hashlib.sha256(transcript_bytes).hexdigest()

@@ -11,7 +11,7 @@ from scripts.asr.alignment import (
     CleanupReport,
     accept_provider_transcript,
     source_character_owners,
-    validate_alignment_contract,
+    validate_alignment,
 )
 from scripts.asr.segmentation import build_sentence_segments
 
@@ -62,9 +62,8 @@ def test_alignment_items_validate_strictly_without_reproducing_tokenizer(
     ]
 
     assert (
-        validate_alignment_contract(
-            text,
-            items,
+        validate_alignment(
+            AlignedTranscript(text, tuple(items)),
             duration=len(items) / 10,
             chunk_index=0,
             language="en",
@@ -92,13 +91,12 @@ def test_alignment_items_validate_strictly_without_reproducing_tokenizer(
         [AlignmentItem("Hello", 0.0, 1.0, 1.01), AlignmentItem("world", 1.0, 2.0)],
     ],
 )
-def test_validate_alignment_contract_rejects_text_coverage_order_and_time(
+def test_validate_alignment_rejects_text_coverage_order_and_time(
     items: list[AlignmentItem],
 ) -> None:
     with pytest.raises(AlignmentContractError) as exc_info:
-        validate_alignment_contract(
-            "Hello world",
-            items,
+        validate_alignment(
+            AlignedTranscript("Hello world", tuple(items)),
             duration=3.0,
             chunk_index=7,
             language="en",

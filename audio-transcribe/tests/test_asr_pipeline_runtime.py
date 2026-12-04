@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,7 +17,7 @@ from scripts.asr.chunking import (
     VadParameters,
 )
 from scripts.asr.pipeline import run_asr_pipeline as _run_asr_pipeline
-from scripts.asr.pipeline_types import ChunkTranscript
+from scripts.asr.pipeline_types import AsrPipelinePlan, ChunkTranscript, SourceIdentity
 from scripts.io_utils import sha256_file
 from scripts.process_logging import LoggingSession
 from scripts.utils import read_json, write_json
@@ -33,6 +35,7 @@ def run_asr_pipeline(audio_path, workspace, provider, policy, **kwargs):
         provider,
         policy,
         audio_id=sha256_file(audio_path),
+        audio_size=audio_path.stat().st_size,
         config_digest=TEST_CONFIG_DIGEST,
         **kwargs,
     )
@@ -231,21 +234,34 @@ def test_pipeline_does_not_modify_legacy_progress_or_metrics(
     assert metrics.read_bytes() == b"legacy metrics"
 
 
-def test_pipeline_rejects_caller_audio_identity_mismatch(
-    workspace_tmp_path: Path, fake_audio
+def test_source_identity_from_path(workspace_tmp_path: Path) -> None:
+    audio_path = workspace_tmp_path / "audio.m4a"
+    content = b"audio"
+    audio_path.write_bytes(content)
+
+    assert SourceIdentity.from_path(audio_path, FAKE_SAMPLE_COUNT) == SourceIdentity(
+        hashlib.sha256(content).hexdigest(), len(content), FAKE_SAMPLE_COUNT
+    )
+
+
+@pytest.mark.parametrize("source_change", [{"audio_id": "f" * 64}, {"size": 99}])
+def test_pipeline_rebuilds_plan_with_mismatched_source(
+    workspace_tmp_path: Path, fake_audio, source_change: dict[str, Any]
 ) -> None:
     audio_path = workspace_tmp_path / "audio.m4a"
     audio_path.write_bytes(b"audio")
+    workspace = workspace_tmp_path / "asr"
+    run_asr_pipeline(audio_path, workspace, FakeProvider(), FakePolicy())
+    plan_path = workspace / "asr_plan.json"
+    plan = AsrPipelinePlan.from_dict(read_json(plan_path))
+    stale_plan = replace(plan, source=replace(plan.source, **source_change))
+    write_json(plan_path, stale_plan.to_dict())
 
-    with pytest.raises(ValueError, match="expected audio identity"):
-        _run_asr_pipeline(
-            audio_path,
-            workspace_tmp_path / "asr",
-            FakeProvider(),
-            FakePolicy(),
-            audio_id="f" * 64,
-            config_digest=TEST_CONFIG_DIGEST,
-        )
+    provider = FakeProvider()
+    run_asr_pipeline(audio_path, workspace, provider, FakePolicy())
+
+    assert provider.transcribed_indices == [0, 1]
+    assert AsrPipelinePlan.from_dict(read_json(plan_path)) == plan
 
 
 @pytest.mark.parametrize("change", ["request", "execution", "planning", "vad"])

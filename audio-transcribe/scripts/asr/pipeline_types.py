@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -21,7 +20,7 @@ from scripts.asr.chunking import (
     VadParameters,
     validate_layouts,
 )
-from scripts.io_utils import canonical_sha256
+from scripts.io_utils import canonical_sha256, sha256_file
 
 
 def _require_exact_fields(data: Any, fields: set[str], name: str) -> dict[str, Any]:
@@ -182,22 +181,8 @@ class SourceIdentity:
 
     @classmethod
     def from_path(cls, path: Path, sample_count: int) -> SourceIdentity:
-        stat = path.stat()
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-        return cls(digest.hexdigest(), stat.st_size, sample_count, SAMPLE_RATE)
-
-    def file_matches(self, path: Path) -> bool:
-        stat = path.stat()
-        if self.size != stat.st_size:
-            return False
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-        return self.audio_id == digest.hexdigest()
+        size = path.stat().st_size
+        return cls(sha256_file(path), size, sample_count)
 
 
 @dataclass(frozen=True)

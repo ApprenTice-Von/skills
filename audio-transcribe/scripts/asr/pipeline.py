@@ -166,6 +166,7 @@ def _run_asr_pipeline(
     policy: ExecutionPolicy[ProviderT],
     *,
     audio_id: str,
+    audio_size: int,
     config_digest: str,
     prepared_audio: NormalizedAudio | None = None,
     prepared_vad: list[tuple[int, int]] | None = None,
@@ -182,11 +183,12 @@ def _run_asr_pipeline(
     }
     plan = load_matching_plan(
         paths["plan"],
-        audio_path,
         request,
         policy.execution_identity,
         DEFAULT_VAD_PARAMETERS,
         policy.planning_parameters,
+        audio_id=audio_id,
+        audio_size=audio_size,
     )
     logger.info(
         "ASR plan cache: status=%s workspace=%s",
@@ -195,8 +197,6 @@ def _run_asr_pipeline(
     )
     results: dict[str, ChunkTranscript] = {}
     if plan is not None:
-        if plan.source.audio_id != audio_id:
-            raise ValueError("ASR plan does not match the expected audio identity.")
         logger.info("ASR plan: status=reused chunks=%d", len(plan.chunks))
         results = load_chunk_results(workspace_dir, plan)
         if len(results) == len(plan.chunks):
@@ -230,11 +230,7 @@ def _run_asr_pipeline(
         results = {}
 
     if plan is None:
-        source = SourceIdentity.from_path(audio_path, audio.sample_count)
-        if source.audio_id != audio_id:
-            raise ValueError(
-                "Decoded source does not match the expected audio identity."
-            )
+        source = SourceIdentity(audio_id, audio_size, audio.sample_count)
         vad_was_created = False
         if prepared_vad is not None:
             speech = validate_vad_intervals(prepared_vad, source)
@@ -389,6 +385,7 @@ def run_asr_pipeline(
     policy: ExecutionPolicy[ProviderT],
     *,
     audio_id: str,
+    audio_size: int,
     config_digest: str,
     prepared_audio: NormalizedAudio | None = None,
     prepared_vad: list[tuple[int, int]] | None = None,
@@ -409,6 +406,7 @@ def run_asr_pipeline(
             provider,
             policy,
             audio_id=audio_id,
+            audio_size=audio_size,
             config_digest=config_digest,
             prepared_audio=prepared_audio,
             prepared_vad=prepared_vad,

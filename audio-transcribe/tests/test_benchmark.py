@@ -483,6 +483,54 @@ def test_linear_memory_distance_and_language_normalization() -> None:
     assert comparison["native_punctuation"] == 0
 
 
+def test_edit_distance_matches_naive_dp_across_edge_and_long_sequences() -> None:
+    import random
+
+    def naive_dp(left: list[object], right: list[object]) -> int:
+        previous = list(range(len(right) + 1))
+        for row, left_item in enumerate(left, 1):
+            current = [row]
+            for col, right_item in enumerate(right, 1):
+                current.append(
+                    min(
+                        current[-1] + 1,
+                        previous[col] + 1,
+                        previous[col - 1] + (left_item != right_item),
+                    )
+                )
+            previous = current
+        return previous[-1]
+
+    cases: list[tuple[list[object], list[object]]] = [
+        ([], []),
+        ([], ["a", "b", "c"]),
+        (["a", "b", "c"], []),
+        (["a"], ["a"]),
+        (["a"], ["b"]),
+        (["a"] * 10, ["a"] * 4),
+        (["a", "b"] * 5, ["b", "a"] * 5),
+        (["hello", "world", "hello"], ["world", "hello", "there"]),
+        ([1, 2, 3, 2, 1], [2, 3, 4, 1]),
+        (["甲", "乙", "丙", "丁"] * 20, ["甲", "丙", "丁", "戊"] * 18),
+    ]
+    rng = random.Random(20261204)
+    alphabet = ["a", "b", "c", "d", "甲", "乙"]
+    for _ in range(80):
+        left = [rng.choice(alphabet) for _ in range(rng.randint(0, 75))]
+        right = [rng.choice(alphabet) for _ in range(rng.randint(0, 75))]
+        cases.append((left, right))
+
+    for left, right in cases:
+        expected = naive_dp(left, right)
+        assert edit_distance(left, right) == expected
+        assert edit_distance(right, left) == expected
+
+    # Multi-word bit-vector path (> 128 tokens) with word tokens and duplicates.
+    long_left = [f"w{i % 13}" for i in range(180)]
+    long_right = [f"w{(i + (1 if i % 7 == 0 else 0)) % 13}" for i in range(172)]
+    assert edit_distance(long_left, long_right) == naive_dp(long_left, long_right)
+
+
 def test_reference_comparison_uses_reference_denominator_and_symmetric_t2s() -> None:
     comparison = compare_reference("甲乙丙", "甲乙", "zh")
 

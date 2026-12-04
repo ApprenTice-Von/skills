@@ -538,3 +538,96 @@ def test_run_codex_batch_retry_failed_and_main_cli(
     assert rc_retry == orch.EXIT_OK
     assert retry_calls == [1]
     assert json.loads(state_file.read_text(encoding="utf-8"))["tasks"]["j1"]["status"] == "done"
+
+
+def test_load_batch_queue_rejects_jsonl_in_json_file_and_ref_images_alias(tmp_path: Path) -> None:
+    jsonl_as_json = tmp_path / "misnamed.json"
+    jsonl_as_json.write_text(
+        json.dumps({"id": "t1", "prompt": "a"})
+        + "\n"
+        + json.dumps({"id": "t2", "prompt": "b"})
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(orch.OrchestratorError, match="Invalid JSON") as exc_json:
+        orch.load_batch_queue(jsonl_as_json)
+    assert exc_json.value.exit_code == orch.EXIT_USAGE_OR_POLICY
+
+    with_images = tmp_path / "img_ok.json"
+    with_images.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "img1",
+                    "kind": "imagegen",
+                    "prompt": "Cover",
+                    "output": "out.png",
+                    "images": ["ref.png"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    tasks = orch.load_batch_queue(with_images)
+    assert tasks[0].images == (Path("ref.png"),)
+
+    with_ref_images = tmp_path / "img_alias.json"
+    with_ref_images.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "img1",
+                    "kind": "imagegen",
+                    "prompt": "Cover",
+                    "output": "out.png",
+                    "ref_images": ["ref.png"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(orch.OrchestratorError, match="ref_images") as exc_alias:
+        orch.load_batch_queue(with_ref_images)
+    assert exc_alias.value.exit_code == orch.EXIT_USAGE_OR_POLICY
+
+
+def test_load_batch_state_verifies_queue_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ORCHESTRATOR_CHILD_HARNESS", raising=False)
+    exe = tmp_path / "codex.exe"
+    exe.write_bytes(b"")
+
+    queue_a = tmp_path / "queue_a.json"
+    queue_b = tmp_path / "queue_b.json"
+    state_file = tmp_path / "shared.state.json"
+    queue_a.write_text(json.dumps([{"id": "same-id", "prompt": "from A"}]), encoding="utf-8")
+    queue_b.write_text(json.dumps([{"id": "same-id", "prompt": "from B"}]), encoding="utf-8")
+
+    rc_a = orch.run_codex_batch(
+        exe,
+        queue_path=queue_a,
+        state_path=state_file,
+        executor=lambda *_args, **_kwargs: orch.EXIT_OK,
+    )
+    assert rc_a == orch.EXIT_OK
+
+    # Equivalent normalized path (relative from tmp_path) succeeds.
+    monkeypatch.chdir(tmp_path)
+    loaded = orch.load_batch_state(state_file, queue_path=Path("queue_a.json"))
+    assert loaded["tasks"]["same-id"]["status"] == "done"
+
+    # Reusing the same state file with another queue raises OrchestratorError.
+    with pytest.raises(orch.OrchestratorError, match="belongs to queue") as exc_mismatch:
+        orch.run_codex_batch(
+            exe,
+            queue_path=queue_b,
+            state_path=state_file,
+            executor=lambda *_args, **_kwargs: pytest.fail("should not execute mismatched queue"),
+        )
+    assert exc_mismatch.value.exit_code == orch.EXIT_USAGE_OR_POLICY
+
+    # Missing queue path in state file also raises OrchestratorError.
+    state_file.write_text(json.dumps({"tasks": {}}), encoding="utf-8")
+    with pytest.raises(orch.OrchestratorError, match="missing a valid 'queue'"):
+        orch.load_batch_state(state_file, queue_path=queue_a)
