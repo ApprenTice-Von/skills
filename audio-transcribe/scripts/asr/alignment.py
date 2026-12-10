@@ -19,6 +19,10 @@ class AlignmentContractError(RuntimeError):
     """Provider text and timestamp items violate the alignment contract."""
 
 
+class AlignmentEndOutOfBoundsError(AlignmentContractError):
+    """An otherwise valid alignment item extends past the audio end."""
+
+
 @dataclass(frozen=True)
 class AlignmentItem:
     text: str
@@ -56,8 +60,9 @@ def _contract_error(
     expected: Any,
     actual: Any,
     reason: str,
+    error_type: type[AlignmentContractError] = AlignmentContractError,
 ) -> AlignmentContractError:
-    return AlignmentContractError(
+    return error_type(
         "ASR alignment contract mismatch: "
         f"chunk={chunk_index}, language={language}, item_index={item_index}, "
         f"expected={expected!r}, actual={actual!r}, reason={reason}"
@@ -196,13 +201,12 @@ def validate_alignment(
             and item.start >= 0.0
             and item.start >= previous_end
             and item.end > item.start
-            and item.end <= duration
             and (
                 item.probability is None
                 or (math.isfinite(item.probability) and 0.0 <= item.probability <= 1.0)
             )
         )
-        if not valid:
+        if not valid or item.end > duration:
             raise _contract_error(
                 chunk_index=chunk_index,
                 language=language,
@@ -210,6 +214,9 @@ def validate_alignment(
                 expected=f"finite ordered time satisfying 0 <= start < end <= {duration}",
                 actual=item,
                 reason="invalid timestamp item",
+                error_type=AlignmentEndOutOfBoundsError
+                if valid
+                else AlignmentContractError,
             )
         previous_end = item.end
 
@@ -217,15 +224,9 @@ def validate_alignment(
 def _validate_provider_candidate(
     alignment: AlignedTranscript,
     *,
-    duration: float,
     chunk_index: int | str,
     language: str,
 ) -> None:
-    if not math.isfinite(duration) or duration < 0:
-        raise AlignmentContractError(
-            "Alignment duration must be finite and non-negative."
-        )
-    previous_end = 0.0
     for index, item in enumerate(alignment.items):
         numeric_values = (item.start, item.end)
         probability = item.probability
@@ -241,26 +242,15 @@ def _validate_provider_candidate(
             and math.isfinite(probability)
             and 0.0 <= probability <= 1.0
         )
-        if not (
-            valid_numbers
-            and item.start >= 0.0
-            and item.start >= previous_end
-            and item.end >= item.start
-            and item.end <= duration
-            and valid_probability
-        ):
+        if not (valid_numbers and item.end >= item.start and valid_probability):
             raise _contract_error(
                 chunk_index=chunk_index,
                 language=language,
                 item_index=index,
-                expected=(
-                    "finite ordered provider time satisfying "
-                    f"0 <= start <= end <= {duration}"
-                ),
+                expected="finite provider time satisfying start <= end and valid probability",
                 actual=item,
                 reason="invalid provider timestamp item",
             )
-        previous_end = item.end
 
 
 def accept_provider_transcript(
@@ -273,7 +263,6 @@ def accept_provider_transcript(
     """Preserve Provider times, remove zero-duration items, and validate the result."""
     _validate_provider_candidate(
         candidate,
-        duration=duration,
         chunk_index=chunk_index,
         language=language,
     )

@@ -350,8 +350,10 @@ def test_acceptance_aggregates_many_zero_duration_items_without_text_in_report()
         AlignmentItem("word", -0.0001, 0.1),
         AlignmentItem("word", 0.2, 0.1),
         AlignmentItem("word", 0.0, float("inf")),
+        AlignmentItem("word", float("inf"), float("inf")),
         AlignmentItem("word", 0.0, 1.1),
         AlignmentItem("word", 0.0, 0.5, float("nan")),
+        AlignmentItem("word", 0.5, 0.5, float("nan")),
     ],
 )
 def test_acceptance_rejects_nonrecoverable_timestamp_damage(

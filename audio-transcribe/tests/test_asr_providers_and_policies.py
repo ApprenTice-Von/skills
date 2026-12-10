@@ -10,9 +10,14 @@ from types import ModuleType, SimpleNamespace
 import numpy as np
 import pytest
 
-from scripts.asr.alignment import CleanupReport, accept_provider_transcript
-from scripts.asr.chunking import ChunkLayout, NormalizedAudio
+from scripts.asr.alignment import (
+    CleanupReport,
+    TranscriptWord,
+    accept_provider_transcript,
+)
+from scripts.asr.chunking import SAMPLE_RATE, ChunkLayout, NormalizedAudio
 from scripts.asr.execution import Qwen3AsrCudaPolicy, WhisperCpuPolicy
+from scripts.asr.pipeline_types import ChunkTranscript
 from scripts.asr.providers import Qwen3AsrProvider, WhisperProvider
 from scripts.config import QWEN3_ASR_DEVICE_MAP, QWEN3_ASR_DTYPE
 from scripts.process_logging import LoggingSession, get_logger
@@ -451,3 +456,84 @@ def test_qwen_policy_logs_batch_and_isolated_failure_tracebacks(
     assert "RuntimeError: batch" in log_text
     assert "RuntimeError: bad" in log_text
     assert log_text.count("Traceback (most recent call last)") == 2
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "no_split", "bad_subchunk"])
+def test_qwen_retries_boundary_failure_using_local_silence_splits(monkeypatch, outcome):
+    start = SAMPLE_RATE
+    end = 101 * SAMPLE_RATE
+    parent = ChunkLayout(7, start, end, "audio_end", end - start)
+    audio = NormalizedAudio(np.zeros(end, dtype=np.float32))
+    policy = Qwen3AsrCudaPolicy()
+    identity = policy.execution_identity(audio.sample_count)
+    checked_thresholds = []
+
+    def detect_speech(clip, parameters):
+        assert clip.sample_count == 100 * SAMPLE_RATE
+        threshold = parameters.min_silence_duration_ms
+        checked_thresholds.append(threshold)
+        if outcome != "no_split" and threshold <= 120:
+            return [(0, 49 * SAMPLE_RATE), (51 * SAMPLE_RATE, clip.sample_count)]
+        return [(0, clip.sample_count)]
+
+    monkeypatch.setattr(
+        "scripts.asr.execution.qwen3_asr_cuda.detect_speech_samples", detect_speech
+    )
+
+    def transcribe(_model, samples, layout):
+        assert samples.size == layout.sample_count
+        end_time = 1.0
+        if layout == parent or (outcome == "bad_subchunk" and layout.index == 1):
+            end_time = layout.sample_count / SAMPLE_RATE + 1
+        return ChunkTranscript(
+            layout.index,
+            layout.start_sample,
+            layout.end_sample,
+            "词",
+            (TranscriptWord("词", 0, end_time),),
+            {},
+            0.1,
+        )
+
+    def cache(transcript):
+        accepted, _ = accept_provider_transcript(
+            transcript.alignment, duration=100, chunk_index=parent.index, language="zh"
+        )
+        cached.append((transcript, accepted))
+
+    model = object()
+    provider = SimpleNamespace(
+        name="qwen3-asr",
+        language="zh",
+        transcribe_one=transcribe,
+        transcribe_batch=lambda model, pairs: [
+            transcribe(model, *pair) for pair in pairs
+        ],
+    )
+    cached = []
+    failures = policy.execute(
+        provider, audio, [parent], identity, cache, prepared_model=model
+    )
+
+    if outcome != "recovered":
+        assert not cached
+        failure = str(failures["chunk_007"])
+        assert "chunk=7" in failure
+        assert "silence split retry failed" in failure
+        if outcome == "no_split":
+            assert "No legal silence split at or above 60 ms" in failure
+            assert checked_thresholds[-1] == 60
+        else:
+            assert "chunk_007/1" in failure
+        return
+
+    assert not failures
+    assert checked_thresholds == [300, 240, 180, 120]
+    [(transcript, accepted)] = cached
+    assert (transcript.chunk_index, transcript.start_sample, transcript.end_sample) == (
+        7,
+        start,
+        end,
+    )
+    assert accepted.text == "词 词"
+    assert [(word.start, word.end) for word in accepted.items] == [(0, 1), (50, 51)]

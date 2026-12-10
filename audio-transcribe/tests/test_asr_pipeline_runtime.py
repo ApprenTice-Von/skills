@@ -96,7 +96,7 @@ class ZeroDurationProvider(FakeProvider):
             layout.end_sample,
             "echo echo",
             (
-                TranscriptWord("echo", 0.1004, 0.1004, 0.9),
+                TranscriptWord("echo", 116.32, 116.32, 0.9),
                 TranscriptWord("echo", 0.1004, 0.5, 0.8),
             ),
             {"provider": "fake"},
@@ -591,7 +591,7 @@ def test_rejected_provider_candidate_is_not_written_to_chunk_cache(
     audio_path.write_bytes(b"audio")
     workspace = workspace_tmp_path / "asr"
 
-    with pytest.raises(AlignmentContractError, match="invalid provider timestamp"):
+    with pytest.raises(AlignmentContractError, match="invalid timestamp item"):
         run_asr_pipeline(audio_path, workspace, InvalidProvider(), FakePolicy())
 
     assert not (workspace / "chunk_results" / "chunk_000.json").exists()

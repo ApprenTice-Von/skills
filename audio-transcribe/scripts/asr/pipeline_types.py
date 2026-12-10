@@ -149,6 +149,23 @@ def validate_production_request(
             or not provider_request["model_language"]
         ):
             raise ValueError("Invalid ASR Qwen execution configuration.")
+        retry = execution_policy.get("silence_split_retry")
+        if not isinstance(retry, dict):
+            raise ValueError("Invalid ASR silence split retry configuration.")
+        minimum_silence = _require_int(
+            retry.get("min_silence_duration_ms"), "ASR retry minimum silence", minimum=1
+        )
+        _require_int(retry.get("silence_step_ms"), "ASR retry silence step", minimum=1)
+        if minimum_silence > vad_parameters.min_silence_duration_ms:
+            raise ValueError("ASR retry minimum silence exceeds initial VAD silence.")
+        PlanningParameters(
+            min_chunk_samples=_require_int(
+                retry.get("min_chunk_samples"), "ASR retry minimum chunk", minimum=1
+            ),
+            max_chunk_samples=_require_int(
+                retry.get("max_chunk_samples"), "ASR retry maximum chunk", minimum=1
+            ),
+        )
     for key, value in asdict(vad_parameters).items():
         if value is not None and _require_number(value, f"VAD {key}") < 0:
             raise ValueError(f"Invalid VAD {key}.")
@@ -466,10 +483,7 @@ class ChunkTranscript:
                     or report.last_end is None
                     or not math.isfinite(report.first_start)
                     or not math.isfinite(report.last_end)
-                    or report.first_start < 0
                     or report.last_end < report.first_start
-                    or report.last_end
-                    > (self.end_sample - self.start_sample) / SAMPLE_RATE
                 )
             )
         ):

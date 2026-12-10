@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import pairwise
 from typing import Iterable, Literal
 
 from scripts.asr.chunking.optimizer import optimize_chunk_boundaries
+from scripts.asr.chunking.timeline import normalize_speech_intervals
 from scripts.asr.chunking.types import (
     BOUNDARY_AUDIO_END,
     BOUNDARY_HARD,
@@ -223,3 +225,49 @@ def plan_chunks(
     if not ranked:
         raise ValueError("Unable to build a valid chunk layout.")
     return min(ranked, key=lambda item: item[0])[1]
+
+
+def plan_silence_split(
+    sample_count: int,
+    speech_intervals: Iterable[tuple[int, int]],
+    parameters: PlanningParameters,
+) -> tuple[ChunkLayout, ...]:
+    if sample_count < 2 * parameters.min_chunk_samples:
+        return ()
+    split_parameters = replace(
+        parameters,
+        max_chunk_samples=min(parameters.max_chunk_samples, sample_count - 1),
+    )
+    speech = normalize_speech_intervals(sample_count, speech_intervals)
+    layouts = plan_chunks(
+        sample_count,
+        speech,
+        group_size=1,
+        count_strategy="full",
+        parameters=split_parameters,
+    )
+    if any(layout.end_boundary == BOUNDARY_HARD for layout in layouts):
+        return ()
+
+    edges = ((0, 0), *speech, (sample_count, sample_count))
+    silence = [
+        (left[1], right[0]) for left, right in pairwise(edges) if left[1] < right[0]
+    ]
+    centered = [0]
+    for layout in layouts[:-1]:
+        cut = layout.end_sample
+        centered.append(
+            next(((lo + hi) // 2 for lo, hi in silence if lo <= cut <= hi), cut)
+        )
+    centered.append(sample_count)
+    if any(
+        not split_parameters.min_chunk_samples
+        <= end - start
+        <= split_parameters.max_chunk_samples
+        for start, end in pairwise(centered)
+    ):
+        return layouts
+    return tuple(
+        replace(layout, start_sample=start, end_sample=end)
+        for layout, (start, end) in zip(layouts, pairwise(centered), strict=True)
+    )

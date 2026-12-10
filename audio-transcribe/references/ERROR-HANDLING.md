@@ -111,7 +111,8 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 
 - 完整转写必须包含非空文本和 timestamp item。
 - 清除零时长 item 后，合并时跳过空 chunk。若合并后的 transcript 为空，停止转写。
-- 时间戳、probability 校验失败，或 Provider 文本无法按原文顺序对应到 timestamp item 时，停止转写并保留原始错误。检查 Provider 和依赖，不修改产物或放宽校验。
+- Qwen 单块隔离推理后仍发生正时长块尾越界时，[尝试沿停顿重新切分该块](ARCHITECTURE.md#alignment-与规范化)。日志记录各轮停顿阈值和找到的子块长度。没有合法切法或子块校验失败时，报告原越界和局部重试失败原因。
+- 若时间戳、probability 或字符归属校验最终失败，停止转写并保留错误。检查 Provider 和依赖，不修改产物或放宽校验。
 - 保留由标点驱动的分段行为。如果句子输出看起来有误，检查 alignment item 和 segmentation 规则，不得手动编辑已发布的 `transcript.json`。
 - alignment 验证失败时，不得发布 `manifest.json`。
 - 如果文本规范化失败，或规范化后的文本与 item 不再对齐，停止执行，不得回退到未规范化的公共文本。

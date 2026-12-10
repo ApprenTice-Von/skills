@@ -45,6 +45,12 @@ def resolved_request(
             "group_size": 4,
             "count_strategy": "full",
             "batch_isolation": True,
+            "silence_split_retry": {
+                "min_silence_duration_ms": 60,
+                "silence_step_ms": 60,
+                "min_chunk_samples": 240000,
+                "max_chunk_samples": 1056000,
+            },
         }
     return {
         "provider": provider,
