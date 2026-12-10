@@ -69,10 +69,47 @@ def test_pytorch_build_check_runs_in_a_clean_process(monkeypatch) -> None:
     assert calls[0][1] == "-c"
 
 
-def test_report_has_provider_statuses_and_stable_shape() -> None:
-    report = check_dependencies.run_check(Path(__file__).resolve().parents[1])
-    assert set(report["providers"]) == {"faster-whisper", "qwen3-asr"}
-    assert report["overall_status"] in {"ready", "degraded", "not_ready"}
+def test_report_has_provider_statuses_and_stable_shape(
+    monkeypatch, tmp_path: Path
+) -> None:
+    (tmp_path / "pyproject.toml").touch()
+    (tmp_path / "uv.lock").touch()
+    monkeypatch.setattr(check_dependencies.shutil, "which", lambda _name: "uv")
+
+    def run_probe(command):
+        if command[0] == "uv":
+            return 0, "uv ready", ""
+        if command[-1] == check_dependencies.PYTORCH_PROBE:
+            return (
+                0,
+                '{"version":"2.7.1+cu126","cuda_build":"12.6","cuda_available":true}',
+                "",
+            )
+        return 0, '{"result":"importable"}', ""
+
+    monkeypatch.setattr(check_dependencies, "run_command", run_probe)
+    monkeypatch.setattr(
+        check_dependencies,
+        "ffmpeg_checks",
+        lambda _fix: [
+            check_dependencies.item(name, "pass", "binary", name, "ready")
+            for name in ("ffmpeg-binaries", "ffmpeg", "ffprobe")
+        ],
+    )
+    monkeypatch.setattr(
+        check_dependencies,
+        "model_check",
+        lambda check_id, *_args, **_kwargs: check_dependencies.item(
+            check_id, "pass", "model", "installed", "ready"
+        ),
+    )
+
+    report = check_dependencies.run_check(tmp_path)
+    assert report["providers"] == {
+        "faster-whisper": {"status": "ready"},
+        "qwen3-asr": {"status": "ready"},
+    }
+    assert report["overall_status"] == ("ready" if report["windows"] else "not_ready")
     assert all(
         {"id", "status", "expected", "actual", "message", "fix"} <= set(item)
         for item in report["checks"]

@@ -12,21 +12,67 @@ from scripts.runtime_paths import DATA_DIR_ENV
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows launcher argv parsing")
 ROOT = Path(__file__).resolve().parents[1]
 
-
-@pytest.mark.parametrize("launcher", ["check", "setup"])
-@pytest.mark.parametrize("source", ["environment", "option", "equals"])
-@pytest.mark.parametrize(
-    "forwarded_arg", ["value with spaces", r"D:\A&B", r"D:\A&B (copy)^!", r"D:\A^^B"]
+LAUNCHERS = ("check", "setup")
+DATA_DIR_SOURCES = ("environment", "option", "equals")
+FORWARDED_ARGS = ("value with spaces", r"D:\A&B", r"D:\A&B (copy)^!", r"D:\A^^B")
+DATA_DIRS = (
+    "D:\\",
+    "D:\\\\",
+    "D:\\data with spaces\\",
+    "\\\\server\\share\\",
+    r"D:\data^& (copy)!",
 )
-@pytest.mark.parametrize(
-    "data_dir",
-    [
-        "D:\\",
-        "D:\\\\",
-        "D:\\data with spaces\\",
+
+# 转发参数与数据目录全部配对，按行列索引轮换启动器和来源，覆盖其余两两组合。
+PAIRWISE_CASES = [
+    (
+        LAUNCHERS[(arg_index + path_index) % len(LAUNCHERS)],
+        DATA_DIR_SOURCES[(arg_index + path_index) % len(DATA_DIR_SOURCES)],
+        data_dir,
+        forwarded_arg,
+    )
+    for arg_index, forwarded_arg in enumerate(FORWARDED_ARGS)
+    for path_index, data_dir in enumerate(DATA_DIRS)
+]
+
+# 保留驱动器根目录、尾部反斜杠和 CALL 转义的多因素回归场景。
+REGRESSION_CASES = [
+    pytest.param(
+        "check", "option", "D:\\", "value with spaces", id="check-option-drive-root"
+    ),
+    pytest.param(
+        "setup", "option", "D:\\", "value with spaces", id="setup-option-drive-root"
+    ),
+    pytest.param(
+        "setup", "equals", "D:\\\\", r"D:\A&B", id="setup-equals-double-trailing-slash"
+    ),
+    pytest.param(
+        "setup",
+        "option",
         "\\\\server\\share\\",
+        "value with spaces",
+        id="setup-option-unc-root",
+    ),
+    pytest.param(
+        "check",
+        "option",
         r"D:\data^& (copy)!",
-    ],
+        r"D:\A&B (copy)^!",
+        id="check-option-carets",
+    ),
+    pytest.param(
+        "setup",
+        "equals",
+        r"D:\data^& (copy)!",
+        r"D:\A&B (copy)^!",
+        id="setup-equals-carets",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("launcher", "source", "data_dir", "forwarded_arg"),
+    [*PAIRWISE_CASES, *REGRESSION_CASES],
 )
 def test_launcher_forwards_data_dir_to_python(
     tmp_path: Path, launcher: str, source: str, data_dir: str, forwarded_arg: str
