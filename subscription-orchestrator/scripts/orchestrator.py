@@ -53,6 +53,16 @@ EXIT_USAGE_OR_POLICY = 2
 EXIT_QUOTA_EXHAUSTED = 3
 
 DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+CODEX_ASTRA_MODEL = "gpt-6.3-astra"
+CODEX_TARGET_MODELS: tuple[str, ...] = (DEFAULT_CODEX_MODEL, CODEX_ASTRA_MODEL)
+CODEX_MODEL_ALIASES: dict[str, str] = {
+    "sol": DEFAULT_CODEX_MODEL,
+    "6.2-sol": DEFAULT_CODEX_MODEL,
+    "gpt-6.2-sol": DEFAULT_CODEX_MODEL,
+    "astra": CODEX_ASTRA_MODEL,
+    "6.3-astra": CODEX_ASTRA_MODEL,
+    "gpt-6.3-astra": CODEX_ASTRA_MODEL,
+}
 CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 NEON_EFFORTS = ("low", "medium", "high", "xhigh")
 OPUS_EFFORTS = ("low", "medium", "high")
@@ -275,6 +285,14 @@ def decorate_prompt(prompt: str, *, include_guard: bool) -> str:
     return f"{ANTI_RECURSION_GUARD}\n\n{cleaned}"
 
 
+def resolve_codex_model(model: str) -> str:
+    """Resolve a Codex shortcut alias (`sol` / `astra`) or raw model slug."""
+    raw = model.strip()
+    if not raw:
+        raise OrchestratorError("Codex model must not be empty.", EXIT_USAGE_OR_POLICY)
+    return CODEX_MODEL_ALIASES.get(raw.lower(), raw)
+
+
 def resolve_agy_model(profile_or_model: str, effort: str) -> tuple[str, bool, bool]:
     """Resolve an Antigravity shortcut profile or raw model ID.
 
@@ -325,6 +343,7 @@ def build_codex_command(
     include_guard: bool = True,
 ) -> tuple[list[str], str | None]:
     """Construct a Codex CLI command and optional stdin payload."""
+    resolved_model = resolve_codex_model(model)
     if effort not in CODEX_EFFORTS:
         raise OrchestratorError(
             f"Codex effort must be one of {', '.join(CODEX_EFFORTS)}; got '{effort}'.",
@@ -333,8 +352,13 @@ def build_codex_command(
 
     cmd: list[str] = [str(executable), "exec"]
     if review:
+        if output_schema is not None:
+            raise OrchestratorError(
+                "`codex exec review` does not support `--output-schema`.",
+                EXIT_USAGE_OR_POLICY,
+            )
         cmd.append("review")
-        cmd.extend(["-m", model, "-c", f"model_reasoning_effort={effort}"])
+        cmd.extend(["-m", resolved_model, "-c", f"model_reasoning_effort={effort}"])
         if uncommitted:
             cmd.append("--uncommitted")
         if base:
@@ -351,8 +375,6 @@ def build_codex_command(
             cmd.append("--json")
         if output_file:
             cmd.extend(["-o", str(output_file)])
-        if output_schema:
-            cmd.extend(["--output-schema", str(output_schema)])
 
         if prompt is not None and prompt.strip():
             stdin_payload = decorate_prompt(prompt, include_guard=include_guard)
@@ -366,7 +388,7 @@ def build_codex_command(
     if prompt is None:
         raise OrchestratorError("Codex exec requires a prompt.", EXIT_USAGE_OR_POLICY)
 
-    cmd.extend(["-m", model, "-c", f"model_reasoning_effort={effort}", "-s", sandbox])
+    cmd.extend(["-m", resolved_model, "-c", f"model_reasoning_effort={effort}", "-s", sandbox])
     if cwd is not None:
         cmd.extend(["-C", str(cwd)])
     for image_path in images:
@@ -593,10 +615,17 @@ def probe_codex(
     codex_home = Path(env_map.get("CODEX_HOME", str(user_home / ".codex")))
     cached_models = load_codex_models_cache(codex_home / "models_cache.json")
     target_models: dict[str, list[str]] = {}
-    if DEFAULT_CODEX_MODEL in cached_models:
-        target_models[DEFAULT_CODEX_MODEL] = cached_models[DEFAULT_CODEX_MODEL]
-    elif cached_models:
-        notes.append(f"{DEFAULT_CODEX_MODEL} not found in local models_cache.json.")
+    missing_targets: list[str] = []
+    for target_slug in CODEX_TARGET_MODELS:
+        if target_slug in cached_models:
+            target_models[target_slug] = cached_models[target_slug]
+        else:
+            missing_targets.append(target_slug)
+    if cached_models and missing_targets:
+        notes.append(
+            f"{', '.join(missing_targets)} not found in local models_cache.json "
+            "(cache may need a fresh Codex session to refresh)."
+        )
 
     return HarnessProbe(
         name="codex",
@@ -1379,7 +1408,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     codex_p.add_argument("--prompt", help="Task prompt text, or '-' to read from stdin.")
     codex_p.add_argument("--prompt-file", type=Path, help="Read task prompt from a UTF-8 file.")
-    codex_p.add_argument("--model", default=DEFAULT_CODEX_MODEL, help="Codex model slug.")
+    codex_p.add_argument(
+        "--model",
+        default=DEFAULT_CODEX_MODEL,
+        help="Codex model slug or alias ('sol' -> gpt-6.2-sol, 'astra' -> gpt-6.3-astra; default: gpt-6.2-sol).",
+    )
     codex_p.add_argument(
         "--effort",
         choices=CODEX_EFFORTS,
@@ -1436,7 +1469,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Attach reference image(s) for style consistency or editing.",
     )
     img_p.add_argument("--size", help="Optional target size or aspect hint (e.g. 512x512, 16:9).")
-    img_p.add_argument("--model", default=DEFAULT_CODEX_MODEL, help="Codex model slug.")
+    img_p.add_argument(
+        "--model",
+        default=DEFAULT_CODEX_MODEL,
+        help="Codex model slug or alias ('sol' / 'astra'; default: gpt-6.2-sol).",
+    )
     img_p.add_argument(
         "--effort",
         choices=CODEX_EFFORTS,
@@ -1469,7 +1506,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Checkpoint state file path (defaults to '<queue>.state.json').",
     )
-    batch_p.add_argument("--model", default=DEFAULT_CODEX_MODEL, help="Default Codex model slug.")
+    batch_p.add_argument(
+        "--model",
+        default=DEFAULT_CODEX_MODEL,
+        help="Default Codex model slug or alias ('sol' / 'astra'; default: gpt-6.2-sol).",
+    )
     batch_p.add_argument(
         "--effort",
         choices=CODEX_EFFORTS,

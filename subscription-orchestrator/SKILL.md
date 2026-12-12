@@ -1,6 +1,6 @@
 ---
 name: subscription-orchestrator
-description: 统筹利用 ChatGPT Plus 与 Google AI Pro 订阅资源，指导 Agent 按任务类型在 Codex CLI（gpt-6.2-sol）、Antigravity CLI（Gemini 4 Neon / Claude Opus 5.5）及订阅 Web 服务间进行跨 Harness 调度、思考强度选择、浏览器自动化与额度降级。适用于需要跨模型分工、调用另一侧 Harness 编码/审查/前端设计，或使用订阅内图像、视频、音乐、Notebook、Deep Research 与 Colab 能力的场景。
+description: 统筹利用 ChatGPT Plus 与 Google AI Pro 订阅资源，指导 Agent 按任务类型在 Codex CLI（gpt-6.2-sol / gpt-6.3-astra）、Antigravity CLI（Gemini 4 Neon / Claude Opus 5.5）及订阅 Web 服务间进行跨 Harness 调度、思考强度选择、浏览器自动化与额度降级。适用于需要跨模型分工、调用另一侧 Harness 编码/审查/前端设计，或使用订阅内图像、视频、音乐、Notebook、Deep Research 与 Colab 能力的场景。
 license: Apache-2.0
 metadata:
   Github: https://github.com/Apprentice-Geo/skills/tree/main/subscription-orchestrator
@@ -14,10 +14,11 @@ metadata:
 
 | 任务类型 | 首选 Harness / 资源 | 模型与模式 | 说明 |
 | --- | --- | --- | --- |
-| 常规工程编码、重构、调试、单测 | Codex CLI（优先）；Antigravity (`agy`) | `gpt-6.2-sol`（写入用 `workspace-write`）；`Gemini 4 Neon`（写入用 `--mode accept-edits`） | 两者均为主力工程模型；优先使用 Codex，不可用时使用 Neon |
-| 独立代码审查 / 交叉验证 | 非主写方 Harness | Codex `exec review`（`gpt-6.2-sol`）或 Antigravity `Neon`（`plan`） | 由未参与编写的一侧执行独立复核 |
-| UI、前端、可视化创意的**设计/规划（不编码）** | Antigravity (`agy`) | `Claude Opus 5.5`（`--mode plan`）或 `Gemini 4 Neon` | Opus 5.5 额度极少，严格只用于不写代码的设计与规划 |
-| UI、前端、可视化创意的**编码实现** | Antigravity (`agy`) | `Gemini 4 Neon`（`--mode accept-edits`） | Opus 5.5 与 Neon 的前端可视化水平均高于 GPT；Neon 亦可兼做规划 |
+| 常规工程编码、重构、调试、单测 | Codex CLI（优先）；Antigravity (`agy`) | `gpt-6.2-sol`（默认，写入用 `workspace-write`）；`Gemini 4 Neon`（写入用 `--mode accept-edits`） | `gpt-6.2-sol` 为 Codex 日常主力工程模型；Codex 不可用时使用 Neon |
+| 高难架构、复杂排错、深水区重构 | Codex CLI（优先）；Antigravity (`agy`) | `gpt-6.3-astra`（`--model astra`，配合 `high` / `xhigh`）；`Gemini 4 Neon`（`xhigh`） | `gpt-6.3-astra` 为 Codex 旗舰模型，用于高难度或长链路任务，按需选用以控制额度消耗 |
+| 独立代码审查 / 交叉验证 | 非主写方 Harness | Codex `exec review`（常规用 `gpt-6.2-sol`，关键把关用 `gpt-6.3-astra`）或 Antigravity `Neon`（`--mode plan`） | 由未参与编写的一侧执行只读独立复核 |
+| UI、前端、可视化创意的**设计/规划（不编码）** | Antigravity (`agy`) | `Claude Opus 5.5`（`--mode plan`）或 `Gemini 4 Neon`（`--mode plan`） | Opus 5.5 额度极少，严格只用于不写代码的设计与规划 |
+| UI、前端、可视化创意的**编码实现** | Antigravity (`agy`) | `Gemini 4 Neon`（`--mode accept-edits`） | 前端与可视化任务默认偏好交由 Antigravity 侧承担（节省旗舰模型额度）；Neon 亦可兼做规划 |
 | 图像生成与编辑 | 当前可用 Harness 内置能力 | Antigravity 内置生图（Nano Banana 2）或 Codex `$imagegen` | 优先使用可直出本地文件的订阅内能力 |
 | 视频、音乐/BGM、播客、深度研究、GPU、文档 | 订阅 Web 服务 | 见[订阅资源速查](references/subscription-catalog.md) | 任务涉及非编码专项资源时按需查阅 |
 
@@ -49,13 +50,13 @@ uv run --no-sync python -m scripts.orchestrator probe
 
 ### 2. 调用另一侧 Harness
 
-常规工程编码或代码审查（优先委托给 Codex `gpt-6.2-sol`）：
+常规工程编码或代码审查（优先委托给 Codex，默认 `gpt-6.2-sol`，高难/关键任务加 `--model astra` 使用 `gpt-6.3-astra`）：
 
 ```powershell
-# 独立代码审查（默认只读、gpt-6.2-sol、high）
+# 独立代码审查（默认只读、gpt-6.2-sol、high；高风险变更可加 --model astra --effort xhigh）
 uv run --no-sync python -m scripts.orchestrator run-codex --review --uncommitted --cwd "<repo-dir>"
 
-# 工程实现（显式开启 workspace-write）
+# 工程实现（显式开启 workspace-write；复杂架构/深水区重构加 --model astra）
 uv run --no-sync python -m scripts.orchestrator run-codex --sandbox workspace-write --effort high --cwd "<repo-dir>" --prompt "<自包含任务说明>"
 
 # 命令行图像生成或参考图衍生（自动开启 workspace-write 并注入 $imagegen）
@@ -70,6 +71,9 @@ UI/前端规划与实现，或 Codex 不可用时的工程编码与审查（委�
 ```powershell
 # UI / 视觉设计规划（Opus 5.5，强制 --mode plan，不写代码）
 uv run --no-sync python -m scripts.orchestrator run-agy --profile opus --effort high --cwd "<repo-dir>" --prompt "<设计规划要求>"
+
+# 只读独立代码审查或规划（Gemini 4 Neon，必须显式传 --mode plan，避免默认的 accept-edits）
+uv run --no-sync python -m scripts.orchestrator run-agy --profile neon --effort high --mode plan --cwd "<repo-dir>" --prompt "<审查或规划要求>"
 
 # UI / 前端实现，或 Codex 不可用时的工程实现（Gemini 4 Neon）
 uv run --no-sync python -m scripts.orchestrator run-agy --profile neon --effort high --mode accept-edits --cwd "<repo-dir>" --prompt "<实现要求>"
@@ -101,10 +105,11 @@ uv run --no-sync python -m scripts.orchestrator run-agy --profile neon --effort 
 
 ## 额度不足与降级规则
 
-- 任一 Harness 返回退出码 `3`、限额报错或探测状态非 `ready` 时，**本轮任务内不再继续调用该 Harness**，不盲目重试。
+- 任一模型或 Harness 返回退出码 `3`、限额报错或探测状态非 `ready` 时，**本轮任务内不再继续调用已限额的模型或不可用 Harness**，不盲目重试；同 Harness 下存在独立配额的替代模型时允许按下方顺序切换，若整条订阅线路限额则直接跨 Harness 降级。
 - 切换与降级顺序：
-  - `Claude Opus 5.5` 额度不足 → 改用 `Gemini 4 Neon`（`--profile neon --mode plan`）做规划与设计；
-  - Antigravity 整体不可用或额度不足 → 前端/设计任务降级回 Codex（在汇报中说明视觉方案可能需人工微调）或提示用户改用对应 Web 入口；
-  - Codex 不可用或额度不足 → 常规工程开发与审查切换至 Antigravity `Gemini 4 Neon`（同为主力工程模型；避免为常规编码消耗 Opus 5.5）。
+  - `Claude Opus 5.5` 额度不足 → 同在 Antigravity 内改用 `Gemini 4 Neon`（`--profile neon --mode plan`）做规划与设计；
+  - `gpt-6.3-astra` 单模型限额或未就绪 → 同在 Codex 内改用 `gpt-6.2-sol`；
+  - Antigravity 整体不可用或额度不足 → 前端/设计任务降级回 Codex（复杂视觉/前端优先 `gpt-6.3-astra`，常规用 `gpt-6.2-sol`，并在汇报中说明视觉方案可能需人工微调）或提示用户改用对应 Web 入口；
+  - Codex 整体不可用或额度不足 → 常规工程开发与审查切换至 Antigravity `Gemini 4 Neon`（同为主力工程模型；避免为常规编码消耗 Opus 5.5）。
 - **严禁静默切付费 API**：不得在订阅额度不足时使用 `OPENAI_API_KEY`、`GEMINI_API_KEY` 或 `GOOGLE_API_KEY` 走独立计费接口，也不得未经确认启用额外付费 Credits。
 - 发生切换或降级时，向用户明确说明原因、替代执行方及潜在差异。

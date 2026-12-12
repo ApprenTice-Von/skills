@@ -6,7 +6,7 @@
 
 | 任务类型 | 推荐订阅服务 | 入口 | 归属订阅 |
 | --- | --- | --- | --- |
-| 复杂推理 / 联网问答 | ChatGPT（GPT-6.2）、Gemini（Gemini 4 Neon） | `https://chatgpt.com/`、`https://gemini.google.com/` | Plus / Pro |
+| 复杂推理 / 联网问答 | ChatGPT（GPT-6.3 Astra / GPT-6.2）、Gemini（Gemini 4 Neon） | `https://chatgpt.com/`、`https://gemini.google.com/` | Plus / Pro |
 | 多来源深度研究报告 | ChatGPT Deep Research、Gemini Deep Research | ChatGPT / Gemini 内置 | Plus / Pro |
 | 网页端图片生成与编辑 | ChatGPT Images、Nano Banana（Gemini / AI Studio） | `https://chatgpt.com/images`、`https://gemini.google.com/`、`https://aistudio.google.com/` | Plus / Pro |
 | 短视频生成、分镜、延长与超分 | Google Flow（主）、Gemini Video Generation | `https://flow.google/`、`https://gemini.google.com/` | Google AI Pro |

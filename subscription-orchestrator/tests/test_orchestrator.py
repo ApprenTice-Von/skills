@@ -79,6 +79,19 @@ def test_load_codex_models_cache_reads_supported_efforts(tmp_path: Path) -> None
     assert loaded == {"gpt-6.2-sol": ["low", "high", "xhigh"]}
 
 
+def test_resolve_codex_model_aliases_and_validation() -> None:
+    assert orch.resolve_codex_model("sol") == "gpt-6.2-sol"
+    assert orch.resolve_codex_model("6.2-sol") == "gpt-6.2-sol"
+    assert orch.resolve_codex_model("astra") == "gpt-6.3-astra"
+    assert orch.resolve_codex_model("6.3-astra") == "gpt-6.3-astra"
+    assert orch.resolve_codex_model("gpt-6.3-astra") == "gpt-6.3-astra"
+    assert orch.resolve_codex_model("custom-codex-model") == "custom-codex-model"
+
+    with pytest.raises(orch.OrchestratorError) as exc_info:
+        orch.resolve_codex_model("   ")
+    assert exc_info.value.exit_code == orch.EXIT_USAGE_OR_POLICY
+
+
 def test_resolve_agy_model_profiles_and_limits() -> None:
     assert orch.resolve_agy_model("neon", "xhigh") == ("gemini-4-neon-xhigh", False, False)
     assert orch.resolve_agy_model("opus", "high") == ("claude-opus-5-5-high", True, False)
@@ -171,6 +184,7 @@ def test_build_codex_command_exec_and_review(tmp_path: Path) -> None:
     review_cmd, review_stdin = orch.build_codex_command(
         exe,
         prompt=None,
+        model="astra",
         review=True,
         base="main",
         cwd=tmp_path,
@@ -180,13 +194,22 @@ def test_build_codex_command_exec_and_review(tmp_path: Path) -> None:
         "exec",
         "review",
         "-m",
-        "gpt-6.2-sol",
+        "gpt-6.3-astra",
         "-c",
     ]
     assert "--base" in review_cmd
     assert "-s" not in review_cmd
     assert "-C" not in review_cmd
     assert review_stdin is None
+
+    with pytest.raises(orch.OrchestratorError, match="output-schema") as exc_schema:
+        orch.build_codex_command(
+            exe,
+            prompt=None,
+            review=True,
+            output_schema=tmp_path / "schema.json",
+        )
+    assert exc_schema.value.exit_code == orch.EXIT_USAGE_OR_POLICY
 
 
 def test_child_env_strips_paid_api_keys_and_sets_guard() -> None:
@@ -243,7 +266,11 @@ def test_probe_codex_and_agy_with_mock_runners(tmp_path: Path) -> None:
                     {
                         "slug": "gpt-6.2-sol",
                         "supported_reasoning_levels": [{"effort": "high"}],
-                    }
+                    },
+                    {
+                        "slug": "gpt-6.3-astra",
+                        "supported_reasoning_levels": [{"effort": "high"}, {"effort": "xhigh"}],
+                    },
                 ]
             }
         ),
@@ -255,13 +282,13 @@ def test_probe_codex_and_agy_with_mock_runners(tmp_path: Path) -> None:
     def codex_runner(cmd: object, _timeout: int, _env: object) -> tuple[int, str, str]:
         args = list(cmd) if isinstance(cmd, (list, tuple)) else []
         if "--version" in args:
-            return (0, "codex-cli 0.172.0", "")
+            return (0, "codex-cli 0.177.3", "")
         return (0, "Logged in using ChatGPT", "")
 
     def agy_runner(cmd: object, _timeout: int, _env: object) -> tuple[int, str, str]:
         args = list(cmd) if isinstance(cmd, (list, tuple)) else []
         if "--version" in args:
-            return (0, "1.5.18", "")
+            return (0, "1.5.22", "")
         return (
             0,
             (
@@ -276,12 +303,34 @@ def test_probe_codex_and_agy_with_mock_runners(tmp_path: Path) -> None:
     agy_probe = orch.probe_agy(env=env, home=tmp_path, runner=agy_runner)
 
     assert codex_probe.status == "ready"
-    assert codex_probe.target_models == {"gpt-6.2-sol": ["high"]}
+    assert codex_probe.target_models == {
+        "gpt-6.2-sol": ["high"],
+        "gpt-6.3-astra": ["high", "xhigh"],
+    }
+    assert codex_probe.notes == []
     assert agy_probe.status == "ready"
     assert agy_probe.target_models == {
         "neon": ["gemini-4-neon-high"],
         "opus": ["claude-opus-5-5-high"],
     }
+
+    # Missing gpt-6.3-astra in local cache emits a cache refresh note
+    (codex_home / "models_cache.json").write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-6.2-sol",
+                        "supported_reasoning_levels": [{"effort": "high"}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    partial_probe = orch.probe_codex(env=env, home=tmp_path, runner=codex_runner)
+    assert partial_probe.target_models == {"gpt-6.2-sol": ["high"]}
+    assert any("gpt-6.3-astra" in note for note in partial_probe.notes)
 
 
 def test_main_blocks_recursive_call_and_reports_quota_exit_code(

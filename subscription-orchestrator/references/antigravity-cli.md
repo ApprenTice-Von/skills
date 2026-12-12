@@ -1,6 +1,6 @@
 # Antigravity CLI (`agy`) 参考
 
-本文档记录在本地验证过的 Antigravity CLI（`agy.exe 1.5.18`）调用约定、精确模型 ID 与 Opus 5.5 额度保护规则，供跨 Harness 调用 Antigravity 时按需查阅。
+本文档记录在本地验证过的 Antigravity CLI（`agy.exe 1.5.22`）调用约定、精确模型 ID 与 Opus 5.5 额度保护规则，供跨 Harness 调用 Antigravity 时按需查阅。
 
 ## 本地验证基线
 
@@ -34,6 +34,7 @@ uv run --no-sync python -m scripts.orchestrator run-agy --dry-run --profile opus
 ```
 
 - 当 `--profile opus` 与非 `plan` 模式（如 `accept-edits`、`auto`）组合时，脚本会以退出码 `2` 拦截，提示改用 `--profile neon` 实现；仅在用户明确要求时才允许追加 `--allow-opus-write`。
+- `--profile neon` 默认使用 `--mode accept-edits`（可写模式）；用于只读调研、规划或独立代码审查时，务必显式传入 `--mode plan`。
 - 当提示词长度超过 8000 字符时，`run-agy` 自动通过 stdin 传入完整内容，避免触发 Windows 命令行长度限制。
 
 ## 原始 CLI 命令速查
