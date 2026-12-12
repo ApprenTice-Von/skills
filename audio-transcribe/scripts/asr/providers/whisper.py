@@ -19,6 +19,14 @@ from scripts.utils import path_to_posix
 logger = get_logger(__name__)
 
 
+def _provider_float(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, np.floating, np.integer)):
+        return float(value)
+    return value
+
+
 class WhisperProvider:
     name = "faster-whisper"
     source = "faster-whisper"
@@ -87,10 +95,10 @@ class WhisperProvider:
         words = tuple(
             TranscriptWord(
                 text=str(getattr(word, "word", "") or ""),
-                start=float(word.start),
-                end=float(word.end),
+                start=_provider_float(word.start),
+                end=_provider_float(word.end),
                 probability=(
-                    float(probability)
+                    _provider_float(probability)
                     if (probability := getattr(word, "probability", None)) is not None
                     else None
                 ),

@@ -4,10 +4,12 @@ import argparse
 import logging
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from benchmark import runner as benchmark
 from scripts import transcribe
+from scripts.asr.alignment import AlignedTranscript, AlignmentItem
 from scripts.process_logging import filtered_log_messages
 
 pytestmark = pytest.mark.usefixtures("installed_models")
@@ -107,6 +109,56 @@ def test_main_does_not_report_completion_when_transcription_fails(
     captured = capsys.readouterr()
     assert "Transcribe completed" not in captured.out
     assert "Transcription failed: boom" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("stage", "message"),
+    [
+        ("vad", "No usable speech detected for language identification."),
+        ("engine", "No recognizable speech remained after transcription."),
+    ],
+)
+def test_main_skips_no_speech_without_publishing_manifest(
+    stage: str,
+    message: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"fixture audio")
+    data_dir = tmp_path / "runtime"
+    original = transcribe.run_transcribe
+    args = [str(audio), "--data-dir", str(data_dir), "--provider", "faster-whisper"]
+    if stage == "engine":
+        args.extend(["--language", "zh"])
+
+    def must_not_detect(_samples):
+        pytest.fail("language detector should not run")
+
+    def engine(*_args):
+        assert stage == "engine"
+        return AlignedTranscript("嗯。", (AlignmentItem("嗯", 101.36, 101.36),))
+
+    def run(*args, **kwargs):
+        return original(
+            *args,
+            **kwargs,
+            decoder=lambda _: np.zeros(16_000, dtype=np.float32),
+            vad_detector=lambda _: [],
+            language_detector=must_not_detect,
+            engine=engine,
+        )
+
+    monkeypatch.setattr(transcribe, "run_transcribe", run)
+    assert transcribe.main(args) == transcribe.EXIT_CODE_NO_SPEECH == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    diagnostic, log = captured.err.splitlines()
+    assert diagnostic == f"Transcription skipped (no speech): {message}"
+    assert log.startswith("Full log: ")
+    assert Path(log.removeprefix("Full log: ")).is_file()
+    assert not list(data_dir.rglob("manifest.json"))
 
 
 def test_transcribe_parse_args_uses_provider() -> None:

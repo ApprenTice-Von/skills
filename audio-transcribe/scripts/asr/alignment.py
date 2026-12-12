@@ -3,15 +3,20 @@ from __future__ import annotations
 import math
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
+from itertools import groupby
+from logging import Logger
 from typing import Any, Final
 
 PUNCTUATION: Final = frozenset("，,；;。.!！？?")
+MAX_IN_BOUNDS_ZERO_DURATION_RUN: Final = 4
 ALIGNMENT_POLICY: Final = {
     "timestamp_resolution_ms": 0,
-    "zero_duration": "drop_item_and_owned_text",
-    "ordering": "strict",
+    "zero_duration": "merge_in_bounds_drop_runs_and_oob",
+    "max_in_bounds_zero_duration_run": MAX_IN_BOUNDS_ZERO_DURATION_RUN,
+    "bounds_reconciliation": "clamp_and_drop_oob",
+    "ordering": "reconcile_monotonic",
 }
 
 
@@ -39,9 +44,88 @@ class AlignedTranscript:
 
 @dataclass(frozen=True)
 class CleanupReport:
+    merged_zero_duration_items: int = 0
     dropped_zero_duration_items: int = 0
+    clamped_items: int = 0
+    dropped_out_of_bounds_items: int = 0
     first_start: float | None = None
     last_end: float | None = None
+
+    @property
+    def counts(self) -> tuple[int, int, int, int]:
+        return (
+            self.merged_zero_duration_items,
+            self.dropped_zero_duration_items,
+            self.clamped_items,
+            self.dropped_out_of_bounds_items,
+        )
+
+    @property
+    def has_changes(self) -> bool:
+        return any(self.counts)
+
+    def validate(self) -> None:
+        if any(type(count) is not int or count < 0 for count in self.counts):
+            raise AlignmentContractError("Invalid alignment cleanup report counts.")
+        if not self.has_changes:
+            if self.first_start is not None or self.last_end is not None:
+                raise AlignmentContractError("Invalid alignment cleanup report bounds.")
+        elif (
+            self.first_start is None
+            or self.last_end is None
+            or not _is_finite_number(self.first_start)
+            or not _is_finite_number(self.last_end)
+            or self.last_end < self.first_start
+        ):
+            raise AlignmentContractError("Invalid alignment cleanup report bounds.")
+
+    def combine(self, other: CleanupReport, *, offset: float = 0.0) -> CleanupReport:
+        starts = [
+            value
+            for value in (
+                self.first_start,
+                other.first_start + offset if other.first_start is not None else None,
+            )
+            if value is not None
+        ]
+        ends = [
+            value
+            for value in (
+                self.last_end,
+                other.last_end + offset if other.last_end is not None else None,
+            )
+            if value is not None
+        ]
+        return CleanupReport(
+            merged_zero_duration_items=(
+                self.merged_zero_duration_items + other.merged_zero_duration_items
+            ),
+            dropped_zero_duration_items=(
+                self.dropped_zero_duration_items + other.dropped_zero_duration_items
+            ),
+            clamped_items=self.clamped_items + other.clamped_items,
+            dropped_out_of_bounds_items=(
+                self.dropped_out_of_bounds_items + other.dropped_out_of_bounds_items
+            ),
+            first_start=min(starts, default=None),
+            last_end=max(ends, default=None),
+        )
+
+
+def log_cleanup_report(
+    logger: Logger, provider: str, chunk: str, report: CleanupReport
+) -> None:
+    if report.has_changes:
+        logger.warning(
+            "ASR timestamp cleanup: provider=%s chunk=%s action=reconcile "
+            "merged_zero_duration=%d dropped_zero_duration=%d clamped=%d "
+            "dropped_out_of_bounds=%d first_start=%.3f last_end=%.3f",
+            provider,
+            chunk,
+            *report.counts,
+            report.first_start,
+            report.last_end,
+        )
 
 
 # Transitional aliases for pipeline callers. There is only one item definition.
@@ -50,6 +134,15 @@ TranscriptWord = AlignmentItem
 
 def _is_skippable_source_character(char: str) -> bool:
     return char.isspace() or unicodedata.category(char).startswith("P")
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _contract_error(
@@ -76,8 +169,10 @@ def _walk_source_text(
     language: str,
     on_boundary: Callable[[int, int], None] | None = None,
 ) -> tuple[int | None, ...]:
+    if not isinstance(alignment.text, str):
+        raise AlignmentContractError("Provider alignment source text must be a string.")
     for item_index, item in enumerate(alignment.items):
-        if not item.text:
+        if not isinstance(item.text, str) or not item.text:
             raise _contract_error(
                 chunk_index=chunk_index,
                 language=language,
@@ -184,7 +279,7 @@ def validate_alignment(
     chunk_index: int | str = "alignment",
     language: str = "unknown",
 ) -> None:
-    if not math.isfinite(duration) or duration < 0:
+    if not _is_finite_number(duration) or duration < 0:
         raise AlignmentContractError(
             "Alignment duration must be finite and non-negative."
         )
@@ -196,14 +291,17 @@ def validate_alignment(
     previous_end = 0.0
     for index, item in enumerate(alignment.items):
         valid = (
-            math.isfinite(item.start)
-            and math.isfinite(item.end)
+            _is_finite_number(item.start)
+            and _is_finite_number(item.end)
             and item.start >= 0.0
             and item.start >= previous_end
             and item.end > item.start
             and (
                 item.probability is None
-                or (math.isfinite(item.probability) and 0.0 <= item.probability <= 1.0)
+                or (
+                    _is_finite_number(item.probability)
+                    and 0.0 <= item.probability <= 1.0
+                )
             )
         )
         if not valid or item.end > duration:
@@ -228,21 +326,16 @@ def _validate_provider_candidate(
     language: str,
 ) -> None:
     for index, item in enumerate(alignment.items):
-        numeric_values = (item.start, item.end)
         probability = item.probability
-        valid_numbers = all(
-            not isinstance(value, bool)
-            and isinstance(value, (int, float))
-            and math.isfinite(value)
-            for value in numeric_values
-        )
         valid_probability = probability is None or (
-            not isinstance(probability, bool)
-            and isinstance(probability, (int, float))
-            and math.isfinite(probability)
-            and 0.0 <= probability <= 1.0
+            _is_finite_number(probability) and 0.0 <= probability <= 1.0
         )
-        if not (valid_numbers and item.end >= item.start and valid_probability):
+        if not (
+            _is_finite_number(item.start)
+            and _is_finite_number(item.end)
+            and item.end >= item.start
+            and valid_probability
+        ):
             raise _contract_error(
                 chunk_index=chunk_index,
                 language=language,
@@ -259,8 +352,13 @@ def accept_provider_transcript(
     duration: float,
     chunk_index: int | str,
     language: str,
+    max_end_overrun_seconds: float | None = None,
 ) -> tuple[AlignedTranscript, CleanupReport]:
-    """Preserve Provider times, remove zero-duration items, and validate the result."""
+    """校验 candidate，按需触发块尾重试，再修复时间轴和字符归属。"""
+    if not _is_finite_number(duration) or duration < 0:
+        raise AlignmentContractError(
+            "Alignment duration must be finite and non-negative."
+        )
     _validate_provider_candidate(
         candidate,
         chunk_index=chunk_index,
@@ -271,21 +369,58 @@ def accept_provider_transcript(
         chunk_index=chunk_index,
         language=language,
     )
-    dropped_indexes = {
-        index for index, item in enumerate(candidate.items) if item.start == item.end
-    }
-    dropped_items = [candidate.items[index] for index in sorted(dropped_indexes)]
-    cleaned = AlignedTranscript(
-        "".join(
-            char
-            for char, owner in zip(candidate.text, owners, strict=True)
-            if owner not in dropped_indexes
-        ),
-        tuple(
-            item
-            for index, item in enumerate(candidate.items)
-            if index not in dropped_indexes
-        ),
+    if max_end_overrun_seconds is not None:
+        for index, item in enumerate(candidate.items):
+            if (
+                item.end > item.start
+                and item.end > duration + max_end_overrun_seconds + 1e-9
+            ):
+                raise _contract_error(
+                    chunk_index=chunk_index,
+                    language=language,
+                    item_index=index,
+                    expected=f"end <= {duration} + {max_end_overrun_seconds}",
+                    actual=(item.start, item.end),
+                    reason="positive-duration timestamp exceeds retry tolerance",
+                    error_type=AlignmentEndOutOfBoundsError,
+                )
+
+    positive: dict[int, AlignmentItem] = {}
+    zero_times: dict[int, float] = {}
+    surviving: list[int] = []
+    out_of_bounds: set[int] = set()
+    clamped: set[int] = set()
+    previous_end = 0.0
+    for index, item in enumerate(candidate.items):
+        if (
+            item.end < 0.0
+            or (item.start < 0.0 and item.end == 0.0)
+            or item.start >= duration
+            or previous_end >= duration
+        ):
+            out_of_bounds.add(index)
+            continue
+        start = max(0.0, previous_end, item.start)
+        end = min(duration, item.end)
+        if start != item.start or end != item.end:
+            clamped.add(index)
+        surviving.append(index)
+        if start < end:
+            positive[index] = replace(item, start=start, end=end)
+            previous_end = end
+        else:
+            zero_times[index] = start
+
+    groups, dropped_zero = _group_reconciled_items(
+        candidate.text, owners, surviving, positive, zero_times
+    )
+    cleaned = _clean_alignment(
+        candidate.text,
+        owners,
+        groups,
+        out_of_bounds | dropped_zero,
+        positive,
+        candidate.items,
     )
     if not cleaned.items and all(
         _is_skippable_source_character(char) for char in cleaned.text
@@ -297,12 +432,116 @@ def accept_provider_transcript(
         chunk_index=chunk_index,
         language=language,
     )
-    report = CleanupReport(
-        dropped_zero_duration_items=len(dropped_items),
-        first_start=min((item.start for item in dropped_items), default=None),
-        last_end=max((item.end for item in dropped_items), default=None),
+    merged_zero = zero_times.keys() - dropped_zero
+    modified = clamped | out_of_bounds | dropped_zero | merged_zero
+    return cleaned, CleanupReport(
+        merged_zero_duration_items=len(merged_zero),
+        dropped_zero_duration_items=len(dropped_zero),
+        clamped_items=len(clamped),
+        dropped_out_of_bounds_items=len(out_of_bounds),
+        first_start=min(
+            (candidate.items[index].start for index in modified), default=None
+        ),
+        last_end=max((candidate.items[index].end for index in modified), default=None),
     )
-    return cleaned, report
+
+
+def _group_reconciled_items(
+    text: str,
+    owners: tuple[int | None, ...],
+    surviving: list[int],
+    positive: dict[int, AlignmentItem],
+    zero_times: dict[int, float],
+) -> tuple[dict[int, list[int]], set[int]]:
+    groups = {index: [index] for index in positive}
+    dropped: set[int] = set()
+    if not zero_times:
+        return groups, dropped
+
+    first: dict[int, int] = {}
+    last: dict[int, int] = {}
+    for position, owner in enumerate(owners):
+        if owner is not None:
+            first.setdefault(owner, position)
+            last[owner] = position
+
+    runs = [
+        (is_positive, list(run))
+        for is_positive, run in groupby(surviving, key=positive.__contains__)
+    ]
+    previous: int | None = None
+    for index, (is_positive, run) in enumerate(runs):
+        if is_positive:
+            previous = run[-1]
+            continue
+        following = runs[index + 1][1][0] if index + 1 < len(runs) else None
+        if len(run) > MAX_IN_BOUNDS_ZERO_DURATION_RUN or (
+            previous is None and following is None
+        ):
+            dropped.update(run)
+            continue
+        if previous is None:
+            assert following is not None
+            target = following
+        elif following is None:
+            target = previous
+        else:
+            punct_before = any(
+                char in PUNCTUATION for char in text[last[previous] + 1 : first[run[0]]]
+            )
+            punct_after = any(
+                char in PUNCTUATION
+                for char in text[last[run[-1]] + 1 : first[following]]
+            )
+            if punct_before != punct_after:
+                target = following if punct_before else previous
+            else:
+                before = abs(zero_times[run[0]] - positive[previous].end)
+                after = abs(positive[following].start - zero_times[run[-1]])
+                target = previous if before <= after else following
+        if target == previous:
+            groups[target].extend(run)
+        else:
+            groups[target][:0] = run
+    return groups, dropped
+
+
+def _clean_alignment(
+    source: str,
+    owners: tuple[int | None, ...],
+    groups: dict[int, list[int]],
+    dropped: set[int],
+    positive: dict[int, AlignmentItem],
+    original: tuple[AlignmentItem, ...],
+) -> AlignedTranscript:
+    characters: list[str] = []
+    first: dict[int, int] = {}
+    last: dict[int, int] = {}
+    for char, owner in zip(source, owners, strict=True):
+        if owner in dropped:
+            continue
+        if owner is not None:
+            first.setdefault(owner, len(characters))
+            last[owner] = len(characters)
+        characters.append(char)
+
+    cleaned_text = "".join(characters)
+    items: list[AlignmentItem] = []
+    for index, members in groups.items():
+        item = positive[index]
+        if len(members) > 1:
+            probabilities = [
+                probability
+                for member in members
+                if (probability := original[member].probability) is not None
+            ]
+            item = replace(
+                item,
+                text=cleaned_text[first[members[0]] : last[members[-1]] + 1],
+                probability=min(probabilities, default=None),
+            )
+        items.append(item)
+    return AlignedTranscript(cleaned_text, tuple(items))
 
 
 def offset_alignment(

@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from scripts.asr.alignment import TranscriptWord
-from scripts.asr.chunking import SAMPLE_RATE, ChunkLayout
+from scripts.asr.chunking import ChunkLayout
 from scripts.asr.pipeline_types import AsrPipelinePlan, ChunkTranscript
 from scripts.asr.prepared_model import PreparedModel, unwrap_model
 from scripts.config import (
@@ -41,6 +41,14 @@ QWEN3_ASR_END_TIME_TOLERANCE_SECONDS = 0.1
 logger = get_logger(__name__)
 
 
+def _provider_float(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, np.floating, np.integer)):
+        return float(value)
+    return value
+
+
 def adapt_qwen_timestamp_items(items: list[Any]) -> list[TranscriptWord]:
     normalized: list[TranscriptWord] = []
     for item in items:
@@ -49,7 +57,13 @@ def adapt_qwen_timestamp_items(items: list[Any]) -> list[TranscriptWord]:
         end = getattr(item, "end_time", None)
         if start is None or end is None:
             continue
-        normalized.append(TranscriptWord(text=text, start=float(start), end=float(end)))
+        normalized.append(
+            TranscriptWord(
+                text=text,
+                start=_provider_float(start),
+                end=_provider_float(end),
+            )
+        )
     return normalized
 
 
@@ -136,39 +150,9 @@ class Qwen3AsrProvider:
         self, result: Any, layout: ChunkLayout, elapsed_seconds: float
     ) -> ChunkTranscript:
         timestamp_data = getattr(result, "time_stamps", None)
-        normalized = adapt_qwen_timestamp_items(
-            list(getattr(timestamp_data, "items", []) or [])
-        )
         words = tuple(
-            TranscriptWord(item.text, item.start, item.end, None) for item in normalized
+            adapt_qwen_timestamp_items(list(getattr(timestamp_data, "items", []) or []))
         )
-        duration = layout.sample_count / SAMPLE_RATE
-        if words:
-            last_word = words[-1]
-            overrun = last_word.end - duration
-            if (
-                last_word.start <= duration < last_word.end
-                and overrun <= QWEN3_ASR_END_TIME_TOLERANCE_SECONDS + 1e-9
-            ):
-                # Qwen3-ASR 强制对齐时间戳粒度是 80ms 会产生误差
-                # 这里仅裁剪末词 0.1 秒内的切片尾部越界
-                logger.warning(
-                    "Clipped Qwen3-ASR final word end from %.9fs to %.9fs "
-                    "for chunk_%03d (overrun %.9fs).",
-                    last_word.end,
-                    duration,
-                    layout.index,
-                    overrun,
-                )
-                words = (
-                    *words[:-1],
-                    TranscriptWord(
-                        last_word.text,
-                        last_word.start,
-                        duration,
-                        last_word.probability,
-                    ),
-                )
         transcript = ChunkTranscript(
             layout.index,
             layout.start_sample,

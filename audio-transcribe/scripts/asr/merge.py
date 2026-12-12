@@ -9,6 +9,7 @@ from scripts.asr.alignment import (
     validate_alignment,
 )
 from scripts.asr.chunking import SAMPLE_RATE
+from scripts.asr.errors import NoSpeechDetectedError
 from scripts.asr.pipeline_types import AsrPipelinePlan, ChunkTranscript
 from scripts.asr.workspace import chunk_key
 
@@ -32,15 +33,19 @@ def merge_chunk_transcripts(
 
 
 def merge_chunk_alignments(
-    transcripts: Iterable[ChunkTranscript], duration: float, *, language: str
+    transcripts: Iterable[ChunkTranscript],
+    duration: float,
+    *,
+    language: str,
+    allow_empty: bool = False,
 ) -> AlignedTranscript:
     text_parts: list[str] = []
     items: list[AlignmentItem] = []
     for transcript in transcripts:
+        transcript.validate(language=language)
         if not transcript.text and not transcript.words:
             continue
         text_parts.append(transcript.text)
-        transcript.validate(language=language)
         items.extend(
             offset_alignment(
                 transcript.alignment,
@@ -56,6 +61,8 @@ def merge_chunk_alignments(
         chunk_index="merged",
         language=language,
     )
-    if not alignment.text.strip() or not alignment.items:
-        raise RuntimeError("A complete transcription must contain text and timestamps.")
+    if not allow_empty and (not alignment.text.strip() or not alignment.items):
+        raise NoSpeechDetectedError(
+            "No recognizable speech remained after transcription."
+        )
     return alignment

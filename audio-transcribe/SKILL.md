@@ -34,6 +34,8 @@ uv run --no-sync python -m scripts.transcribe "<local-audio-path>"
 
 成功条件是完整 bundle 通过 `load_result()`，仅有 manifest 文件或 `load_manifest()` 通过不表示转写成功。解析出 Provider 后，加载、推理或发布失败应报告原因，不静默换模型。
 
+音频中没有可识别语音时，命令以退出码 `2` 跳过转写，本次不发布 manifest。诊断见[空结果处理](references/ERROR-HANDLING.md#alignment-与空结果)。
+
 旧公共格式保留原文件，不自动迁移，需要当前格式时重新运行转写命令；当前公共合同详见[架构](references/ARCHITECTURE.md#公共-contract-与发布)。消费者使用 bundle 不需要原模型；生产端复用结果仍核对当前模型安装和实际配置。
 
 ## 按需参考

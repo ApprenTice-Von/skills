@@ -50,6 +50,8 @@ def resolved_request(
                 "silence_step_ms": 60,
                 "min_chunk_samples": 240000,
                 "max_chunk_samples": 1056000,
+                "overrun_trigger_seconds": 0.1,
+                "fallback_to_reconcile": True,
             },
         }
     return {
@@ -59,8 +61,10 @@ def resolved_request(
         "execution_policy": execution,
         "alignment_policy": {
             "timestamp_resolution_ms": 0,
-            "zero_duration": "drop_item_and_owned_text",
-            "ordering": "strict",
+            "zero_duration": "merge_in_bounds_drop_runs_and_oob",
+            "max_in_bounds_zero_duration_run": 4,
+            "bounds_reconciliation": "clamp_and_drop_oob",
+            "ordering": "reconcile_monotonic",
         },
         "vad_parameters": {
             "threshold": 0.35,

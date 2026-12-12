@@ -79,18 +79,17 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 
 ## VAD 与语言检测
 
-- 自动语言检测运行前，VAD 必须生成可用语音。
-- 自动语言检测最多使用 30 秒按 VAD 顺序排列的语音。不得对任意静音或无关音频运行语言检测。
-- 如果语言检测返回空语言或无效语言，停止执行。
-- 如果语言置信度较低，命令可以使用得分最高的语言继续，并应记录警告。
-- 如果用户提供了 `--language`，使用该 resolved language，不得猜测或修正。
+- 自动语言检测最多使用 30 秒按 VAD 顺序排列的语音。VAD 未找到可用语音时跳过转写，诊断见[空结果处理](#alignment-与空结果)。
+- 语言识别模型返回空分布或无效分布时停止执行。置信度低于 0.8 时记录警告，Provider 选择规则见下节。
+- 显式 `--language` 直接用于解析请求，跳过语言检测。
 
 ## Provider 选择
 
 - 受支持的公共 Provider 为 `faster-whisper` 和 `qwen3-asr`。
 - 如果 `--provider` 指定了不受支持的 Provider，停止执行。
-- 如果 `--provider qwen3-asr` 搭配不受支持的语言，停止执行并报告受支持的语言集合。
-- 如果未指定 Provider，仅从当前环境中 ready 的 Provider 里选择。
+- 显式 `--provider qwen3-asr` 搭配不受支持的显式语言时，停止并报告受支持的语言集合。搭配自动语言时，使用原始分布中得分最高的受支持语言；分布里没有候选时才停止。显式 Whisper 使用检测首选语言。
+- 自动选择仅考虑 ready 的 Provider。显式语言优先使用支持该语言的 Qwen，其次使用 Whisper。自动语言的首选受 Qwen 支持时优先用 Qwen；首选不受支持且置信度低于 0.8 或仅 Qwen ready 时，尝试使用 Qwen 支持的最高分候选。其余情况下使用 ready 的 Whisper 和检测首选。仅 Qwen ready 且分布无受支持候选时报告语言不受支持。
+- 受支持候选同分时按语言代码排序取第一项。改选时日志记录原始和选定的语言与分数，以及选择原因。
 - 如果没有 Provider ready，停止转写；已有环境配置授权时按环境策略修复并复查，仍未 ready 则报告失败。
 - Provider 一旦解析完成，发生加载、推理、alignment 或 artifact 失败后，不得静默切换 Provider。
 
@@ -109,9 +108,8 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 
 ## Alignment 与空结果
 
-- 完整转写必须包含非空文本和 timestamp item。
-- 清除零时长 item 后，合并时跳过空 chunk。若合并后的 transcript 为空，停止转写。
-- Qwen 单块隔离推理后仍发生正时长块尾越界时，[尝试沿停顿重新切分该块](ARCHITECTURE.md#alignment-与规范化)。日志记录各轮停顿阈值和找到的子块长度。没有合法切法或子块校验失败时，报告原越界和局部重试失败原因。
+- 完整转写必须包含非空文本和 timestamp item。合并跳过修复后为空的 chunk。若最终没有可识别语音，或自动检测前 VAD 未找到可用语音，Python API 抛出 `NoSpeechDetectedError`，本次不发布 manifest。
+- Qwen 单块隔离推理仍超出块尾容差时，[尝试沿停顿重新切分该块](ARCHITECTURE.md#alignment-与规范化)。日志记录各轮停顿阈值和找到的子块长度。块太短、没有合法切法或子块失败时，记录原因并尝试直接修复原块。
 - 若时间戳、probability 或字符归属校验最终失败，停止转写并保留错误。检查 Provider 和依赖，不修改产物或放宽校验。
 - 保留由标点驱动的分段行为。如果句子输出看起来有误，检查 alignment item 和 segmentation 规则，不得手动编辑已发布的 `transcript.json`。
 - alignment 验证失败时，不得发布 `manifest.json`。
@@ -146,7 +144,7 @@ result lock 覆盖检查、重建与发布。如果某个进程阻塞在 lock �
 
 - CLI 成功时输出耗时和 `manifest.json` 绝对路径。
 - 不得根据部分文件、workspace 文件或结果目录名声称成功。
-- 失败时，CLI 输出 `Transcription failed: ...` 并以非零状态退出。
+- 无可识别语音时，CLI 向 stderr 输出 `Transcription skipped (no speech): ...` 并以 `2` 退出。转写失败时输出 `Transcription failed: ...` 并以 `1` 退出。已建立日志时在 stderr 附上 `Full log` 路径。
 - 报告失败时，应包含精确命令、简洁错误、可用的结果或日志路径，以及是否存在完整 manifest。
 - 报告中不得包含 transcript 文本、其他 workflow 的 Cookie 内容、原始模型对象或不必要的敏感本地路径。
 - CLI 每次调用在数据目录的 `.cache/logs/` 建立日志，包括解码和请求解析失败；`--results-dir` 不移动它。Python API 未指定日志路径时保留结果目录内的 `transcribe.log`：cache hit 不改写首次日志，已有 manifest 的恢复尝试追加，日志缺失时可重新创建。日志不属于公共结果合同。

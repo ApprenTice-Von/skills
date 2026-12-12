@@ -530,15 +530,20 @@ def test_artifact_symlink_cannot_escape_result(workspace_tmp_path: Path) -> None
             check=True,
             capture_output=True,
         )
-    _rewrite_manifest(
-        manifest_path,
-        lambda manifest: manifest["artifacts"].__setitem__(
-            "transcript", "linked/transcript.json"
-        ),
-    )
-
-    with pytest.raises(ResultValidationError, match="escapes"):
-        load_result(manifest_path)
+    try:
+        _rewrite_manifest(
+            manifest_path,
+            lambda manifest: manifest["artifacts"].__setitem__(
+                "transcript", "linked/transcript.json"
+            ),
+        )
+        with pytest.raises(ResultValidationError, match="escapes"):
+            load_result(manifest_path)
+    finally:
+        if link.is_junction():
+            link.rmdir()
+        else:
+            link.unlink()
 
 
 @pytest.mark.parametrize(

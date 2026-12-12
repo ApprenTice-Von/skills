@@ -7,6 +7,7 @@ import pytest
 from scripts.asr.alignment import (
     AlignedTranscript,
     AlignmentContractError,
+    AlignmentEndOutOfBoundsError,
     AlignmentItem,
     CleanupReport,
     accept_provider_transcript,
@@ -265,7 +266,7 @@ def test_source_character_owners_locate_repeated_text_in_order() -> None:
     )
 
 
-def test_acceptance_drops_only_zero_item_and_its_repeated_text() -> None:
+def test_acceptance_merges_repeated_english_text_with_spaces() -> None:
     candidate = AlignedTranscript(
         "echo, echo echo",
         (
@@ -283,15 +284,19 @@ def test_acceptance_drops_only_zero_item_and_its_repeated_text() -> None:
     )
 
     assert accepted == AlignedTranscript(
-        "echo,  echo",
+        "echo, echo echo",
         (
             AlignmentItem("echo", 0.0, 0.4996, 0.9),
-            AlignmentItem("echo", 0.5004, 1.0, 0.7),
+            AlignmentItem("echo echo", 0.5004, 1.0, 0.7),
         ),
     )
-    assert report.dropped_zero_duration_items == 1
+    assert report.merged_zero_duration_items == 1
     assert report.first_start == 0.5004
     assert report.last_end == 0.5004
+    assert [segment["text"] for segment in build_sentence_segments(accepted)] == [
+        "echo,",
+        "echo echo",
+    ]
 
 
 def test_acceptance_normalizes_punctuation_only_remainder_to_empty_chunk() -> None:
@@ -347,11 +352,14 @@ def test_acceptance_aggregates_many_zero_duration_items_without_text_in_report()
 @pytest.mark.parametrize(
     "item",
     [
-        AlignmentItem("word", -0.0001, 0.1),
+        AlignmentItem("word", False, 0.1),
         AlignmentItem("word", 0.2, 0.1),
         AlignmentItem("word", 0.0, float("inf")),
         AlignmentItem("word", float("inf"), float("inf")),
-        AlignmentItem("word", 0.0, 1.1),
+        AlignmentItem("word", float("nan"), 0.5),
+        AlignmentItem("word", 0.0, 0.5, True),
+        AlignmentItem("word", 0.0, 0.5, 1.01),
+        AlignmentItem("word", 0.0, 0.5, -0.01),
         AlignmentItem("word", 0.0, 0.5, float("nan")),
         AlignmentItem("word", 0.5, 0.5, float("nan")),
     ],
@@ -366,3 +374,134 @@ def test_acceptance_rejects_nonrecoverable_timestamp_damage(
             chunk_index=0,
             language="en",
         )
+
+
+@pytest.mark.parametrize("length", [1, 2, 3, 4])
+def test_fast_chinese_syllables_keep_text_and_minimum_probability(length: int) -> None:
+    text = "我" + "的" * length + "书"
+    candidate = AlignedTranscript(
+        text,
+        (
+            AlignmentItem("我", 0.0, 0.08, 0.9),
+            *(AlignmentItem("的", 0.08, 0.08, 0.5) for _ in range(length)),
+            AlignmentItem("书", 0.08, 0.16),
+        ),
+    )
+    accepted, report = accept_provider_transcript(
+        candidate, duration=1.0, chunk_index=0, language="zh"
+    )
+    assert accepted == AlignedTranscript(
+        text,
+        (AlignmentItem(text[:-1], 0.0, 0.08, 0.5), candidate.items[-1]),
+    )
+    assert report == CleanupReport(
+        merged_zero_duration_items=length, first_start=0.08, last_end=0.08
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "time", "expected"),
+    [("你好吗。再", 0.3, ["你好吗", "再"]), ("你好，吗再", 0.09, ["你好", "吗再"])],
+)
+def test_zero_duration_merge_prefers_same_clause(
+    text: str, time: float, expected: list[str]
+) -> None:
+    candidate = AlignedTranscript(
+        text,
+        (
+            AlignmentItem("你好", 0.0, 0.08),
+            AlignmentItem("吗", time, time),
+            AlignmentItem("再", 0.4, 0.5),
+        ),
+    )
+    accepted, _ = accept_provider_transcript(
+        candidate, duration=1.0, chunk_index=0, language="zh"
+    )
+    assert [item.text for item in accepted.items] == expected
+    assert all(item.probability is None for item in accepted.items)
+    assert len(build_sentence_segments(accepted)) == 2
+
+
+def test_reconciliation_clamps_and_removes_only_out_of_bounds_owned_text() -> None:
+    candidate = AlignedTranscript(
+        "前我了噪的书尾",
+        (
+            AlignmentItem("前", -0.3, 0.0),
+            AlignmentItem("我", -0.1, 0.3),
+            AlignmentItem("了", 0.2, 0.2),
+            AlignmentItem("噪", 101.36, 101.36),
+            AlignmentItem("的", 0.25, 0.29),
+            AlignmentItem("书", 0.8, 1.07),
+            AlignmentItem("尾", 1.0, 1.0),
+        ),
+    )
+    accepted, report = accept_provider_transcript(
+        candidate, duration=1, chunk_index=0, language="zh", max_end_overrun_seconds=0.1
+    )
+    assert accepted == AlignedTranscript(
+        "我了的书", (AlignmentItem("我了的", 0.0, 0.3), AlignmentItem("书", 0.8, 1))
+    )
+    assert report == CleanupReport(
+        merged_zero_duration_items=2,
+        clamped_items=4,
+        dropped_out_of_bounds_items=3,
+        first_start=-0.3,
+        last_end=101.36,
+    )
+
+
+def test_positive_overrun_triggers_only_after_all_structural_checks() -> None:
+    items = (
+        AlignmentItem("说", 0.0, 1.0),
+        AlignmentItem("可", 87.88, 90.95),
+    )
+    settings = dict(
+        duration=86.24, chunk_index=7, language="zh", max_end_overrun_seconds=0.1
+    )
+    with pytest.raises(AlignmentEndOutOfBoundsError, match=r"87\.88, 90\.95"):
+        accept_provider_transcript(AlignedTranscript("说可", items), **settings)
+    with pytest.raises(AlignmentContractError, match="source text has unmatched"):
+        accept_provider_transcript(AlignedTranscript("说可漏", items), **settings)
+    with pytest.raises(AlignmentContractError, match="invalid provider timestamp"):
+        accept_provider_transcript(
+            AlignedTranscript(
+                "说可漏", (*items, AlignmentItem("漏", 0.0, float("nan")))
+            ),
+            **settings,
+        )
+
+
+@pytest.mark.parametrize("duration", [float("inf"), float("nan"), -1, True])
+def test_reconciliation_rejects_invalid_duration(duration: float) -> None:
+    with pytest.raises(AlignmentContractError, match="duration"):
+        accept_provider_transcript(
+            AlignedTranscript("", ()), duration=duration, chunk_index=0, language="en"
+        )
+
+
+def test_chunk_start_zero_duration_item_merges_forward_instead_of_dropping() -> None:
+    candidate = AlignedTranscript(
+        "嗯你好",
+        (
+            AlignmentItem("嗯", 0.0, 0.0),
+            AlignmentItem("你", 0.0, 0.16),
+            AlignmentItem("好", 0.16, 0.32),
+        ),
+    )
+
+    accepted, report = accept_provider_transcript(
+        candidate, duration=1.0, chunk_index=0, language="zh"
+    )
+
+    assert accepted == AlignedTranscript(
+        "嗯你好",
+        (
+            AlignmentItem("嗯你", 0.0, 0.16),
+            AlignmentItem("好", 0.16, 0.32),
+        ),
+    )
+    assert report == CleanupReport(
+        merged_zero_duration_items=1,
+        first_start=0.0,
+        last_end=0.0,
+    )

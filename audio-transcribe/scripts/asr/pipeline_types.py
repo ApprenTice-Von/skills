@@ -152,6 +152,11 @@ def validate_production_request(
         retry = execution_policy.get("silence_split_retry")
         if not isinstance(retry, dict):
             raise ValueError("Invalid ASR silence split retry configuration.")
+        overrun = _require_number(
+            retry.get("overrun_trigger_seconds"), "ASR retry overrun trigger"
+        )
+        if overrun < 0 or type(retry.get("fallback_to_reconcile")) is not bool:
+            raise ValueError("Invalid ASR silence split retry configuration.")
         minimum_silence = _require_int(
             retry.get("min_silence_duration_ms"), "ASR retry minimum silence", minimum=1
         )
@@ -459,6 +464,9 @@ class ChunkTranscript:
             raise AlignmentContractError("Invalid chunk elapsed time.")
         if not isinstance(self.provider_metadata, dict):
             raise AlignmentContractError("Invalid Provider metadata.")
+        if not isinstance(self.cleanup_report, CleanupReport):
+            raise AlignmentContractError("Invalid alignment cleanup report.")
+        self.cleanup_report.validate()
 
     def validate(self, *, language: str) -> None:
         self.validate_metadata()
@@ -468,23 +476,3 @@ class ChunkTranscript:
             chunk_index=self.chunk_index,
             language=language,
         )
-        report = self.cleanup_report
-        if (
-            isinstance(report.dropped_zero_duration_items, bool)
-            or report.dropped_zero_duration_items < 0
-            or (
-                report.dropped_zero_duration_items == 0
-                and (report.first_start is not None or report.last_end is not None)
-            )
-            or (
-                report.dropped_zero_duration_items > 0
-                and (
-                    report.first_start is None
-                    or report.last_end is None
-                    or not math.isfinite(report.first_start)
-                    or not math.isfinite(report.last_end)
-                    or report.last_end < report.first_start
-                )
-            )
-        ):
-            raise AlignmentContractError("Invalid alignment cleanup report.")

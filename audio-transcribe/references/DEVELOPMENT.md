@@ -24,18 +24,19 @@ prepared model 必须携带加载时绑定的身份和配置摘要；缺失或�
 
 ## Alignment 接受与规范化
 
-- 保留 Provider candidate 的原始时间精度。原本 zero-duration 的 item 连同且仅连同归其所有的字符文本一起移除；正时长的亚毫秒 item 保留。没有 owner 的标点和空白应予以保留，除非 accepted chunk 因此只剩这些内容而变为空。
-- accepted item 和公共 item 拒绝负数、非有限、重叠、递减、反向或超出 duration 的 timestamp，满足 `0 <= start < end <= duration` 和 `start >= previous_end`；item 文本非空。
-- 非 null probability 必须有限且位于 `[0, 1]`；Qwen3-ASR timestamp item 的 probability 必须为 null。
-- 除 Qwen adapter 尾部误差处理和合法时间的浮点偏移边界处理外，不得裁剪超出范围的 end time；不得把格式错误的 workspace/公共字段强制转换为字符串或浮点数。
-- Provider chunk 文本不执行改写。合并后的 workspace/公共边界统一应用 NFKC，仅对 `zh` 应用 OpenCC `t2s`。规范化和分段的数据流见[架构](ARCHITECTURE.md#alignment-与规范化)。
+- 在任何重试或修复前校验 Provider candidate 的有限数值、`end >= start`、合法 probability 和严格字符归属。非 null probability 必须在 `[0, 1]` 内，Qwen3-ASR 的 probability 为 null。
+- 局部修复保留符合范围和顺序的原始精度，包括正时长亚毫秒 item。部分越界或重叠的 item 按块边界和前一保留 item 的结束时间裁剪，完全越界或在块尾耗尽后无法保留的 item 直接移除。越界的零时长 item 不触发局部重试。
+- 边界内的零时长 item 和重叠后没有正时长的 item 组成连续串。每串至多四项时归入相邻的正时长 item，优先选择未被分句标点隔开的相邻项，其次比较时间距离，距离相同取前项。归并保留目标时间范围，probability 取所有已知值的最小值。超过四项或没有正时长邻项的串移除。
+- 移除 item 时只移除它拥有的字符，保留其余标点和空白。归并时从清理后的源文本取连续片段，保留项间空格。只有可跳过字符残留且无 item 时，规范为文本和 item 均为空的 chunk。
+- 修复只发生在接受 Provider candidate 时。accepted item 与 workspace、公共结果中的 item 始终满足 `0 <= start < end <= duration`、`start >= previous_end` 和非空 item 文本。读取缓存或公共产物时严格校验字段，禁止用强制转换修补错误。
+- 文字规范化和句子分段的数据流见[架构](ARCHITECTURE.md#alignment-与规范化)。
 - Provider 返回意外的结果 shape 时，先检查固定依赖版本和 adapter，再考虑更改公共 artifact schema。不得在公共 artifact 中存储第三方模型对象、原始 Provider response 或大型内部 metadata。
 
 完整结果的非空要求、规范化失败与发布停止边界见[错误处理](ERROR-HANDLING.md#alignment-与空结果)，不得通过放宽接受条件规避失败。
 
 ## 恢复与发布诊断
 
-workspace snapshot 已包含规范化文本，公共转换不再次运行 OpenCC。chunk 重建仍执行完整合并和规范化。新接受 candidate 的 zero-duration cleanup 发出聚合警告；chunk cache 不保存 cleanup report，恢复不重放历史警告。pipeline 不新写或删除历史 `progress.json`、`metrics.json`。
+workspace snapshot 已包含规范化文本，公共转换不再次运行 OpenCC。chunk 重建仍执行完整合并和规范化。新接受的 chunk 每块最多记录一次聚合修复警告，包含四类处理计数和被处理时间戳的原始范围。局部重试将子块诊断时间偏移到父块坐标后合计。cleanup report 不包含文本，也不写入 chunk cache，恢复不重放历史警告。pipeline 不新写或删除历史 `progress.json`、`metrics.json`。
 
 成功安装公共 manifest 后才记录发布诊断：相同 digest 的精确恢复为 INFO；不同 digest 的重新发布为 WARNING，包含 `audio_id`、`config_digest` 和旧/新 digest；无有效原 manifest 的发布为 INFO。诊断不包含转写文本，失败不记录发布成功，不增加公共审计字段。发布与回滚协议见[公共 contract 与发布](ARCHITECTURE.md#公共-contract-与发布)。
 

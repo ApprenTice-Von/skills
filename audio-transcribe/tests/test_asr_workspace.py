@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
+from result_fixtures import resolved_request
 
 from scripts.asr.alignment import ALIGNMENT_POLICY, TranscriptWord
 from scripts.asr.chunking import ChunkLayout, PlanningParameters, VadParameters
@@ -172,6 +173,57 @@ def _transcript() -> ChunkTranscript:
         provider_metadata={"ignored": True},
         elapsed_seconds=1.25,
     )
+
+
+def test_plan_identity_tracks_retry_tolerance_and_reconciliation_fallback() -> None:
+    request = resolved_request("qwen3-asr")
+    plan = replace(
+        _plan(),
+        provider_request={
+            **request["provider_identity"],
+            "alignment_policy": request["alignment_policy"],
+        },
+        execution_policy=request["execution_policy"],
+    )
+    assert AsrPipelinePlan.from_dict(plan.to_dict()).plan_id == plan.plan_id
+    for key, value in (
+        ("overrun_trigger_seconds", 0.2),
+        ("fallback_to_reconcile", False),
+    ):
+        execution = deepcopy(plan.execution_policy)
+        execution["silence_split_retry"][key] = value
+        updated = replace(plan, execution_policy=execution)
+        assert AsrPipelinePlan.from_dict(updated.to_dict()).plan_id != plan.plan_id
+
+
+@pytest.mark.parametrize(
+    ("key", "invalid"),
+    [
+        ("overrun_trigger_seconds", None),
+        ("overrun_trigger_seconds", -0.1),
+        ("overrun_trigger_seconds", True),
+        ("fallback_to_reconcile", None),
+        ("fallback_to_reconcile", 1),
+    ],
+)
+def test_qwen_plan_rejects_invalid_retry_reconciliation_settings(key, invalid) -> None:
+    request = resolved_request("qwen3-asr")
+    execution = request["execution_policy"]
+    retry = execution["silence_split_retry"]
+    if invalid is None:
+        del retry[key]
+    else:
+        retry[key] = invalid
+    plan = replace(
+        _plan(),
+        provider_request={
+            **request["provider_identity"],
+            "alignment_policy": request["alignment_policy"],
+        },
+        execution_policy=execution,
+    )
+    with pytest.raises(ValueError, match="ASR retry overrun trigger|ASR silence split"):
+        AsrPipelinePlan.from_dict(plan.to_dict())
 
 
 def test_chunk_payload_contains_only_recoverable_content() -> None:

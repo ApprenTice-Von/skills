@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 from scripts.asr.alignment import (
     AlignmentEndOutOfBoundsError,
+    CleanupReport,
     accept_provider_transcript,
 )
 from scripts.asr.chunking import (
@@ -22,6 +23,7 @@ from scripts.asr.chunking.planner import plan_silence_split
 from scripts.asr.merge import merge_chunk_alignments
 from scripts.asr.pipeline_types import ChunkTranscript
 from scripts.asr.providers.base import BatchAsrProvider
+from scripts.asr.providers.qwen3_asr import QWEN3_ASR_END_TIME_TOLERANCE_SECONDS
 from scripts.config import QWEN3_ASR_MAX_INFERENCE_BATCH_SIZE
 from scripts.process_logging import get_logger
 
@@ -45,6 +47,8 @@ class Qwen3AsrCudaPolicy:
                 "silence_step_ms": 60,
                 "min_chunk_samples": 15 * SAMPLE_RATE,
                 "max_chunk_samples": 66 * SAMPLE_RATE,
+                "overrun_trigger_seconds": QWEN3_ASR_END_TIME_TOLERANCE_SECONDS,
+                "fallback_to_reconcile": True,
             },
         }
 
@@ -102,9 +106,11 @@ class Qwen3AsrCudaPolicy:
                 continue
             for samples, layout in items:
                 try:
+                    raw = provider.transcribe_one(model, samples, layout)
                     try:
-                        cache(provider.transcribe_one(model, samples, layout))
+                        cache(raw)
                     except AlignmentEndOutOfBoundsError as error:
+                        retry_settings = identity["silence_split_retry"]
                         logger.warning(
                             "ASR chunk end out of bounds: chunk=chunk_%03d action=silence_split error=%s",
                             layout.index,
@@ -116,12 +122,31 @@ class Qwen3AsrCudaPolicy:
                                 model,
                                 NormalizedAudio(samples),
                                 layout,
-                                identity["silence_split_retry"],
+                                retry_settings,
                             )
                         except Exception as retry_error:
-                            raise RuntimeError(
-                                f"{error}; silence split retry failed: {retry_error}"
-                            ) from retry_error
+                            if not retry_settings.get("fallback_to_reconcile", False):
+                                raise RuntimeError(
+                                    f"{error}; silence split retry failed: {retry_error}"
+                                ) from retry_error
+                            logger.warning(
+                                "ASR silence split retry: chunk=chunk_%03d "
+                                "action=fallback_reconcile error=%s",
+                                layout.index,
+                                retry_error,
+                            )
+                            alignment, report = accept_provider_transcript(
+                                raw.alignment,
+                                duration=layout.sample_count / SAMPLE_RATE,
+                                chunk_index=layout.index,
+                                language=provider.language,
+                            )
+                            recovered = replace(
+                                raw,
+                                text=alignment.text,
+                                words=alignment.items,
+                                cleanup_report=raw.cleanup_report.combine(report),
+                            )
                         cache(recovered)
                 except Exception as exc:
                     logger.error(
@@ -176,8 +201,10 @@ def _transcribe_silence_split(
         raise RuntimeError(f"No legal silence split at or above {minimum} ms.")
 
     accepted = []
+    cleanup = CleanupReport()
     for layout in layouts:
         raw = provider.transcribe_one(model, audio.slice(layout), layout)
+        raw.validate_metadata()
         if (raw.chunk_index, raw.start_sample, raw.end_sample) != (
             layout.index,
             layout.start_sample,
@@ -190,20 +217,21 @@ def _transcribe_silence_split(
             chunk_index=f"chunk_{parent.index:03d}/{layout.index}",
             language=provider.language,
         )
+        report = raw.cleanup_report.combine(report)
+        cleanup = cleanup.combine(report, offset=layout.start_sample / SAMPLE_RATE)
         accepted.append(
             replace(
                 raw, text=alignment.text, words=alignment.items, cleanup_report=report
             )
         )
     merged = merge_chunk_alignments(
-        accepted, audio.duration, language=provider.language
+        accepted, audio.duration, language=provider.language, allow_empty=True
     )
     elapsed = perf_counter() - started
     logger.info(
-        "ASR silence split retry: chunk=chunk_%03d subchunks=%d dropped_zero_duration=%d status=succeeded",
+        "ASR silence split retry: chunk=chunk_%03d subchunks=%d status=succeeded",
         parent.index,
         len(layouts),
-        sum(part.cleanup_report.dropped_zero_duration_items for part in accepted),
     )
     return ChunkTranscript(
         parent.index,
@@ -213,4 +241,5 @@ def _transcribe_silence_split(
         merged.items,
         {},
         elapsed,
+        cleanup,
     )

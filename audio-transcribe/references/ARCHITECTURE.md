@@ -20,11 +20,13 @@
 | 模块 | 职责 |
 | --- | --- |
 | `scripts/transcribe.py` | 音频身份、请求解析、完整结果复用及恢复编排 |
-| `scripts/input_cache.py` | 可再生的解码长度和语言检测缓存 |
+| `scripts/input_cache.py` | 可再生的解码长度和原始语言分布缓存 |
+| `scripts/asr/language_resolution.py` | 提取语言分布及解析生效的 Provider 和语言 |
+| `scripts/asr/errors.py` | 无可识别语音的共享异常 |
 | `scripts/asr/chunking/` | VAD、整数采样时间线、长度约束与精确边界求解 |
 | `scripts/asr/providers/` | 第三方模型加载及返回值适配 |
 | `scripts/asr/execution/` | CPU 并发、GPU batch、失败隔离和 chunk 缓存回调 |
-| `scripts/asr/alignment.py` | alignment 接受、字符归属、零时长清理、偏移与验证 |
+| `scripts/asr/alignment.py` | alignment 接受、字符归属、时间戳修复、偏移与验证 |
 | `scripts/asr/pipeline.py`、`workspace.py` | plan/chunk 恢复、合并、规范化与私有结果 |
 | `scripts/artifacts.py` | 候选 bundle、自验证、锁与 manifest-last 发布 |
 | `scripts/model_identity.py`、`model_artifacts.py`、`setup/` | 本地模型身份和环境安装校验 |
@@ -37,7 +39,7 @@
 - `audio_id + config_digest` 定位公共结果。正文 SHA-256 标识该次发布的完整文件字节；同身份的损坏修复可以重新发布不同正文。
 - `boundary_strategy=minimum-hard-cuts-minimax-backtrack` 明确当前切片行为，参与 config 和 plan identity。旧启发式策略的结果与 plan 不作为当前结果复用。
 
-每个音频目录的 `input.json` 或 `input-auto.json` 只缓存采样数量与检测语言。身份绑定音频、解码依赖及实际检测模型、依赖、VAD 参数，内容 digest 和精确字段不符则重新解析；不维护迁移。生产默认解码和检测才使用此缓存，自定义函数不借用缓存。缓存命中仍核对实际语言模型和所选 Provider 安装。
+每个音频目录的 `input.json` 缓存采样数量，身份和缓存内容的 `language_detection` 均为 null。`input-auto.json` 还保存 VoxLingua107 的原始 `top_language`、`top_probability` 和各语言的概率。解析缓存身份绑定音频、解码依赖及实际检测模型、依赖和 VAD 参数。切换 Provider 时复用同一原始分布并重新解析生效的 Provider 与语言，两者写入结果和 plan 身份。字段或内容 digest 不符时重新解析，旧 top-1 缓存直接失效。生产默认解码和检测才使用此缓存，自定义函数不借用缓存。命中仍核对实际语言模型和所选 Provider 安装。
 
 完整公共结果命中可跳过解码、VAD、语言模型推理和 ASR；需重建 workspace 时再解码。解析缓存不认证公共结果，不替代 `load_result()`。
 
@@ -51,11 +53,11 @@
 
 ## Alignment 与规范化
 
-Provider 返回 candidate 后，先验证时间戳数值、区间方向、概率与字符归属。零时长 item 连同其所属文字移除，再对保留的 item 校验范围与顺序。Qwen 尾部误差的有限修正由 adapter 处理。合并应用整数采样起点对应的全局偏移，再验证全局 alignment。
+Provider 返回 candidate 后，先验证时间戳数值、区间方向、概率与字符归属。Qwen 的正时长 item 超出块尾超过 0.1 秒时先触发隔离与局部重试。通过该检查的块、局部重试子块以及 Whisper 块共用确定性的 alignment 修复。修复将时间戳限制到块内并消除重叠，保留短零时长串的文字，移除完全越界或无法归并的 item 及其所属文字。具体归并规则见[接受与规范化约束](DEVELOPMENT.md#alignment-接受与规范化)。修复策略属于 `alignment_policy`，参与 `config_digest` 和 `plan_id`。
 
-Qwen 单块隔离推理后仍有正时长 item 超出块尾时，对该块执行一次局部重试。局部 VAD 的最短停顿时长从默认值每次降低 60 毫秒，最低为 60 毫秒。用同一切块规划器寻找时长 15–66 秒、所有内部切点均落在停顿处的方案，长度允许时取停顿中点。找到首个合法方案后用已有模型逐块识别和对齐，按整数采样位置合回原块并校验，再写入原块对应的缓存。局部重试参数属于 `execution_policy`，参与 `config_digest` 和 `plan_id`。
+Qwen 单块隔离推理后仍超出容差时，对该块执行一次局部重试。局部 VAD 的最短停顿时长从默认值每次降低 60 毫秒，最低为 60 毫秒。用同一切块规划器寻找时长 15–66 秒、所有内部切点均落在停顿处的方案，长度允许时取停顿中点。找到首个合法方案后用已有模型逐块识别和对齐，修复各子块后按整数采样位置合回原块。局部重试失败时直接修复原块。两条路径均通过严格校验后才写入原块缓存。重试条件与回退行为属于 `execution_policy`，参与 `config_digest` 和 `plan_id`。
 
-公开文字统一 NFKC，仅 `zh` 再执行 OpenCC `t2s`。规范化通过字符归属反向投影至 items，不使用全局文本替换。句子分段从合法 alignment 生成，保留时间精度；SRT 毫秒取整属于字幕消费者。
+最终合并时应用整数采样起点对应的全局偏移，并校验全局 alignment。公开文字统一 NFKC，仅 `zh` 再执行 OpenCC `t2s`。规范化通过字符归属反向投影至 items，不使用全局文本替换。句子分段从合法 alignment 生成，保留时间精度；SRT 毫秒取整属于字幕消费者。
 
 ## 私有 workspace
 

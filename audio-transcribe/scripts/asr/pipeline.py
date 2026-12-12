@@ -11,6 +11,7 @@ from scripts.asr.alignment import (
     ALIGNMENT_POLICY,
     AlignedTranscript,
     accept_provider_transcript,
+    log_cleanup_report,
 )
 from scripts.asr.chunking import (
     DEFAULT_VAD_PARAMETERS,
@@ -18,6 +19,7 @@ from scripts.asr.chunking import (
     decode_normalized_audio,
     detect_speech_samples,
 )
+from scripts.asr.errors import NoSpeechDetectedError
 from scripts.asr.execution.base import ExecutionPolicy
 from scripts.asr.merge import merge_chunk_transcripts
 from scripts.asr.pipeline_types import (
@@ -95,22 +97,17 @@ def _log_cleanup_report(
     transcript: ChunkTranscript,
     warned_chunks: set[int],
 ) -> None:
-    report = transcript.cleanup_report
     if (
-        report.dropped_zero_duration_items == 0
+        not transcript.cleanup_report.has_changes
         or transcript.chunk_index in warned_chunks
     ):
         return
     warned_chunks.add(transcript.chunk_index)
-    logger.warning(
-        "ASR timestamp cleanup: provider=%s chunk=%s "
-        "action=drop_zero_duration_items dropped=%d "
-        "first_start=%.3f last_end=%.3f",
+    log_cleanup_report(
+        logger,
         provider,
         chunk_key(transcript.chunk_index),
-        report.dropped_zero_duration_items,
-        report.first_start,
-        report.last_end,
+        transcript.cleanup_report,
     )
 
 
@@ -282,6 +279,8 @@ def _run_asr_pipeline(
         layout for layout in plan.chunks if chunk_key(layout.index) not in results
     ]
     current_chunk_elapsed: dict[int, float] = {}
+    retry_settings = plan.execution_policy.get("silence_split_retry", {})
+    overrun_trigger = retry_settings.get("overrun_trigger_seconds")
 
     def cache(transcript: ChunkTranscript) -> None:
         transcript.validate_metadata()
@@ -296,16 +295,17 @@ def _run_asr_pipeline(
         ):
             raise RuntimeError("Provider returned mismatched ASR chunk identity.")
         accepted, report = accept_provider_transcript(
-            AlignedTranscript(transcript.text, transcript.words),
+            transcript.alignment,
             duration=layout.sample_count / plan.source.sample_rate,
             chunk_index=layout.index,
             language=str(plan.provider_request["language"]),
+            max_end_overrun_seconds=overrun_trigger,
         )
         transcript = replace(
             transcript,
             text=accepted.text,
             words=accepted.items,
-            cleanup_report=report,
+            cleanup_report=transcript.cleanup_report.combine(report),
         )
         _log_cleanup_report(provider.name, transcript, warned_cleanup_chunks)
         current_chunk_elapsed[transcript.chunk_index] = transcript.elapsed_seconds
@@ -413,6 +413,9 @@ def run_asr_pipeline(
             prepared_model=prepared_model,
             vad_detector=vad_detector,
         )
+    except NoSpeechDetectedError as exc:
+        logger.info("ASR pipeline skipped (no speech): %s", exc)
+        raise
     except Exception as exc:
         logger.error(
             "ASR pipeline failure: provider=%s policy=%s error=%s: %s",

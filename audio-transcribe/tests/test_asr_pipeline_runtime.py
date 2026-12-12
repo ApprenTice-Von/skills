@@ -9,17 +9,21 @@ from typing import Any
 import numpy as np
 import pytest
 
-from scripts.asr.alignment import AlignmentContractError, TranscriptWord
+from scripts.asr.alignment import AlignmentContractError, CleanupReport, TranscriptWord
 from scripts.asr.chunking import (
     ChunkLayout,
     NormalizedAudio,
     PlanningParameters,
     VadParameters,
 )
+from scripts.asr.errors import NoSpeechDetectedError
+from scripts.asr.execution import Qwen3AsrCudaPolicy, WhisperCpuPolicy
 from scripts.asr.pipeline import run_asr_pipeline as _run_asr_pipeline
 from scripts.asr.pipeline_types import AsrPipelinePlan, ChunkTranscript, SourceIdentity
+from scripts.asr.providers import Qwen3AsrProvider, WhisperProvider
 from scripts.io_utils import sha256_file
 from scripts.process_logging import LoggingSession
+from scripts.runtime_options import TranscribeOptions
 from scripts.utils import read_json, write_json
 
 FAKE_SPLIT = 16_000
@@ -582,7 +586,7 @@ def test_rejected_provider_candidate_is_not_written_to_chunk_cache(
                 transcript.start_sample,
                 transcript.end_sample,
                 transcript.text,
-                (TranscriptWord(transcript.text, -0.1, 0.5, 0.75),),
+                (TranscriptWord(transcript.text, 0.5, 0.1, 0.75),),
                 transcript.provider_metadata,
                 transcript.elapsed_seconds,
             )
@@ -591,7 +595,7 @@ def test_rejected_provider_candidate_is_not_written_to_chunk_cache(
     audio_path.write_bytes(b"audio")
     workspace = workspace_tmp_path / "asr"
 
-    with pytest.raises(AlignmentContractError, match="invalid timestamp item"):
+    with pytest.raises(AlignmentContractError, match="invalid provider timestamp"):
         run_asr_pipeline(audio_path, workspace, InvalidProvider(), FakePolicy())
 
     assert not (workspace / "chunk_results" / "chunk_000.json").exists()
@@ -634,8 +638,8 @@ def test_merge_rejects_transcription_when_every_chunk_is_empty(
                 layout.index,
                 layout.start_sample,
                 layout.end_sample,
-                "",
-                (),
+                "嗯。",
+                (TranscriptWord("嗯", 0.1, 0.1),),
                 {},
                 0.1,
             )
@@ -644,10 +648,91 @@ def test_merge_rejects_transcription_when_every_chunk_is_empty(
     audio_path.write_bytes(b"audio")
     workspace = workspace_tmp_path / "asr"
 
-    with pytest.raises(RuntimeError, match="must contain text and timestamps"):
-        run_asr_pipeline(audio_path, workspace, EmptyProvider(), FakePolicy())
+    for _ in range(2):
+        with pytest.raises(NoSpeechDetectedError, match="No recognizable speech"):
+            run_asr_pipeline(audio_path, workspace, EmptyProvider(), FakePolicy())
 
     assert not (workspace / "result.json").exists()
+    assert len(list((workspace / "chunk_results").glob("*.json"))) == 2
+
+
+@pytest.mark.usefixtures("installed_models")
+@pytest.mark.parametrize("qwen", [True, False])
+def test_production_pipeline_cache_reconciles_bounds(
+    workspace_tmp_path: Path, monkeypatch, qwen: bool
+) -> None:
+    calls = []
+
+    def transcribe_one(_model, _samples, layout):
+        calls.append("one")
+        return ChunkTranscript(
+            layout.index,
+            layout.start_sample,
+            layout.end_sample,
+            "词可",
+            (TranscriptWord("词", -0.1, 1.3), TranscriptWord("可", 1.4, 1.5)),
+            {},
+            0.1,
+        )
+
+    if qwen:
+        provider = Qwen3AsrProvider("zh")
+        policy = Qwen3AsrCudaPolicy()
+        monkeypatch.setattr(
+            provider,
+            "transcribe_batch",
+            lambda model, pairs: [transcribe_one(model, *pair) for pair in pairs],
+        )
+    else:
+        options = TranscribeOptions(language="zh", num_workers=1, cpu_threads=1)
+        provider = WhisperProvider(options)
+        policy = WhisperCpuPolicy(options)
+    monkeypatch.setattr(provider, "transcribe_one", transcribe_one)
+    monkeypatch.setattr(provider, "prepare", lambda _identity: object())
+
+    audio_path = workspace_tmp_path / "audio.m4a"
+    audio_path.write_bytes(b"audio")
+    workspace = workspace_tmp_path / "asr"
+    log_path = workspace_tmp_path / "asr.log"
+    with LoggingSession(log_path):
+        run_asr_pipeline(
+            audio_path,
+            workspace,
+            provider,
+            policy,
+            prepared_audio=NormalizedAudio(np.zeros(16_000, dtype=np.float32)),
+            prepared_vad=[(0, 16_000)],
+        )
+    payload = read_json(workspace / "chunk_results" / "chunk_000.json")
+    assert payload["text"] == "词"
+    assert payload["items"] == [
+        {"text": "词", "start": 0.0, "end": 1.0, "probability": None}
+    ]
+    log = log_path.read_text(encoding="utf-8")
+    assert ("action=fallback_reconcile" in log) is qwen
+    assert (
+        log.count("clamped=1 dropped_out_of_bounds=1 first_start=-0.100 last_end=1.500")
+        == 1
+    )
+    assert len(calls) == (2 if qwen else 1)
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        CleanupReport(clamped_items=True, first_start=0, last_end=1),
+        CleanupReport(dropped_out_of_bounds_items=-1, first_start=0, last_end=1),
+        CleanupReport(merged_zero_duration_items=1),
+        CleanupReport(
+            dropped_zero_duration_items=1, first_start=0, last_end=float("inf")
+        ),
+        CleanupReport(first_start=0, last_end=1),
+    ],
+)
+def test_chunk_rejects_malformed_cleanup_reports(report: CleanupReport) -> None:
+    transcript = ChunkTranscript(0, 0, 16_000, "", (), {}, 0.1, report)
+    with pytest.raises(AlignmentContractError, match="cleanup report"):
+        transcript.validate(language="en")
 
 
 def test_decoded_sample_count_change_reruns_vad_and_invalidates_results(

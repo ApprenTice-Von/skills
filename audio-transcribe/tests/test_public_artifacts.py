@@ -23,7 +23,7 @@ from scripts.asr.alignment import AlignedTranscript, AlignmentItem
 from scripts.io_utils import canonical_sha256, read_json, write_json_atomic
 from scripts.model_identity import MODEL_REVISIONS
 from scripts.process_logging import get_logger
-from scripts.transcribe import run_transcribe
+from scripts.transcribe import NoSpeechDetectedError, run_transcribe
 
 pytestmark = pytest.mark.usefixtures("installed_models")
 
@@ -334,8 +334,10 @@ def test_content_identity_reuses_result_after_input_rename(
     }
     assert manifest["request"]["alignment_policy"] == {
         "timestamp_resolution_ms": 0,
-        "zero_duration": "drop_item_and_owned_text",
-        "ordering": "strict",
+        "zero_duration": "merge_in_bounds_drop_runs_and_oob",
+        "max_in_bounds_zero_duration_run": 4,
+        "bounds_reconciliation": "clamp_and_drop_oob",
+        "ordering": "reconcile_monotonic",
     }
     assert len(manifest["request"]["config_digest"]) == 64
     assert first_manifest.parent.name.endswith(manifest["request"]["config_digest"])
@@ -356,7 +358,7 @@ def test_content_identity_reuses_result_after_input_rename(
     }
     changed_policy["alignment_policy"] = {
         **request["alignment_policy"],
-        "timestamp_resolution_ms": 1,
+        "max_in_bounds_zero_duration_run": 3,
     }
     assert canonical_sha256(changed_policy) != request["config_digest"]
 
@@ -1035,7 +1037,7 @@ def test_empty_result_never_publishes_complete_manifest(
     audio.write_bytes(b"audio")
     results = workspace_tmp_path / "results"
 
-    with pytest.raises(ResultValidationError, match="must contain"):
+    with pytest.raises(NoSpeechDetectedError, match="No recognizable speech"):
         run_transcribe(
             audio,
             language="en",
@@ -1070,9 +1072,9 @@ def test_fake_engine_uses_provider_acceptance_boundary(
     ).manifest_path
 
     result = load_result(manifest_path)
-    assert [item["text"] for item in result.transcript["items"]] == ["echo"]
+    assert [item["text"] for item in result.transcript["items"]] == ["echo echo"]
     log_text = (manifest_path.parent / "transcribe.log").read_text(encoding="utf-8")
-    assert log_text.count("action=drop_zero_duration_items dropped=1") == 1
+    assert log_text.count("action=reconcile merged_zero_duration=1") == 1
 
 
 def test_workspace_normalizes_public_text_and_items(workspace_tmp_path: Path) -> None:
