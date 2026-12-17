@@ -23,11 +23,15 @@ MIN_REQUEST_TIMEOUT_SECONDS = 300.0
 REQUEST_TIMEOUT_RTF = 5.0
 
 
-def wav_duration(path: Path) -> float:
+def wav_sample_count(path: Path) -> int:
     with wave.open(str(path), "rb") as stream:
         if stream.getnchannels() != 1 or stream.getframerate() != 16_000:
             raise ValueError(f"Benchmark sample must be mono 16 kHz PCM WAV: {path}")
-        return stream.getnframes() / stream.getframerate()
+        return stream.getnframes()
+
+
+def wav_duration(path: Path) -> float:
+    return wav_sample_count(path) / 16_000
 
 
 def fresh_worker_directory(label: str) -> Path:
@@ -159,6 +163,8 @@ class WorkerSession:
         self.process = subprocess.Popen(
             [
                 sys.executable,
+                "-X",
+                "utf8",
                 "-m",
                 "benchmark.worker",
                 "--persistent-provider",
@@ -290,8 +296,6 @@ def _write_protocol(stream: TextIO, value: dict[str, Any]) -> None:
 def persistent_worker(
     provider: str, input_stream: TextIO, output_stream: TextIO
 ) -> int:
-    from scripts.asr.chunking import decode_normalized_audio
-
     session_id = uuid.uuid4().hex
     models: dict[str, Any] = {}
     _write_protocol(output_stream, {"session_id": session_id})
@@ -305,9 +309,8 @@ def persistent_worker(
                 raise ValueError("Worker request provider does not match its session")
             audio = Path(request["audio"])
             results_dir = Path(request["results_dir"])
-            samples = decode_normalized_audio(audio)
             adapter, _policy, identity, configuration = provider_runtime(
-                provider, run["language"], samples.sample_count, run["mode"]
+                provider, run["language"], wav_sample_count(audio), run["mode"]
             )
             key = _configuration_key(configuration)
             action = request.get("action")

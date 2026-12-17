@@ -28,7 +28,7 @@ Reference 以公版原著底本为正文来源，并用 Qwen3-ASR 的 `project-s
 
 ## 运行与恢复
 
-真实 benchmark 会加载本地模型、执行预热并处理长音频，可能长时间占用 CPU、GPU、内存和磁盘。完整矩阵为 2 种语言 × 2 个 Provider × 4 档长度 × 2 种 mode × 3 次重复，即 96 个正式 run，另有各模型配置的预热：
+真实 benchmark 会加载本地模型、执行预热并处理长音频，可能长时间占用 CPU、GPU、内存和磁盘。默认完整矩阵为 2 种语言 × 2 个 Provider × 2 档长度（8、64 分钟）× 2 种 mode × 1 次，即 16 个正式 run，另有各模型配置的预热：
 
 ```powershell
 uv run --no-sync python -m benchmark
@@ -43,12 +43,14 @@ uv run --no-sync python -m benchmark
 | `-h`、`--help` | 不接收值 | 显示命令帮助和可选参数后退出。 |
 | `--provider` | `faster-whisper` 或 `qwen3-asr`；每次一个值，可重复提供 | 选择参与 benchmark 的 Provider；新报告省略时包含全部 Provider，续跑省略时继承已有报告。 |
 | `--language` | `zh` 或 `en`；每次一个值，可重复提供 | 选择参与 benchmark 的语言；新报告省略时包含全部语言，续跑省略时继承已有报告。 |
-| `--minutes` | `8`、`16`、`32` 或 `64`；每次一个整数，可重复提供 | 选择参与 benchmark 的音频长度；新报告省略时包含全部长度，续跑省略时继承已有报告。 |
+| `--minutes` | `8`、`16`、`32` 或 `64`；每次一个整数，可重复提供 | 选择参与 benchmark 的音频长度；新报告省略时选择 8 和 64 分钟，续跑省略时继承已有报告。 |
 | `--mode` | `project-slicing` 或 `provider-native`；每次一个值，可重复提供 | 选择参与 benchmark 的执行模式；新报告省略时包含全部模式，续跑省略时继承已有报告。 |
-| `--repetitions` | 大于等于 `1` 的整数 | 设置每个 Provider、语言、长度和 mode 组合的重复次数；新报告省略时为 `3`，续跑省略时继承已有报告。 |
+| `--repetitions` | 大于等于 `1` 的整数 | 设置每个 Provider、语言、长度和 mode 组合的重复次数；新报告省略时为 `1`，续跑省略时继承已有报告。 |
 | `--report` | JSON 文件路径，例如 `benchmark/reports/experiment.json` | 指定报告及恢复点；省略时为 `benchmark/reports/<当天日期>.json`，Markdown 摘要写入同路径、同文件名的 `.md` 文件。指向已有报告时进入续跑。 |
 
 新报告会冻结完整的 Provider、语言、时长、mode 和 repetition config；续跑时，未显式提供的矩阵参数继承报告值，显式参数规范化后必须与完整 config 一致。扩展或缩小矩阵必须使用新报告路径。
+
+全部组合成功时退出码为 `0`。仍缺少成功结果时，命令列出未完成的 run ID 并返回 `1`，使用原命令续跑。
 
 当前格式 JSON 会原子保存恢复点，Markdown 摘要也通过原子替换发布：成功 run 按 identity 跳过，失败 attempt 保留并在下次执行时追加重试。报告中的 `comparison_policy` 必须与当前指标策略完全一致，否则必须使用新报告路径。缺少当前 Qwen `max_new_tokens` 加载配置的报告同样要求新路径。旧格式不迁移、不重评分，也不为已有成功 run 重新计算指标；缺少当前硬件身份、session 或 warmup 信息的旧报告必须使用新路径。
 
@@ -65,7 +67,9 @@ worker 启动必须在 30 秒内返回协议握手。warmup 和正式 run 的响
 - `project-slicing` 调用生产 `run_transcribe()`，包括 VAD、规划、Provider、合并和公开 artifact 发布。
 - `provider-native` 复用生产 Provider adapter 和模型参数，但完整音频只作为一个 Provider 输入，不调用项目 VAD、规划、合并或发布。faster-whisper 使用 `num_workers=1`，并把生产 CPU policy 为该机器算出的全部线程预算作为 `cpu_threads`；该 benchmark identity 不执行项目切片合法性检查。Qwen3-ASR 0.0.6 在时间戳模式下仍可能原生按最长 180 秒切分。
 
-这两个 mode 比较的是两套端到端策略。wall time、RTF、相对速度和文本差异同时包含两条路径的多项差别。
+正式 wall time 从发送请求前计到收到 worker 响应，包含读取 WAV 头、解析配置和实际转写，不含模型预热和报告评分。配置解析只读取 WAV 帧数。曾在配置解析时额外解码整段音频的旧报告不能用于续跑。
+
+默认每组只有一次观测，表中中位数即该次实测值。速度接近或波动可疑时，另用新报告路径筛选对应组合并增加重复次数。两个 mode 比较的是两套端到端策略。wall time、RTF、相对速度和文本差异同时包含两条路径的多项差别。
 
 JSON 保留冻结 config、原始 run、失败、预热、session、环境、模型 revision、wall/Provider stage 和 RTF。报告级 `reference_set` 固定 manifest、音频和规范化 reference 摘要；每个正式 run 记录 `audio_sha256`，每个成功 run 记录以 reference 为分母的 `reference_comparison`。报告与 reference manifest 都只支持当前结构，不包含内部 schema 版本。当前 benchmark 不测量或比较进程内存与 GPU 显存占用；“测试设备”中的物理内存和 GPU 总显存仅表示硬件容量。
 

@@ -190,13 +190,13 @@ def test_benchmark_parse_args_rejects_model_provider_alias() -> None:
         benchmark.parse_args(["audio.wav", "--model", "qwen3"])
 
 
-def test_benchmark_defaults_to_three_repetitions() -> None:
+def test_benchmark_defaults_to_one_repetition() -> None:
     args = benchmark.parse_args([])
 
     config = benchmark.resolve_config(args)
 
     assert args.repetitions is None
-    assert config["repetitions"] == 3
+    assert config["repetitions"] == 1
 
 
 def test_benchmark_config_is_canonical_and_partial_resume_inherits() -> None:

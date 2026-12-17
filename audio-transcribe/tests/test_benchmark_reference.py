@@ -491,9 +491,12 @@ def test_orchestration_preserves_failure_and_retries(
     _patch_runtime(monkeypatch, calls, fail_first=True)
     args = _args(tmp_path / "report.json", language="zh", minutes=8)
 
-    first = benchmark.run_benchmark(args)
+    monkeypatch.setattr(benchmark, "parse_args", lambda argv: args)
+    assert benchmark.main([]) == 1
+    first = json.loads(args.report.read_text(encoding="utf-8"))
     assert first["runs"][0]["status"] == "failed"
-    second = benchmark.run_benchmark(args)
+    assert benchmark.main([]) == 0
+    second = json.loads(args.report.read_text(encoding="utf-8"))
     assert [item["attempt"] for item in second["runs"]] == [1, 2]
     assert second["runs"][1]["status"] == "succeeded"
 
@@ -542,6 +545,7 @@ def test_resume_rejects_hardware_change_before_worker(
 @pytest.mark.parametrize(
     ("field", "value"),
     [
+        ("wall_time", None),
         (
             "mode_pairing",
             "pair project-slicing and provider-native by repetition; "
@@ -574,7 +578,10 @@ def test_resume_rejects_changed_comparison_policy_before_worker(
     benchmark.run_benchmark(args)
     calls.clear()
     report = json.loads(args.report.read_text(encoding="utf-8"))
-    report["comparison_policy"][field] = value
+    if value is None:
+        del report["comparison_policy"][field]
+    else:
+        report["comparison_policy"][field] = value
     write_json_atomic(args.report, report)
 
     with pytest.raises(ValueError, match="comparison policy differs"):
