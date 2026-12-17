@@ -7,11 +7,13 @@ import platform
 import subprocess
 import sys
 from datetime import date
+from importlib.metadata import distributions
 from pathlib import Path
 from typing import Any, Iterable
 
 from benchmark import (
     DATA_DIR,
+    DEFAULT_MINUTES,
     DEFAULT_REPETITIONS,
     LANGUAGES,
     MINUTES,
@@ -41,7 +43,7 @@ from scripts.model_identity import MODEL_REVISIONS
 def build_matrix(
     providers: Iterable[str] = PROVIDERS,
     languages: Iterable[str] = LANGUAGES,
-    minutes: Iterable[int] = MINUTES,
+    minutes: Iterable[int] = DEFAULT_MINUTES,
     modes: Iterable[str] = MODES,
     repetitions: int = DEFAULT_REPETITIONS,
 ) -> list[dict[str, Any]]:
@@ -178,7 +180,9 @@ def environment() -> dict[str, Any]:
             "platform": platform.platform(),
             "python": sys.version,
             "commit": _command("git", "rev-parse", "HEAD"),
-            "dependencies": _command(sys.executable, "-m", "pip", "freeze"),
+            "dependencies": "\n".join(
+                sorted(f"{dist.name}=={dist.version}" for dist in distributions())
+            ),
             "model_revisions": MODEL_REVISIONS,
         },
     }
@@ -203,11 +207,11 @@ def resolve_config(
         ("mode", "modes", MODES),
     ):
         supplied = getattr(args, argument, None)
-        values[field] = (
-            list(saved[field])
-            if supplied is None and saved is not None
-            else _canonical(list(supplied or allowed), allowed, argument)
-        )
+        if supplied is None:
+            default = DEFAULT_MINUTES if field == "minutes" else allowed
+            values[field] = list(saved[field] if saved is not None else default)
+        else:
+            values[field] = _canonical(supplied, allowed, argument)
     repetitions = getattr(args, "repetitions", None)
     values["repetitions"] = (
         saved["repetitions"]
@@ -289,13 +293,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "runs": [],
         }
 
-    matrix = build_matrix(
-        config["providers"],
-        config["languages"],
-        config["minutes"],
-        config["modes"],
-        config["repetitions"],
-    )
+    matrix = build_matrix(**config)
     succeeded = {
         item["run_id"] for item in report["runs"] if item.get("status") == "succeeded"
     }
@@ -407,5 +405,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    run_benchmark(parse_args(argv))
+    report = run_benchmark(parse_args(argv))
+    pending = {run_id(item) for item in build_matrix(**report["config"])}
+    pending.difference_update(
+        item["run_id"] for item in report["runs"] if item["status"] == "succeeded"
+    )
+    if pending:
+        print(f"Incomplete benchmark: {', '.join(sorted(pending))}", file=sys.stderr)
+        return 1
     return 0

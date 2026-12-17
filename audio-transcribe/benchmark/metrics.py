@@ -12,6 +12,7 @@ from scripts.text_normalization import (
 )
 
 COMPARISON_POLICY = {
+    "wall_time": "worker round trip including WAV header lookup and transcription, without a configuration decode",
     "text_normalization": TEXT_NORMALIZATION_POLICY,
     "zh_units": "remove Unicode whitespace and punctuation after NFKC and OpenCC t2s",
     "en_units": "Unicode words after NFKC and casefold; preserve internal ' and ’",

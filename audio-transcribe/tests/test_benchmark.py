@@ -5,6 +5,7 @@ import io
 import json
 import subprocess
 import sys
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,6 +58,27 @@ def test_safe_cut_uses_target_in_silence_and_speech_end_in_speech() -> None:
     assert safe_cut(200, intervals, 500) == 200
     with pytest.raises(ValueError, match="lookahead"):
         safe_cut(350, intervals, 375)
+
+
+def test_default_matrix_and_explicit_lengths() -> None:
+    defaults = benchmark.resolve_config(benchmark.parse_args([]))
+    assert defaults == {
+        "providers": ["faster-whisper", "qwen3-asr"],
+        "languages": ["zh", "en"],
+        "minutes": [8, 64],
+        "modes": ["project-slicing", "provider-native"],
+        "repetitions": 1,
+    }
+    assert build_matrix(**defaults) == build_matrix()
+    assert len(build_matrix()) == 16
+    custom = benchmark.resolve_config(
+        benchmark.parse_args(
+            ["--minutes", "16", "--minutes", "32", "--repetitions", "3"]
+        )
+    )
+    assert custom["minutes"] == [16, 32]
+    assert custom["repetitions"] == 3
+    assert benchmark.resolve_config(benchmark.parse_args([]), custom) == custom
 
 
 def test_matrix_alternates_modes_and_keeps_repetitions() -> None:
@@ -142,6 +164,20 @@ def test_gpu_identity_is_empty_without_nvidia_smi(
     assert benchmark._gpus() == []
 
 
+def test_worker_round_trips_unicode_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(benchmark_worker, "wav_duration", lambda _path: 1.0)
+    session = benchmark_worker.WorkerSession("faster-whisper")
+    try:
+        missing = tmp_path / "缺失的音频🎧.wav"
+        result = session.run(build_matrix()[0], missing, tmp_path / "worker")
+        assert result["status"] == "failed"
+        assert missing.name in result["error"]
+    finally:
+        session.close()
+
+
 def test_worker_request_timeout_marks_protocol_failed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -189,9 +225,13 @@ def test_persistent_worker_reuses_model_by_configuration(
             prepared_models.append(model)
             return model
 
+    for name, frames in (("short.wav", 1), ("long.wav", 2)):
+        with wave.open(str(tmp_path / name), "wb") as stream:
+            stream.setparams((1, 2, 16000, frames, "NONE", "not compressed"))
+            stream.writeframes(b"\0\0" * frames)
     monkeypatch.setattr(
         "scripts.asr.chunking.decode_normalized_audio",
-        lambda path: SimpleNamespace(sample_count=1 if "short" in str(path) else 2),
+        lambda path: pytest.fail("Configuration lookup must not decode audio"),
     )
     monkeypatch.setattr(
         benchmark_worker,
