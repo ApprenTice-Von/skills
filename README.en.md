@@ -14,7 +14,7 @@ This repository contains Agent Skills for personal use. The Skills reflect perso
 | `article-format-correction` | Correct the Markdown formatting of Markdown articles while preserving meaning, structure, and the author's expressive style. |
 | `anti-sycophancy-review` | Review claims, plans, predictions, and interpretations without unsupported agreement. |
 | `coding-guidelines` | Develop, review, and debug code, assess proposed changes, organize project documentation and handoff notes, and write documentation, UI copy, and presentations for their intended readers. |
-| `subscription-orchestrator` | Orchestrate ChatGPT Plus and Google AI Pro subscription resources across Codex CLI, Antigravity CLI, and Web services with model routing, quota guards, and cross-harness delegation. |
+| `subscription-orchestrator` | Catalog ChatGPT Plus and Google AI Pro subscription resources with live probing, quota guards, and peer cross-harness delegation between Codex CLI and Antigravity CLI. |
 
 ## Usage and Environment
 

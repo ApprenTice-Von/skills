@@ -56,6 +56,43 @@ def test_parse_agy_models_filters_noise_and_extracts_slugs() -> None:
     assert parsed[2].display_name == "Claude Opus 5.5 (High)"
 
 
+def test_parse_agy_usage_extracts_pools_and_omits_epoch_zero() -> None:
+    sample = (
+        "Gemini Models\tWeekly Limit Remaining\t64%\t2026-12-20T06:58:02Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\t98%\t2026-12-17T18:40:56Z\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t75%\t2026-12-20T06:18:42Z\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+        "not a quota line\n"
+    )
+    parsed = orch.parse_agy_usage(sample)
+    assert parsed == [
+        orch.AgyQuotaEntry(
+            pool="Gemini Models",
+            window="Weekly Limit Remaining",
+            remaining="64%",
+            reset_at="2026-12-20T06:58:02Z",
+        ),
+        orch.AgyQuotaEntry(
+            pool="Gemini Models",
+            window="Five Hour Limit Remaining",
+            remaining="98%",
+            reset_at="2026-12-17T18:40:56Z",
+        ),
+        orch.AgyQuotaEntry(
+            pool="Claude and GPT models",
+            window="Weekly Limit Remaining",
+            remaining="75%",
+            reset_at="2026-12-20T06:18:42Z",
+        ),
+        orch.AgyQuotaEntry(
+            pool="Claude and GPT models",
+            window="Five Hour Limit Remaining",
+            remaining="100%",
+            reset_at=None,
+        ),
+    ]
+
+
 def test_load_codex_models_cache_reads_supported_efforts(tmp_path: Path) -> None:
     cache_file = tmp_path / "models_cache.json"
     cache_file.write_text(
@@ -63,7 +100,7 @@ def test_load_codex_models_cache_reads_supported_efforts(tmp_path: Path) -> None
             {
                 "models": [
                     {
-                        "slug": "gpt-6.2-sol",
+                        "slug": "gpt-6.3-astra",
                         "supported_reasoning_levels": [
                             {"effort": "low"},
                             {"effort": "high"},
@@ -76,12 +113,10 @@ def test_load_codex_models_cache_reads_supported_efforts(tmp_path: Path) -> None
         encoding="utf-8",
     )
     loaded = orch.load_codex_models_cache(cache_file)
-    assert loaded == {"gpt-6.2-sol": ["low", "high", "xhigh"]}
+    assert loaded == {"gpt-6.3-astra": ["low", "high", "xhigh"]}
 
 
 def test_resolve_codex_model_aliases_and_validation() -> None:
-    assert orch.resolve_codex_model("sol") == "gpt-6.2-sol"
-    assert orch.resolve_codex_model("6.2-sol") == "gpt-6.2-sol"
     assert orch.resolve_codex_model("astra") == "gpt-6.3-astra"
     assert orch.resolve_codex_model("6.3-astra") == "gpt-6.3-astra"
     assert orch.resolve_codex_model("gpt-6.3-astra") == "gpt-6.3-astra"
@@ -93,54 +128,40 @@ def test_resolve_codex_model_aliases_and_validation() -> None:
 
 
 def test_resolve_agy_model_profiles_and_limits() -> None:
-    assert orch.resolve_agy_model("neon", "xhigh") == ("gemini-4-neon-xhigh", False, False)
-    assert orch.resolve_agy_model("opus", "high") == ("claude-opus-5-5-high", True, False)
-    assert orch.resolve_agy_model("gemini-4-neon", "medium") == (
-        "gemini-4-neon-medium",
-        False,
-        False,
-    )
-    assert orch.resolve_agy_model("custom-model", "high") == ("custom-model", False, True)
+    assert orch.resolve_agy_model("neon", "xhigh") == ("gemini-4-neon-xhigh", False)
+    assert orch.resolve_agy_model("opus", "high") == ("claude-opus-5-5-high", False)
+    assert orch.resolve_agy_model("gemini-4-neon", "medium") == ("gemini-4-neon-medium", False)
+    assert orch.resolve_agy_model("custom-model", "high") == ("custom-model", True)
 
     with pytest.raises(orch.OrchestratorError) as exc_info:
         orch.resolve_agy_model("opus", "xhigh")
     assert exc_info.value.exit_code == orch.EXIT_USAGE_OR_POLICY
 
 
-def test_build_agy_command_enforces_opus_plan_only_policy(tmp_path: Path) -> None:
+def test_build_agy_command_treats_neon_and_opus_uniformly(tmp_path: Path) -> None:
     exe = tmp_path / "agy.exe"
 
     cmd, stdin_payload = orch.build_agy_command(
         exe,
-        prompt="Design a dashboard layout",
+        prompt="Refactor module layout",
         profile_or_model="opus",
         effort="high",
     )
     assert "--model" in cmd and cmd[cmd.index("--model") + 1] == "claude-opus-5-5-high"
-    assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "plan"
+    assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "accept-edits"
     assert "--effort" not in cmd
     assert stdin_payload is None
     assert "[Orchestrator Guard]" in cmd[cmd.index("-p") + 1]
 
-    with pytest.raises(orch.OrchestratorError) as exc_info:
-        orch.build_agy_command(
-            exe,
-            prompt="Implement the dashboard",
-            profile_or_model="opus",
-            effort="high",
-            mode="accept-edits",
-        )
-    assert exc_info.value.exit_code == orch.EXIT_USAGE_OR_POLICY
-
-    allowed_cmd, _ = orch.build_agy_command(
+    plan_cmd, _ = orch.build_agy_command(
         exe,
-        prompt="Implement the dashboard",
+        prompt="Review module boundaries",
         profile_or_model="opus",
-        effort="high",
-        mode="accept-edits",
-        allow_opus_write=True,
+        effort="medium",
+        mode="plan",
     )
-    assert allowed_cmd[allowed_cmd.index("--mode") + 1] == "accept-edits"
+    assert plan_cmd[plan_cmd.index("--model") + 1] == "claude-opus-5-5-medium"
+    assert plan_cmd[plan_cmd.index("--mode") + 1] == "plan"
 
 
 def test_build_agy_command_routes_long_prompt_to_stdin(tmp_path: Path) -> None:
@@ -172,7 +193,7 @@ def test_build_codex_command_exec_and_review(tmp_path: Path) -> None:
         str(exe),
         "exec",
         "-m",
-        "gpt-6.2-sol",
+        "gpt-6.3-astra",
         "-c",
         "model_reasoning_effort=xhigh",
         "-s",
@@ -184,18 +205,18 @@ def test_build_codex_command_exec_and_review(tmp_path: Path) -> None:
     review_cmd, review_stdin = orch.build_codex_command(
         exe,
         prompt=None,
-        model="astra",
         review=True,
         base="main",
         cwd=tmp_path,
     )
-    assert review_cmd[:6] == [
+    assert review_cmd[:7] == [
         str(exe),
         "exec",
         "review",
         "-m",
         "gpt-6.3-astra",
         "-c",
+        "model_reasoning_effort=low",
     ]
     assert "--base" in review_cmd
     assert "-s" not in review_cmd
@@ -264,12 +285,12 @@ def test_probe_codex_and_agy_with_mock_runners(tmp_path: Path) -> None:
             {
                 "models": [
                     {
-                        "slug": "gpt-6.2-sol",
-                        "supported_reasoning_levels": [{"effort": "high"}],
-                    },
-                    {
                         "slug": "gpt-6.3-astra",
-                        "supported_reasoning_levels": [{"effort": "high"}, {"effort": "xhigh"}],
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "high"},
+                            {"effort": "xhigh"},
+                        ],
                     },
                 ]
             }
@@ -282,13 +303,22 @@ def test_probe_codex_and_agy_with_mock_runners(tmp_path: Path) -> None:
     def codex_runner(cmd: object, _timeout: int, _env: object) -> tuple[int, str, str]:
         args = list(cmd) if isinstance(cmd, (list, tuple)) else []
         if "--version" in args:
-            return (0, "codex-cli 0.177.3", "")
+            return (0, "codex-cli 0.178.0", "")
         return (0, "Logged in using ChatGPT", "")
 
     def agy_runner(cmd: object, _timeout: int, _env: object) -> tuple[int, str, str]:
         args = list(cmd) if isinstance(cmd, (list, tuple)) else []
         if "--version" in args:
             return (0, "1.5.22", "")
+        if "usage" in args:
+            return (
+                0,
+                (
+                    "Gemini Models\tWeekly Limit Remaining\t64%\t2026-12-20T06:58:02Z\n"
+                    "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+                ),
+                "",
+            )
         return (
             0,
             (
@@ -304,8 +334,7 @@ def test_probe_codex_and_agy_with_mock_runners(tmp_path: Path) -> None:
 
     assert codex_probe.status == "ready"
     assert codex_probe.target_models == {
-        "gpt-6.2-sol": ["high"],
-        "gpt-6.3-astra": ["high", "xhigh"],
+        "gpt-6.3-astra": ["low", "high", "xhigh"],
     }
     assert codex_probe.notes == []
     assert agy_probe.status == "ready"
@@ -313,6 +342,21 @@ def test_probe_codex_and_agy_with_mock_runners(tmp_path: Path) -> None:
         "neon": ["gemini-4-neon-high"],
         "opus": ["claude-opus-5-5-high"],
     }
+    assert len(agy_probe.quota) == 2
+    assert agy_probe.quota[0].pool == "Gemini Models"
+    assert agy_probe.quota[0].remaining == "64%"
+    assert agy_probe.quota[1].reset_at is None
+
+    rendered = orch.format_probe_text(
+        orch.ProbeReport(
+            codex=codex_probe,
+            agy=agy_probe,
+            billing_risk_env=[],
+            nested_child_env=False,
+        )
+    )
+    assert "Gemini Models: Weekly Limit Remaining 64% (resets 2026-12-20T06:58:02Z)" in rendered
+    assert "Claude and GPT models: Five Hour Limit Remaining 100%" in rendered
 
     # Missing gpt-6.3-astra in local cache emits a cache refresh note
     (codex_home / "models_cache.json").write_text(
@@ -320,8 +364,8 @@ def test_probe_codex_and_agy_with_mock_runners(tmp_path: Path) -> None:
             {
                 "models": [
                     {
-                        "slug": "gpt-6.2-sol",
-                        "supported_reasoning_levels": [{"effort": "high"}],
+                        "slug": "cached-other-model",
+                        "supported_reasoning_levels": [{"effort": "low"}],
                     }
                 ]
             }
@@ -329,7 +373,7 @@ def test_probe_codex_and_agy_with_mock_runners(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     partial_probe = orch.probe_codex(env=env, home=tmp_path, runner=codex_runner)
-    assert partial_probe.target_models == {"gpt-6.2-sol": ["high"]}
+    assert partial_probe.target_models == {}
     assert any("gpt-6.3-astra" in note for note in partial_probe.notes)
 
 
@@ -341,19 +385,15 @@ def test_main_blocks_recursive_call_and_reports_quota_exit_code(
     fake_agy.write_bytes(b"")
     monkeypatch.setenv("ORCHESTRATOR_AGY_BIN", str(fake_agy))
 
-    # Dry-run succeeds
-    rc_dry = orch.main(["run-agy", "--profile", "opus", "--prompt", "plan UI", "--dry-run"])
-    assert rc_dry == orch.EXIT_OK
-
-    # Opus write blocked
-    rc_policy = orch.main(
-        ["run-agy", "--profile", "opus", "--mode", "accept-edits", "--prompt", "edit UI"]
+    # Dry-run succeeds for both opus and neon (no opus write restriction)
+    rc_dry = orch.main(
+        ["run-agy", "--profile", "opus", "--mode", "accept-edits", "--prompt", "edit", "--dry-run"]
     )
-    assert rc_policy == orch.EXIT_USAGE_OR_POLICY
+    assert rc_dry == orch.EXIT_OK
 
     # Recursive child harness blocked
     monkeypatch.setenv("ORCHESTRATOR_CHILD_HARNESS", "1")
-    rc_recursive = orch.main(["run-agy", "--profile", "neon", "--prompt", "implement UI"])
+    rc_recursive = orch.main(["run-agy", "--profile", "neon", "--prompt", "implement feature"])
     assert rc_recursive == orch.EXIT_USAGE_OR_POLICY
 
     # Quota error mapped to EXIT_QUOTA_EXHAUSTED (3)
@@ -368,12 +408,16 @@ def test_main_blocks_recursive_call_and_reports_quota_exit_code(
         )
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    rc_quota = orch.main(["run-agy", "--profile", "neon", "--prompt", "implement UI"])
+    rc_quota = orch.main(["run-agy", "--profile", "neon", "--prompt", "implement feature"])
     assert rc_quota == orch.EXIT_QUOTA_EXHAUSTED
 
 
-def test_build_codex_imagegen_command_puts_skill_first_and_enables_write(tmp_path: Path) -> None:
+def test_build_codex_imagegen_command_puts_skill_first_and_enables_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     exe = tmp_path / "codex.exe"
+    exe.write_bytes(b"")
     ref = tmp_path / "ref.png"
     out = tmp_path / "out" / "cover.png"
 
@@ -386,6 +430,8 @@ def test_build_codex_imagegen_command_puts_skill_first_and_enables_write(tmp_pat
         cwd=tmp_path,
         ephemeral=True,
     )
+    assert "-m" in cmd and cmd[cmd.index("-m") + 1] == "gpt-6.3-astra"
+    assert "model_reasoning_effort=low" in cmd
     assert "-s" in cmd and cmd[cmd.index("-s") + 1] == "workspace-write"
     assert "-i" in cmd and cmd[cmd.index("-i") + 1] == str(ref)
     assert "--ephemeral" in cmd
@@ -395,140 +441,8 @@ def test_build_codex_imagegen_command_puts_skill_first_and_enables_write(tmp_pat
     assert "512x512" in stdin_payload
     assert "[Orchestrator Guard]" in stdin_payload
 
-
-def test_load_batch_queue_supports_jsonl_and_validates_entries(tmp_path: Path) -> None:
-    queue_file = tmp_path / "tasks.jsonl"
-    prompt_file = tmp_path / "p1.txt"
-    prompt_file.write_text("Summarize module responsibilities", encoding="utf-8")
-    queue_file.write_text(
-        "\n".join(
-            [
-                json.dumps({"id": "t1", "prompt_file": "p1.txt", "effort": "xhigh"}),
-                "",
-                json.dumps(
-                    {
-                        "id": "t2",
-                        "kind": "imagegen",
-                        "prompt": "Minimalist icon",
-                        "output": "icons/app.png",
-                        "size": "512x512",
-                    }
-                ),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    tasks = orch.load_batch_queue(queue_file)
-    assert [t.task_id for t in tasks] == ["t1", "t2"]
-    assert tasks[0].prompt_file == prompt_file
-    assert tasks[0].effort == "xhigh"
-    assert tasks[1].kind == "imagegen"
-    assert tasks[1].output == Path("icons/app.png")
-
-    bad_dup = tmp_path / "dup.json"
-    bad_dup.write_text(
-        json.dumps([{"id": "x", "prompt": "a"}, {"id": "x", "prompt": "b"}]),
-        encoding="utf-8",
-    )
-    with pytest.raises(orch.OrchestratorError) as exc_dup:
-        orch.load_batch_queue(bad_dup)
-    assert exc_dup.value.exit_code == orch.EXIT_USAGE_OR_POLICY
-
-    bad_img = tmp_path / "bad_img.json"
-    bad_img.write_text(
-        json.dumps({"tasks": [{"id": "img1", "kind": "imagegen", "prompt": "no output"}]}),
-        encoding="utf-8",
-    )
-    with pytest.raises(orch.OrchestratorError) as exc_img:
-        orch.load_batch_queue(bad_img)
-    assert exc_img.value.exit_code == orch.EXIT_USAGE_OR_POLICY
-
-
-def test_run_codex_batch_pauses_on_quota_and_resumes_cleanly(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    monkeypatch.setenv("ORCHESTRATOR_CODEX_BIN", str(exe))
     monkeypatch.delenv("ORCHESTRATOR_CHILD_HARNESS", raising=False)
-    exe = tmp_path / "codex.exe"
-    exe.write_bytes(b"")
-    queue_file = tmp_path / "queue.jsonl"
-    state_file = tmp_path / "queue.state.json"
-    queue_file.write_text(
-        "\n".join(
-            [
-                json.dumps({"id": "task-1", "prompt": "Check module A"}),
-                json.dumps(
-                    {
-                        "id": "task-2",
-                        "kind": "imagegen",
-                        "prompt": "Cover art",
-                        "output": str(tmp_path / "cover.png"),
-                    }
-                ),
-                json.dumps({"id": "task-3", "kind": "review", "uncommitted": True}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    # Dry-run does not create state file
-    rc_dry = orch.run_codex_batch(exe, queue_path=queue_file, state_path=state_file, dry_run=True)
-    assert rc_dry == orch.EXIT_OK
-    assert not state_file.exists()
-
-    # First run: task-1 succeeds, task-2 hits quota -> stops immediately with exit code 3
-    run1_calls: list[list[str]] = []
-
-    def exec_run1(_label: str, cmd: list[str], **_kwargs: object) -> int:
-        run1_calls.append(cmd)
-        if len(run1_calls) == 1:
-            return orch.EXIT_OK
-        return orch.EXIT_QUOTA_EXHAUSTED
-
-    rc_first = orch.run_codex_batch(
-        exe, queue_path=queue_file, state_path=state_file, executor=exec_run1
-    )
-    assert rc_first == orch.EXIT_QUOTA_EXHAUSTED
-    assert len(run1_calls) == 2
-
-    saved = json.loads(state_file.read_text(encoding="utf-8"))
-    assert saved["tasks"]["task-1"]["status"] == "done"
-    assert saved["tasks"]["task-2"]["status"] == "quota_exhausted"
-    assert "task-3" not in saved["tasks"]
-
-    # Second run: skips task-1, retries task-2, runs task-3 -> completes with exit code 0
-    run2_calls: list[list[str]] = []
-
-    def exec_run2(_label: str, cmd: list[str], **_kwargs: object) -> int:
-        run2_calls.append(cmd)
-        return orch.EXIT_OK
-
-    rc_second = orch.run_codex_batch(
-        exe, queue_path=queue_file, state_path=state_file, executor=exec_run2
-    )
-    assert rc_second == orch.EXIT_OK
-    assert len(run2_calls) == 2
-    assert "review" in run2_calls[1]
-
-    saved_after = json.loads(state_file.read_text(encoding="utf-8"))
-    assert all(
-        saved_after["tasks"][tid]["status"] == "done" for tid in ("task-1", "task-2", "task-3")
-    )
-
-
-def test_run_codex_batch_retry_failed_and_main_cli(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_codex = tmp_path / "codex.exe"
-    fake_codex.write_bytes(b"")
-    monkeypatch.setenv("ORCHESTRATOR_CODEX_BIN", str(fake_codex))
-    monkeypatch.delenv("ORCHESTRATOR_CHILD_HARNESS", raising=False)
-
-    # codex-imagegen CLI dry-run
     rc_img_dry = orch.main(
         [
             "codex-imagegen",
@@ -542,141 +456,3 @@ def test_run_codex_batch_retry_failed_and_main_cli(
         ]
     )
     assert rc_img_dry == orch.EXIT_OK
-
-    # Failure checkpointing + retry_failed behavior
-    queue_file = tmp_path / "jobs.json"
-    state_file = tmp_path / "jobs.state.json"
-    queue_file.write_text(
-        json.dumps([{"id": "j1", "prompt": "fail once"}, {"id": "j2", "prompt": "succeed"}]),
-        encoding="utf-8",
-    )
-
-    attempts: list[int] = []
-
-    def fail_first(_label: str, _cmd: list[str], **_kwargs: object) -> int:
-        attempts.append(1)
-        return orch.EXIT_EXEC_ERROR if len(attempts) == 1 else orch.EXIT_OK
-
-    rc_fail = orch.run_codex_batch(
-        fake_codex, queue_path=queue_file, state_path=state_file, executor=fail_first
-    )
-    assert rc_fail == orch.EXIT_EXEC_ERROR
-    assert len(attempts) == 2
-
-    # Without retry_failed: nothing eligible runs
-    retry_calls: list[int] = []
-
-    def count_calls(_label: str, _cmd: list[str], **_kwargs: object) -> int:
-        retry_calls.append(1)
-        return orch.EXIT_OK
-
-    rc_skip = orch.run_codex_batch(
-        fake_codex, queue_path=queue_file, state_path=state_file, executor=count_calls
-    )
-    assert rc_skip == orch.EXIT_OK
-    assert retry_calls == []
-
-    # With retry_failed: retries j1 and marks it done
-    rc_retry = orch.run_codex_batch(
-        fake_codex,
-        queue_path=queue_file,
-        state_path=state_file,
-        retry_failed=True,
-        executor=count_calls,
-    )
-    assert rc_retry == orch.EXIT_OK
-    assert retry_calls == [1]
-    assert json.loads(state_file.read_text(encoding="utf-8"))["tasks"]["j1"]["status"] == "done"
-
-
-def test_load_batch_queue_rejects_jsonl_in_json_file_and_ref_images_alias(tmp_path: Path) -> None:
-    jsonl_as_json = tmp_path / "misnamed.json"
-    jsonl_as_json.write_text(
-        json.dumps({"id": "t1", "prompt": "a"})
-        + "\n"
-        + json.dumps({"id": "t2", "prompt": "b"})
-        + "\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(orch.OrchestratorError, match="Invalid JSON") as exc_json:
-        orch.load_batch_queue(jsonl_as_json)
-    assert exc_json.value.exit_code == orch.EXIT_USAGE_OR_POLICY
-
-    with_images = tmp_path / "img_ok.json"
-    with_images.write_text(
-        json.dumps(
-            [
-                {
-                    "id": "img1",
-                    "kind": "imagegen",
-                    "prompt": "Cover",
-                    "output": "out.png",
-                    "images": ["ref.png"],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    tasks = orch.load_batch_queue(with_images)
-    assert tasks[0].images == (Path("ref.png"),)
-
-    with_ref_images = tmp_path / "img_alias.json"
-    with_ref_images.write_text(
-        json.dumps(
-            [
-                {
-                    "id": "img1",
-                    "kind": "imagegen",
-                    "prompt": "Cover",
-                    "output": "out.png",
-                    "ref_images": ["ref.png"],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(orch.OrchestratorError, match="ref_images") as exc_alias:
-        orch.load_batch_queue(with_ref_images)
-    assert exc_alias.value.exit_code == orch.EXIT_USAGE_OR_POLICY
-
-
-def test_load_batch_state_verifies_queue_ownership(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("ORCHESTRATOR_CHILD_HARNESS", raising=False)
-    exe = tmp_path / "codex.exe"
-    exe.write_bytes(b"")
-
-    queue_a = tmp_path / "queue_a.json"
-    queue_b = tmp_path / "queue_b.json"
-    state_file = tmp_path / "shared.state.json"
-    queue_a.write_text(json.dumps([{"id": "same-id", "prompt": "from A"}]), encoding="utf-8")
-    queue_b.write_text(json.dumps([{"id": "same-id", "prompt": "from B"}]), encoding="utf-8")
-
-    rc_a = orch.run_codex_batch(
-        exe,
-        queue_path=queue_a,
-        state_path=state_file,
-        executor=lambda *_args, **_kwargs: orch.EXIT_OK,
-    )
-    assert rc_a == orch.EXIT_OK
-
-    # Equivalent normalized path (relative from tmp_path) succeeds.
-    monkeypatch.chdir(tmp_path)
-    loaded = orch.load_batch_state(state_file, queue_path=Path("queue_a.json"))
-    assert loaded["tasks"]["same-id"]["status"] == "done"
-
-    # Reusing the same state file with another queue raises OrchestratorError.
-    with pytest.raises(orch.OrchestratorError, match="belongs to queue") as exc_mismatch:
-        orch.run_codex_batch(
-            exe,
-            queue_path=queue_b,
-            state_path=state_file,
-            executor=lambda *_args, **_kwargs: pytest.fail("should not execute mismatched queue"),
-        )
-    assert exc_mismatch.value.exit_code == orch.EXIT_USAGE_OR_POLICY
-
-    # Missing queue path in state file also raises OrchestratorError.
-    state_file.write_text(json.dumps({"tasks": {}}), encoding="utf-8")
-    with pytest.raises(orch.OrchestratorError, match="missing a valid 'queue'"):
-        orch.load_batch_state(state_file, queue_path=queue_a)
