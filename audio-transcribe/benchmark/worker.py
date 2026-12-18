@@ -12,7 +12,7 @@ import wave
 from pathlib import Path
 from typing import Any, TextIO
 
-from benchmark import PROVIDERS, ROOT, TMP_DIR
+from benchmark import COHERE, PROVIDERS, ROOT, TMP_DIR
 from benchmark.report import configuration_key, run_id
 from scripts.asr.prepared_model import model_configuration, validate_prepared_model
 from scripts.io_utils import read_json
@@ -47,6 +47,11 @@ def transcript_text(manifest_path: Path) -> str:
 def provider_runtime(
     provider: str, language: str, sample_count: int, mode: str
 ) -> tuple[Any, Any, dict[str, Any], dict[str, Any]]:
+    if provider in COHERE:
+        from benchmark.cohere import Cohere
+
+        engine = Cohere(provider)
+        return engine, None, engine.config, engine.config
     from scripts.asr.execution import Qwen3AsrCudaPolicy, WhisperCpuPolicy
     from scripts.asr.providers import Qwen3AsrProvider, WhisperProvider
     from scripts.runtime_options import TranscribeOptions
@@ -83,6 +88,10 @@ def worker(
     *,
     prepared_model: Any | None = None,
 ) -> dict[str, Any]:
+    if provider in COHERE:
+        if prepared_model is None:
+            raise RuntimeError("Cohere model was not warmed")
+        return prepared_model.transcribe(audio, mode)
     from scripts.asr.chunking import ChunkLayout, decode_normalized_audio
     from scripts.transcribe import run_transcribe
 
@@ -315,6 +324,7 @@ def persistent_worker(
                     "model_configuration": configuration,
                 }
             elif action == "warmup":
+                print("预热中…", end="  ", file=sys.stderr, flush=True)
                 prepared = adapter.prepare(identity)
                 result = worker(
                     audio,
@@ -324,6 +334,7 @@ def persistent_worker(
                     results_dir,
                     prepared_model=prepared,
                 )
+                print("预热完成  ", end="", file=sys.stderr, flush=True)
                 models[key] = prepared
                 result["already_prepared"] = False
                 result["model_configuration"] = configuration
