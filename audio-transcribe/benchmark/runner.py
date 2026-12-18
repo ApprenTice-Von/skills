@@ -13,6 +13,7 @@ from typing import Any, Iterable
 
 from benchmark import (
     DATA_DIR,
+    DEFAULT_PROVIDERS,
     DEFAULT_REPETITIONS,
     LANGUAGES,
     MINUTES,
@@ -47,7 +48,7 @@ from scripts.model_identity import MODEL_REVISIONS
 
 
 def build_matrix(
-    providers: Iterable[str] = PROVIDERS,
+    providers: Iterable[str] = DEFAULT_PROVIDERS,
     languages: Iterable[str] = LANGUAGES,
     minutes: Iterable[int] = MINUTES,
     modes: Iterable[str] = MODES,
@@ -203,7 +204,8 @@ def resolve_config(
     ):
         supplied = getattr(args, argument, None)
         if supplied is None:
-            values[field] = list(saved[field] if saved is not None else allowed)
+            default = DEFAULT_PROVIDERS if field == "providers" else allowed
+            values[field] = list(saved[field] if saved is not None else default)
         else:
             values[field] = _canonical(supplied, allowed, argument)
     repetitions = getattr(args, "repetitions", None)
@@ -281,6 +283,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     succeeded = {
         item["run_id"] for item in report["runs"] if item.get("status") == "succeeded"
     }
+    total = len(matrix)
+    position = len(succeeded)
+    print(f"共 {total} 项，已完成 {position} 项  |  {report_path}", flush=True)
     for provider in config["providers"]:
         provider_runs = [
             item
@@ -296,6 +301,15 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     if session is not None:
                         session.close()
                     session = WorkerSession(provider)
+                position += 1
+                mode_label = (
+                    "项目切片" if run["mode"] == "project-slicing" else "原生切片"
+                )
+                print(
+                    f"[{position}/{total}] {provider}  {run['language']} {run['minutes']} 分钟  {mode_label}",
+                    end="  ",
+                    flush=True,
+                )
                 identifier = run_id(run)
                 attempt = 1 + sum(
                     item["run_id"] == identifier for item in report["runs"]
@@ -358,6 +372,16 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         project["text"], native["text"], run["language"]
                     )
                 write_report(report_path, report)
+                if result["status"] == "succeeded":
+                    score = result["reference_comparison"]
+                    peak = result.get("cuda_peak_reserved_mib")
+                    suffix = f"  显存预留 {peak} MiB" if peak else ""
+                    print(
+                        f"{result['wall_seconds']:.1f}s  RTF {result['rtf']:.3f}  {score['metric'].upper()} {score['error_rate']:.2%}{suffix}",
+                        flush=True,
+                    )
+                else:
+                    print(f"失败  {result.get('error', '未知错误')}", flush=True)
                 if not session.alive:
                     session.close()
                     session = None
@@ -389,7 +413,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    report = run_benchmark(parse_args(argv))
+    args = parse_args(argv)
+    report = run_benchmark(args)
     pending = {run_id(item) for item in build_matrix(**report["config"])}
     pending.difference_update(
         item["run_id"] for item in report["runs"] if item["status"] == "succeeded"
@@ -397,4 +422,5 @@ def main(argv: list[str] | None = None) -> int:
     if pending:
         print(f"Incomplete benchmark: {', '.join(sorted(pending))}", file=sys.stderr)
         return 1
+    print(f"完成  |  {args.report.with_suffix('.md')}")
     return 0

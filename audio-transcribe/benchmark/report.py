@@ -7,7 +7,7 @@ import statistics
 from pathlib import Path
 from typing import Any
 
-from benchmark import LANGUAGES, MINUTES, MODES, PROVIDERS
+from benchmark import COHERE, LANGUAGES, MINUTES, MODES, PROVIDERS
 from benchmark.metrics import COMPARISON_POLICY
 from scripts.io_utils import write_bytes_atomic, write_json_atomic
 
@@ -119,6 +119,12 @@ def _validate_environment(value: Any) -> dict[str, Any]:
 
 
 def _validate_model_configuration(provider: str, value: Any) -> dict[str, Any]:
+    if provider in COHERE:
+        from benchmark.cohere import Cohere
+
+        if value != Cohere(provider).config:
+            raise ValueError("Cohere configuration changed; use a new report path.")
+        return value
     fields = (
         {"model", "device", "compute_type", "cpu_threads", "num_workers"}
         if provider == "faster-whisper"

@@ -8,7 +8,9 @@ REFERENCE_MANIFEST = ROOT / "benchmark" / "references" / "manifest.json"
 TMP_DIR = ROOT / "benchmark" / "tmp"
 
 MODES = ("project-slicing", "provider-native")
-PROVIDERS = ("faster-whisper", "qwen3-asr")
+DEFAULT_PROVIDERS = ("faster-whisper", "qwen3-asr")
+COHERE = ("cohere", "cohere-nano")
+PROVIDERS = DEFAULT_PROVIDERS + COHERE
 LANGUAGES = ("zh", "en")
 MINUTES = (4, 16, 64)
 DEFAULT_REPETITIONS = 1

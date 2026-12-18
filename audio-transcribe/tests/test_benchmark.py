@@ -388,7 +388,7 @@ def test_project_slicing_worker_rejects_missing_pipeline_diagnostics(
 
 
 def test_each_provider_warms_immediately_before_its_runs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     calls: list[tuple[str, int]] = []
 
@@ -508,6 +508,9 @@ def test_each_provider_warms_immediately_before_its_runs(
     )
 
     benchmark.run_benchmark(args)
+    output = capsys.readouterr().out
+    assert "[1/2] faster-whisper" in output and "[2/2] qwen3-asr" in output
+    assert "项目切片" in output and "RTF 0.100" in output and "CER" in output
 
     assert calls == [
         ("faster-whisper", 0),
@@ -699,3 +702,69 @@ def test_summary_rejects_success_without_reference_comparison() -> None:
 
     with pytest.raises(ValueError, match="reference comparison"):
         summarize(report)
+
+
+def test_cohere_matrix_and_configuration():
+    from benchmark.cohere import Cohere
+    from benchmark.report import _validate_model_configuration
+
+    config = benchmark.resolve_config(
+        benchmark.parse_args(["--provider", "cohere", "--provider", "cohere-nano"])
+    )
+    assert len(build_matrix(**config)) == 24
+    for provider in config["providers"]:
+        adapter, _, identity, loading = benchmark_worker.provider_runtime(
+            provider, "zh", 64000, "project-slicing"
+        )
+        assert isinstance(adapter, Cohere)
+        assert identity["language"] == "auto"
+        assert (
+            loading
+            == benchmark_worker.provider_runtime(
+                provider, "en", 128000, "provider-native"
+            )[3]
+        )
+        _validate_model_configuration(provider, loading)
+        with pytest.raises(ValueError, match="configuration"):
+            _validate_model_configuration(provider, {**loading, "batch_size": 0})
+
+
+def test_cohere_batches_and_offsets(monkeypatch, tmp_path):
+    import numpy as np
+
+    from benchmark.cohere import Cohere
+    from scripts.asr import chunking
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(manual_seed=lambda _: None, __version__="test"),
+    )
+    audio = chunking.NormalizedAudio(np.zeros(64001, dtype=np.float32))
+    monkeypatch.setattr(chunking, "decode_normalized_audio", lambda _: audio)
+    parts = np.array_split(audio.samples, 5)
+    monkeypatch.setattr("benchmark.cohere.project_chunks", lambda _: (parts, 0, 0.0))
+    model = Cohere("cohere-nano")
+    sizes = []
+
+    def infer(batch):
+        sizes.append(len(batch))
+        return [
+            dict(
+                text="one",
+                alignment_error=None,
+                unaligned_words=[],
+                chunks=[dict(timestamp=[0.1, 0.3])],
+            )
+            for _ in batch
+        ]
+
+    monkeypatch.setattr(model, "infer", infer)
+    result = model.transcribe(tmp_path / "sample.wav", "project-slicing")
+    assert sizes == [4, 1]
+    assert result["text"] == "one one one one one"
+    assert result["invalid_timestamps"] == 0
+    assert result["chunk_end_samples"][-1] == audio.sample_count
+    assert result["chunk_speech_bounds_seconds"][1][0] == pytest.approx(
+        len(parts[0]) / 16000 + 0.1
+    )
