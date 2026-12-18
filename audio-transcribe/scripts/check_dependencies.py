@@ -14,20 +14,18 @@ from typing import Any
 
 from scripts.config import (
     DEFAULT_WHISPER_MODEL_DIR,
-    LANGUAGE_ID_MODEL_DIR,
     QWEN3_ASR_ALIGNER_MODEL_DIR,
     QWEN3_ASR_MODEL_DIR,
 )
 from scripts.dependency_policy import (
     BASE_IMPORTS,
-    LANGUAGE_ID_IMPORTS,
     PYTORCH_PROBE,
     QWEN3_ASR_IMPORTS,
+    TORCH_IMPORTS,
     parse_pytorch_probe,
 )
 from scripts.import_compat import probe_statement
 from scripts.model_artifacts import (
-    LANGUAGE_ID_REQUIRED_FILES,
     QWEN3_ASR_WEIGHT_PATTERNS,
     WHISPER_WEIGHT_PATTERNS,
 )
@@ -215,7 +213,6 @@ def provider_readiness(
     import_status: dict[str, bool],
     *,
     ffmpeg_ok: bool,
-    language_ready: bool,
     whisper_model_ready: bool,
     qwen_imports: bool,
     cuda_build: bool,
@@ -224,20 +221,13 @@ def provider_readiness(
     qwen_aligner_ready: bool,
 ) -> dict[str, dict[str, str]]:
     base_ready = all(import_status.get(module, False) for module in BASE_IMPORTS)
-    language_imports_ready = all(
-        import_status.get(module, False) for module in LANGUAGE_ID_IMPORTS
-    )
-    shared_ready = base_ready and language_imports_ready
-    whisper_ready = (
-        shared_ready and ffmpeg_ok and language_ready and whisper_model_ready
-    )
+    whisper_ready = base_ready and ffmpeg_ok and whisper_model_ready
     qwen_ready = (
-        shared_ready
+        base_ready
         and qwen_imports
         and cuda_build
         and cuda_available
         and ffmpeg_ok
-        and language_ready
         and qwen_asr_model_ready
         and qwen_aligner_ready
     )
@@ -397,7 +387,7 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
         )
 
     import_status: dict[str, bool] = {}
-    for module in BASE_IMPORTS + LANGUAGE_ID_IMPORTS:
+    for module in BASE_IMPORTS + TORCH_IMPORTS:
         imported_ok, actual, stderr = check_module_import(module)
         if imported_ok:
             import_status[module] = True
@@ -423,16 +413,6 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
                 )
             )
     checks.extend(ffmpeg_checks(sync_fix))
-    language = model_check(
-        "model:language-id",
-        LANGUAGE_ID_MODEL_DIR,
-        (),
-        {
-            "repo": MODEL_REVISIONS["language-id"]["repo"],
-            "revision": MODEL_REVISIONS["language-id"]["revision"],
-        },
-        LANGUAGE_ID_REQUIRED_FILES,
-    )
     whisper = model_check(
         "provider:faster-whisper:model",
         DEFAULT_WHISPER_MODEL_DIR,
@@ -442,7 +422,7 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
             "revision": MODEL_REVISIONS["faster-whisper"]["revision"],
         },
     )
-    checks.extend((language, whisper))
+    checks.append(whisper)
     qwen_asr = model_check(
         "provider:qwen3-asr:asr-model",
         QWEN3_ASR_MODEL_DIR,
@@ -480,13 +460,13 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
                 )
             )
     combined_ok, combined_actual, combined_error = check_import_sequence(
-        LANGUAGE_ID_IMPORTS + QWEN3_ASR_IMPORTS
+        TORCH_IMPORTS + QWEN3_ASR_IMPORTS
     )
     checks.append(
         item(
             "provider:qwen3-asr:combined-imports",
             "pass" if combined_ok else "warn",
-            "language identification then Qwen imports in one process",
+            "PyTorch then Qwen imports in one process",
             combined_actual,
             combined_error or "Combined imports succeeded.",
             QWEN_SYNC_COMMAND,
@@ -517,7 +497,6 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
     providers = provider_readiness(
         import_status,
         ffmpeg_ok=ffmpeg_ok,
-        language_ready=language["status"] == "pass",
         whisper_model_ready=whisper["status"] == "pass",
         qwen_imports=qwen_imports,
         cuda_build=cuda_build,
@@ -536,7 +515,7 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
         "ffmpeg",
         "ffprobe",
         "pytorch:build",
-    } | {f"import:{name}" for name in BASE_IMPORTS + LANGUAGE_ID_IMPORTS}
+    } | {f"import:{name}" for name in BASE_IMPORTS + TORCH_IMPORTS}
     core_failed = any(
         check["id"] in core_ids and check["status"] == "fail" for check in checks
     )

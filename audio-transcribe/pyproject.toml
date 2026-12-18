@@ -12,7 +12,6 @@ dependencies = [
 
 [project.optional-dependencies]
 cpu = [
-    "speechbrain",
     "torch",
     "torchaudio",
 ]
@@ -23,7 +22,6 @@ qwen3-asr = [
     "numba>=0.59.1",
     "qwen-asr",
     "soundfile",
-    "speechbrain",
     "torch",
     "torchaudio",
     "transformers",

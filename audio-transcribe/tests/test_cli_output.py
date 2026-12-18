@@ -19,10 +19,6 @@ pytestmark = pytest.mark.usefixtures("installed_models")
     ("logger_name", "message"),
     [
         (
-            "speechbrain.dataio.encoder",
-            "CategoricalEncoder.expect_len was never called: continuing",
-        ),
-        (
             "transformers.generation.utils",
             "Setting `pad_token_id` to `eos_token_id`:123 for open-end generation.",
         ),
@@ -111,16 +107,7 @@ def test_main_does_not_report_completion_when_transcription_fails(
     assert "Transcription failed: boom" in captured.err
 
 
-@pytest.mark.parametrize(
-    ("stage", "message"),
-    [
-        ("vad", "No usable speech detected for language identification."),
-        ("engine", "No recognizable speech remained after transcription."),
-    ],
-)
 def test_main_skips_no_speech_without_publishing_manifest(
-    stage: str,
-    message: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -130,14 +117,10 @@ def test_main_skips_no_speech_without_publishing_manifest(
     data_dir = tmp_path / "runtime"
     original = transcribe.run_transcribe
     args = [str(audio), "--data-dir", str(data_dir), "--provider", "faster-whisper"]
-    if stage == "engine":
-        args.extend(["--language", "zh"])
-
-    def must_not_detect(_samples):
-        pytest.fail("language detector should not run")
+    message = "No recognizable speech remained after transcription."
+    args.extend(["--language", "zh"])
 
     def engine(*_args):
-        assert stage == "engine"
         return AlignedTranscript("嗯。", (AlignmentItem("嗯", 101.36, 101.36),))
 
     def run(*args, **kwargs):
@@ -145,8 +128,6 @@ def test_main_skips_no_speech_without_publishing_manifest(
             *args,
             **kwargs,
             decoder=lambda _: np.zeros(16_000, dtype=np.float32),
-            vad_detector=lambda _: [],
-            language_detector=must_not_detect,
             engine=engine,
         )
 

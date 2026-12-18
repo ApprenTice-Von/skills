@@ -24,7 +24,6 @@ class SetupPaths:
     results_dir: Path
     models_dir: Path
     whisper_model_dir: Path
-    language_id_model_dir: Path
     qwen3_asr_model_dir: Path
     qwen3_aligner_model_dir: Path
     venv_dir: Path
@@ -44,7 +43,6 @@ class SetupPaths:
             results_dir=runtime.results_dir,
             models_dir=root / "models",
             whisper_model_dir=root / "models" / "faster-whisper-small",
-            language_id_model_dir=root / "models" / "lang-id-voxlingua107-ecapa",
             qwen3_asr_model_dir=root / "models" / "qwen3-asr-0.6b",
             qwen3_aligner_model_dir=root / "models" / "qwen3-forcedaligner-0.6b",
             venv_dir=venv_dir,

@@ -5,7 +5,6 @@ from scripts.model_identity import MODEL_REVISIONS
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 MODELS_DIR = SKILL_ROOT / "models"
 DEFAULT_WHISPER_MODEL_DIR = MODELS_DIR / "faster-whisper-small"
-LANGUAGE_ID_MODEL_DIR = MODELS_DIR / "lang-id-voxlingua107-ecapa"
 QWEN3_ASR_MODEL_DIR = MODELS_DIR / "qwen3-asr-0.6b"
 QWEN3_ASR_ALIGNER_MODEL_DIR = MODELS_DIR / "qwen3-forcedaligner-0.6b"
 

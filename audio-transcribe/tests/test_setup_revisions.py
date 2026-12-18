@@ -19,7 +19,7 @@ def test_dependency_profiles_and_sources_are_explicit_and_mutually_exclusive() -
     project = config["project"]
     extras = project["optional-dependencies"]
 
-    for dependency in ("speechbrain", "torch", "torchaudio"):
+    for dependency in ("torch", "torchaudio"):
         assert dependency not in project["dependencies"]
         assert dependency in extras["cpu"]
         assert dependency in extras["qwen3-asr"]
@@ -126,10 +126,6 @@ def test_setup_and_config_identity_share_pinned_revisions() -> None:
     assert (
         install_model.QWEN3_ASR_ALIGNER_MODEL_REVISION
         == (MODEL_REVISIONS["qwen3-asr"]["aligner_revision"])
-    )
-    assert (
-        install_model.LANGUAGE_ID_MODEL_REVISION
-        == (MODEL_REVISIONS["language-id"]["revision"])
     )
 
 

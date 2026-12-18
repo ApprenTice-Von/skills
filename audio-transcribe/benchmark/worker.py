@@ -58,7 +58,7 @@ def provider_runtime(
 
     if provider == "faster-whisper":
         options = TranscribeOptions(language=language)
-        adapter = WhisperProvider(options)
+        adapter = WhisperProvider(options, vad_filter=True)
         policy = WhisperCpuPolicy(options)
         identity = policy.execution_identity(sample_count)
         if mode == "provider-native":
@@ -92,13 +92,13 @@ def worker(
         if prepared_model is None:
             raise RuntimeError("Cohere model was not warmed")
         return prepared_model.transcribe(audio, mode)
+    from benchmark.project import run_project
     from scripts.asr.chunking import ChunkLayout, decode_normalized_audio
-    from scripts.transcribe import run_transcribe
 
     audio = audio.resolve()
     started = time.perf_counter()
     if mode == "project-slicing":
-        outcome = run_transcribe(
+        outcome = run_project(
             audio,
             language=language,
             provider=provider,

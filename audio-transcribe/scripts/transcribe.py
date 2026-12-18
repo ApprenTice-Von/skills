@@ -6,8 +6,7 @@ import os
 import sys
 import time
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
-from importlib.metadata import version
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -30,13 +29,7 @@ from scripts.asr.alignment import (
 )
 from scripts.asr.chunking.types import SAMPLE_RATE
 from scripts.asr.errors import NoSpeechDetectedError as NoSpeechDetectedError
-from scripts.asr.language_resolution import (
-    LanguageDetection,
-    detect_language_distribution,
-    normalize_language_detection,
-    resolve_provider_and_language,
-)
-from scripts.asr.pipeline_types import PipelineOutcome, validate_production_request
+from scripts.asr.pipeline_types import PipelineOutcome
 from scripts.asr.prepared_model import validate_prepared_model
 from scripts.asr.providers.qwen3_asr import Qwen3AsrProvider
 from scripts.input_cache import audio_preparation_identity, load_input, save_input
@@ -82,33 +75,6 @@ def _decode_audio(path: Path) -> Any:
     return decode_audio(str(path), sampling_rate=SAMPLE_RATE)
 
 
-def _detect_language(samples: Any) -> LanguageDetection:
-    return detect_language_distribution(
-        samples, MODELS_DIR / "lang-id-voxlingua107-ecapa"
-    )
-
-
-def _language_detection_samples(
-    samples: Any,
-    speech_intervals: list[tuple[int, int]],
-) -> np.ndarray:
-    remaining = 30 * SAMPLE_RATE
-    selected: list[np.ndarray] = []
-    source = np.asarray(samples, dtype=np.float32)
-    for start, end in speech_intervals:
-        if remaining <= 0:
-            break
-        take = min(max(0, end - start), remaining)
-        if take:
-            selected.append(source[start : start + take])
-            remaining -= take
-    if not selected:
-        raise NoSpeechDetectedError(
-            "No usable speech detected for language identification."
-        )
-    return np.concatenate(selected)
-
-
 def _qwen3_asr_ready() -> bool:
     if (
         importlib.util.find_spec("qwen_asr") is None
@@ -146,12 +112,9 @@ def run_transcribe(
     beam_size: int = 5,
     compute_type: str = "float32",
     cpu_threads: int | None = None,
-    num_workers: int | None = None,
     results_dir: Path | None = None,
     log_path: Path | None = None,
     decoder: Callable[[Path], Any] = _decode_audio,
-    vad_detector: Callable[[Any], list[tuple[int, int]]] | None = None,
-    language_detector: Callable[[Any], str | LanguageDetection] = _detect_language,
     engine: Engine | None = None,
     prepared_model: Any | None = None,
 ) -> TranscribeOutcome:
@@ -164,83 +127,23 @@ def run_transcribe(
     # require loading the whole source file into a second memory buffer.
     audio_id = sha256_file(audio_path)
     size = audio_path.stat().st_size
-    from scripts.asr.chunking import (
-        DEFAULT_VAD_PARAMETERS,
-        NormalizedAudio,
-        detect_speech_samples,
-    )
+    from scripts.asr.chunking import ChunkLayout
+    from scripts.config import QWEN3_ASR_MAX_INFERENCE_BATCH_SIZE
 
-    # 自定义解码/检测函数不能借用生产解析缓存。
-    cacheable = (
-        decoder is _decode_audio
-        and vad_detector is None
-        and language_detector is _detect_language
-    )
-    input_identity: dict[str, Any] = (
-        {
-            "audio_id": audio_id,
-            "size": size,
-            "sample_rate": SAMPLE_RATE,
-            "decoder": audio_preparation_identity(),
-            "language_detection": None,
-        }
-        if cacheable
-        else {}
-    )
-    if cacheable and language is None:
-        input_identity["language_detection"] = {
-            "model": validate_model(
-                "language-id", MODELS_DIR / "lang-id-voxlingua107-ecapa"
-            ),
-            "dependencies": {
-                name: version(name) for name in ("speechbrain", "torch", "torchaudio")
-            },
-            "vad_parameters": asdict(DEFAULT_VAD_PARAMETERS),
-            "speech_samples": 30 * SAMPLE_RATE,
-        }
-    input_path = (
-        results_dir
-        / audio_id
-        / ("input-auto.json" if language is None else "input.json")
-    )
-    cached_input = load_input(input_path, input_identity) if cacheable else None
-    samples: Any = None
-    normalized_audio: NormalizedAudio | None = None
-    speech_intervals: list[tuple[int, int]] | None = None
-    if cached_input is not None:
-        sample_count, detection = cached_input
-    else:
-        samples = decoder(audio_path)
-        sample_count = int(len(samples))
-        if sample_count <= 0:
-            raise ValueError("Decoded audio is empty.")
-        normalized_audio = NormalizedAudio(
-            np.asarray(samples, dtype=np.float32), SAMPLE_RATE
-        )
-        detection = None
-        if language is None:
-            speech_intervals = (
-                vad_detector(normalized_audio)
-                if vad_detector is not None
-                else detect_speech_samples(normalized_audio, DEFAULT_VAD_PARAMETERS)
-            )
-            detection = normalize_language_detection(
-                language_detector(
-                    _language_detection_samples(samples, speech_intervals)
-                )
-            )
-        if cacheable:
-            save_input(input_path, input_identity, sample_count, detection)
-    provider, resolved_language = resolve_provider_and_language(
-        requested_provider=provider,
-        explicit_language=language,
-        detection=detection,
-        qwen_ready=_qwen3_asr_ready,
-        whisper_ready=_whisper_ready,
-        supported_providers=SUPPORTED_PROVIDERS,
-        qwen_languages=QWEN3_ASR_LANGUAGES,
-    )
-    from scripts.asr.execution import Qwen3AsrCudaPolicy, WhisperCpuPolicy
+    if language is not None:
+        language = language.strip().lower()
+        if not language.isascii() or not language.isalpha() or language == "auto":
+            raise ValueError("Specify a language code or omit --language.")
+    if provider is None:
+        if (language is None or language in QWEN3_ASR_LANGUAGES) and _qwen3_asr_ready():
+            provider = "qwen3-asr"
+        elif _whisper_ready():
+            provider = "faster-whisper"
+        else:
+            raise RuntimeError("No transcription Provider is ready.")
+    if provider not in SUPPORTED_PROVIDERS:
+        raise ValueError(f"Unsupported transcription provider: {provider}")
+    resolved_language = language or "auto"
     from scripts.asr.providers import WhisperProvider
     from scripts.runtime_options import TranscribeOptions
 
@@ -250,15 +153,23 @@ def run_transcribe(
             compute_type=compute_type,
             beam_size=beam_size,
             cpu_threads=cpu_threads,
-            num_workers=num_workers,
         )
         provider_strategy = WhisperProvider(options)
-        policy = WhisperCpuPolicy(options)
+        budget = max(1, (os.cpu_count() or 1) * 3 // 4)
+        if cpu_threads is not None and not 1 <= cpu_threads <= budget:
+            raise ValueError(f"cpu_threads must be between 1 and {budget}")
+        execution: dict[str, Any] = {
+            "policy": "whisper-cpu",
+            "num_workers": 1,
+            "cpu_threads": cpu_threads or budget,
+        }
     else:
         provider_strategy = Qwen3AsrProvider(resolved_language)
-        policy = Qwen3AsrCudaPolicy()
-    execution = policy.execution_identity(sample_count)
-    canonical_request = {
+        execution = {
+            "policy": "qwen3-asr-cuda",
+            "batch_size": QWEN3_ASR_MAX_INFERENCE_BATCH_SIZE,
+        }
+    canonical_request: dict[str, Any] = {
         "provider": provider,
         "language": resolved_language,
         "provider_identity": {
@@ -266,24 +177,73 @@ def run_transcribe(
             "audio_preparation": audio_preparation_identity(),
         },
         "execution_policy": execution,
-        "vad_parameters": asdict(DEFAULT_VAD_PARAMETERS),
-        "planning_parameters": asdict(policy.planning_parameters),
+        "vad_parameters": {"vad_filter": False} if provider == "faster-whisper" else {},
+        "planning_parameters": {"mode": "provider-native"},
         "text_normalization": TEXT_NORMALIZATION_POLICY,
         "alignment_policy": dict(ALIGNMENT_POLICY),
     }
-    validate_production_request(
-        {
-            **canonical_request["provider_identity"],
-            "alignment_policy": dict(ALIGNMENT_POLICY),
-        },
-        execution,
-        DEFAULT_VAD_PARAMETERS,
-        policy.planning_parameters,
-    )
     if prepared_model is not None:
         validate_prepared_model(
             prepared_model, canonical_request["provider_identity"], execution
         )
+    input_identity = {
+        "audio_id": audio_id,
+        "size": size,
+        "decoder": audio_preparation_identity(),
+    }
+    input_path = results_dir / audio_id / "input.json"
+    if language is None:
+        automatic_request = canonical_sha256(canonical_request)
+        input_identity["automatic_request"] = automatic_request
+        input_path = input_path.with_name(f"input-{automatic_request}.json")
+    cacheable = decoder is _decode_audio
+    cached = load_input(input_path, input_identity) if cacheable else None
+    samples = None
+    candidate = None
+
+    def infer(data: Any) -> tuple[AlignedTranscript, str]:
+        if engine is not None:
+            return engine(data, canonical_request, execution), resolved_language
+        model = (
+            prepared_model
+            if prepared_model is not None
+            else provider_strategy.prepare(execution)
+        )
+        validate_prepared_model(
+            model, canonical_request["provider_identity"], execution
+        )
+        chunk = provider_strategy.transcribe_one(
+            model,
+            np.asarray(data, dtype=np.float32),
+            ChunkLayout(0, 0, len(data), "source", len(data)),
+        )
+        if not chunk.text.strip():
+            raise NoSpeechDetectedError(
+                "No recognizable speech remained after transcription."
+            )
+        reported = language or chunk.provider_metadata.get("language")
+        if not isinstance(reported, str) or not reported.isalpha():
+            raise ValueError("Provider returned no usable language code.")
+        return chunk.alignment, reported.lower()
+
+    if cached is None:
+        samples = decoder(audio_path)
+        sample_count = len(samples)
+        if not sample_count:
+            raise ValueError("Decoded audio is empty.")
+        if language is None:
+            candidate, resolved_language = infer(samples)
+        if cacheable:
+            save_input(
+                input_path,
+                input_identity,
+                sample_count,
+                resolved_language if language is None else None,
+            )
+    else:
+        sample_count, reported = cached
+        resolved_language = language or reported or resolved_language
+    canonical_request["language"] = resolved_language
     config_digest = canonical_sha256(canonical_request)
     request = {"config_digest": config_digest, **canonical_request}
     result_dir = (
@@ -344,74 +304,41 @@ def run_transcribe(
                     )
             pipeline_outcome: PipelineOutcome | None = None
             if workspace_result is None:
-                if normalized_audio is None:
-                    samples = decoder(audio_path)
-                    if len(samples) != sample_count:
+                if candidate is None:
+                    if samples is None:
+                        samples = decoder(audio_path)
+                        if len(samples) != sample_count:
+                            input_path.unlink(missing_ok=True)
+                            raise ValueError(
+                                "Decoded audio changed; input cache invalidated. Retry transcription."
+                            )
+                    candidate, reported = infer(samples)
+                    if reported != resolved_language:
                         input_path.unlink(missing_ok=True)
                         raise ValueError(
-                            "Decoded audio changed; input cache invalidated. Retry transcription."
+                            "Provider language changed; input cache invalidated. Retry transcription."
                         )
-                    normalized_audio = NormalizedAudio(
-                        np.asarray(samples, dtype=np.float32), SAMPLE_RATE
+                result, report = accept_provider_transcript(
+                    candidate,
+                    duration=audio["duration"],
+                    chunk_index="whole_audio",
+                    language=resolved_language,
+                )
+                log_cleanup_report(logger, provider, "whole_audio", report)
+                if not result.text.strip() or not result.items:
+                    raise NoSpeechDetectedError(
+                        "No recognizable speech remained after transcription."
                     )
-                if engine is None:
-                    from scripts.asr.pipeline import run_asr_pipeline
-
-                    if provider == "faster-whisper":
-                        assert isinstance(provider_strategy, WhisperProvider)
-                        assert isinstance(policy, WhisperCpuPolicy)
-                        pipeline_outcome = run_asr_pipeline(
-                            audio_path,
-                            result_dir / "workspace",
-                            provider_strategy,
-                            policy,
-                            audio_id=audio_id,
-                            audio_size=size,
-                            config_digest=config_digest,
-                            prepared_audio=normalized_audio,
-                            prepared_vad=speech_intervals,
-                            prepared_model=prepared_model,
-                            vad_detector=vad_detector,
-                        )
-                    else:
-                        assert isinstance(provider_strategy, Qwen3AsrProvider)
-                        assert isinstance(policy, Qwen3AsrCudaPolicy)
-                        pipeline_outcome = run_asr_pipeline(
-                            audio_path,
-                            result_dir / "workspace",
-                            provider_strategy,
-                            policy,
-                            audio_id=audio_id,
-                            audio_size=size,
-                            config_digest=config_digest,
-                            prepared_audio=normalized_audio,
-                            prepared_vad=speech_intervals,
-                            prepared_model=prepared_model,
-                            vad_detector=vad_detector,
-                        )
-                else:
-                    candidate = engine(samples, canonical_request, execution)
-                    result, report = accept_provider_transcript(
-                        candidate,
-                        duration=audio["duration"],
-                        chunk_index="whole_audio",
-                        language=resolved_language,
-                    )
-                    log_cleanup_report(logger, provider, "whole_audio", report)
-                    if not result.text.strip() or not result.items:
-                        raise NoSpeechDetectedError(
-                            "No recognizable speech remained after transcription."
-                        )
-                    workspace_result = write_workspace_result(
-                        workspace_path,
-                        audio_id=audio_id,
-                        config_digest=config_digest,
-                        text=result.text,
-                        items=list(result.items),
-                        duration=audio["duration"],
-                        provider=provider,
-                        language=resolved_language,
-                    )
+                workspace_result = write_workspace_result(
+                    workspace_path,
+                    audio_id=audio_id,
+                    config_digest=config_digest,
+                    text=result.text,
+                    items=list(result.items),
+                    duration=audio["duration"],
+                    provider=provider,
+                    language=resolved_language,
+                )
             manifest = publish_result(
                 result_dir,
                 audio=audio,
@@ -432,7 +359,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--beam-size", type=int, default=5)
     parser.add_argument("--compute-type", default="float32")
     parser.add_argument("--cpu-threads", type=int)
-    parser.add_argument("--num-workers", type=int)
     add_data_dir_argument(parser)
     parser.add_argument("--results-dir", type=Path)
     return parser.parse_args(argv)
@@ -465,7 +391,6 @@ def main(argv: list[str] | None = None) -> int:
                 beam_size=args.beam_size,
                 compute_type=args.compute_type,
                 cpu_threads=args.cpu_threads,
-                num_workers=args.num_workers,
                 results_dir=(args.results_dir or paths.results_dir).resolve(),
                 log_path=startup_path,
             )

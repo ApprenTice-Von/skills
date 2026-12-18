@@ -16,7 +16,6 @@ from typing import Callable, Iterator, Mapping, Sequence
 LOGGER_NAME = "audio_transcribe"
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 FILTERED_MESSAGE_PREFIXES = {
-    "speechbrain.dataio.encoder": "CategoricalEncoder.expect_len was never called",
     "transformers.generation.utils": "Setting `pad_token_id` to `eos_token_id`",
 }
 

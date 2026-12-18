@@ -31,7 +31,8 @@ class WhisperProvider:
     name = "faster-whisper"
     source = "faster-whisper"
 
-    def __init__(self, options: TranscribeOptions) -> None:
+    def __init__(self, options: TranscribeOptions, *, vad_filter: bool = False) -> None:
+        self.vad_filter = vad_filter
         if options.language is None:
             raise ValueError("WhisperProvider requires a resolved language.")
         self.options = options
@@ -85,9 +86,9 @@ class WhisperProvider:
         started = time.perf_counter()
         raw_segments, info = unwrap_model(prepared).transcribe(
             samples,
-            language=self.language,
+            language=None if self.language == "auto" else self.language,
             beam_size=self.options.beam_size,
-            vad_filter=True,
+            vad_filter=self.vad_filter,
             word_timestamps=True,
         )
         segments = list(raw_segments)

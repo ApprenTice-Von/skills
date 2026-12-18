@@ -81,27 +81,10 @@ def test_auto_selection_excludes_invalid_candidate(installed_models, monkeypatch
     monkeypatch.setattr(transcribe.importlib.util, "find_spec", lambda _name: object())
     (installed_models / "qwen3-asr-0.6b" / ".model_identity.json").unlink()
 
-    def resolve():
-        return transcribe.resolve_provider_and_language(
-            requested_provider=None,
-            explicit_language="en",
-            detection=None,
-            qwen_ready=transcribe._qwen3_asr_ready,
-            whisper_ready=transcribe._whisper_ready,
-            supported_providers=transcribe.SUPPORTED_PROVIDERS,
-            qwen_languages=transcribe.QWEN3_ASR_LANGUAGES,
-        )
-
-    assert resolve() == ("faster-whisper", "en")
+    assert not transcribe._qwen3_asr_ready()
+    assert transcribe._whisper_ready()
     (installed_models / "faster-whisper-small" / ".model_identity.json").unlink()
-    with pytest.raises(RuntimeError, match="No transcription Provider"):
-        resolve()
-
-
-def test_language_model_checked_before_import(installed_models):
-    (installed_models / "lang-id-voxlingua107-ecapa" / ".model_identity.json").unlink()
-    with pytest.raises(RuntimeError, match="marker"):
-        transcribe._detect_language([])
+    assert not transcribe._whisper_ready()
 
 
 def test_invalid_installation_cannot_reuse_public_cache(installed_models, tmp_path):
