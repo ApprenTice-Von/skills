@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import re
 import statistics
@@ -34,6 +35,12 @@ _OUTPUT_COMPARISON_FIELDS = {
 }
 
 
+def configuration_key(configuration: dict[str, Any]) -> str:
+    return json.dumps(
+        configuration, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+
+
 def run_id(run: dict[str, Any]) -> str:
     return "-".join(
         str(run[key])
@@ -58,51 +65,44 @@ def _valid_elapsed_seconds(value: Any) -> bool:
     )
 
 
+def _positive_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def validate_hardware(hardware: Any) -> dict[str, Any]:
+    if (
+        not isinstance(hardware, dict)
+        or set(hardware)
+        != {"cpu_model", "logical_cpu_count", "physical_memory_bytes", "gpus"}
+        or not isinstance(hardware["cpu_model"], str)
+        or not hardware["cpu_model"].strip()
+        or not _positive_int(hardware["logical_cpu_count"])
+        or not _positive_int(hardware["physical_memory_bytes"])
+        or not isinstance(hardware["gpus"], list)
+    ):
+        raise ValueError("Benchmark hardware identity is invalid")
+    previous = -1
+    for gpu in hardware["gpus"]:
+        if (
+            not isinstance(gpu, dict)
+            or set(gpu) != {"index", "name", "memory_total_bytes"}
+            or type(gpu["index"]) is not int
+            or gpu["index"] <= previous
+            or not isinstance(gpu["name"], str)
+            or not gpu["name"].strip()
+            or not _positive_int(gpu["memory_total_bytes"])
+        ):
+            raise ValueError("Benchmark GPU identity is invalid or out of order")
+        previous = gpu["index"]
+    return hardware
+
+
 def _validate_environment(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != {"hardware", "audit"}:
         raise ValueError(
             "Benchmark report environment is invalid; use a new report path."
         )
-    hardware = value["hardware"]
-    if not isinstance(hardware, dict) or set(hardware) != {
-        "cpu_model",
-        "logical_cpu_count",
-        "physical_memory_bytes",
-        "gpus",
-    }:
-        raise ValueError(
-            "Benchmark report hardware identity is invalid; use a new report path."
-        )
-    if (
-        not isinstance(hardware["cpu_model"], str)
-        or not hardware["cpu_model"]
-        or not isinstance(hardware["logical_cpu_count"], int)
-        or isinstance(hardware["logical_cpu_count"], bool)
-        or hardware["logical_cpu_count"] < 1
-        or not isinstance(hardware["physical_memory_bytes"], int)
-        or isinstance(hardware["physical_memory_bytes"], bool)
-        or hardware["physical_memory_bytes"] < 1
-        or not isinstance(hardware["gpus"], list)
-    ):
-        raise ValueError("Benchmark report hardware identity is invalid")
-    indices = []
-    for gpu in hardware["gpus"]:
-        if (
-            not isinstance(gpu, dict)
-            or set(gpu) != {"index", "name", "memory_total_bytes"}
-            or not isinstance(gpu["index"], int)
-            or isinstance(gpu["index"], bool)
-            or gpu["index"] < 0
-            or not isinstance(gpu["name"], str)
-            or not gpu["name"]
-            or not isinstance(gpu["memory_total_bytes"], int)
-            or isinstance(gpu["memory_total_bytes"], bool)
-            or gpu["memory_total_bytes"] < 1
-        ):
-            raise ValueError("Benchmark report GPU identity is invalid")
-        indices.append(gpu["index"])
-    if indices != sorted(set(indices)):
-        raise ValueError("Benchmark report GPUs must be unique and sorted")
+    validate_hardware(value["hardware"])
     audit = value["audit"]
     if (
         not isinstance(audit, dict)
@@ -110,10 +110,8 @@ def _validate_environment(value: Any) -> dict[str, Any]:
         != {"platform", "python", "commit", "dependencies", "model_revisions"}
         or not isinstance(audit["platform"], str)
         or not isinstance(audit["python"], str)
-        or audit["commit"] is not None
-        and not isinstance(audit["commit"], str)
-        or audit["dependencies"] is not None
-        and not isinstance(audit["dependencies"], str)
+        or not isinstance(audit["commit"], str | None)
+        or not isinstance(audit["dependencies"], str | None)
         or not isinstance(audit["model_revisions"], dict)
     ):
         raise ValueError("Benchmark report audit information is invalid")
@@ -153,12 +151,7 @@ def _validate_model_configuration(provider: str, value: Any) -> dict[str, Any]:
     )
     if any(
         not isinstance(value[field], str) or not value[field] for field in string_fields
-    ) or any(
-        not isinstance(value[field], int)
-        or isinstance(value[field], bool)
-        or value[field] < 1
-        for field in integer_fields
-    ):
+    ) or any(not _positive_int(value[field]) for field in integer_fields):
         raise ValueError("Benchmark model loading parameters are invalid")
     return value
 
@@ -188,12 +181,7 @@ def validate_config(value: Any) -> dict[str, Any]:
             raise ValueError(
                 f"Benchmark report config.{field} is not canonical; use a new report path."
             )
-    repetitions = value["repetitions"]
-    if (
-        not isinstance(repetitions, int)
-        or isinstance(repetitions, bool)
-        or repetitions < 1
-    ):
+    if not _positive_int(value["repetitions"]):
         raise ValueError(
             "Benchmark report config.repetitions is invalid; use a new report path."
         )
@@ -294,9 +282,50 @@ def _validate_comparison(
     return value
 
 
-def validate_report(
-    report: Any, references: dict[tuple[str, int], dict[str, Any]]
-) -> dict[str, Any]:
+def _validate_entry(item: Any, config: dict[str, Any], *, warmup: bool) -> None:
+    kind = "warmup" if warmup else "run"
+    repetitions = range(1) if warmup else range(1, config["repetitions"] + 1)
+    if (
+        not isinstance(item, dict)
+        or item.get("provider") not in config["providers"]
+        or item.get("language") not in config["languages"]
+        or type(item.get("minutes")) is not int
+        or item["minutes"] not in config["minutes"]
+        or item.get("mode") not in config["modes"]
+        or type(item.get("repetition")) is not int
+        or item["repetition"] not in repetitions
+        or item.get("status") not in ("succeeded", "failed")
+        or not _valid_session_id(item.get("session_id"))
+    ):
+        raise ValueError(f"Benchmark {kind} identity is invalid")
+    if item.get("run_id") != run_id(item):
+        raise ValueError("Benchmark run_id does not match its identity")
+    if {
+        "peak_rss_bytes",
+        "peak_gpu_memory_mb",
+        "gpu_metric_unavailable_reason",
+    }.intersection(item):
+        raise ValueError(f"Benchmark {kind} contains removed resource metrics")
+    if warmup or item["status"] == "failed":
+        if "reference_comparison" in item or "output_comparison" in item:
+            raise ValueError(f"Benchmark {kind} must not have a comparison")
+    if item["status"] == "succeeded":
+        if not isinstance(item.get("execution_identity"), dict) or not isinstance(
+            item.get("provider_identity"), dict
+        ):
+            raise ValueError(f"Successful benchmark {kind} is missing audit identity")
+        _validate_model_configuration(item["provider"], item.get("model_configuration"))
+
+
+def _session_key(item: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        item["provider"],
+        item["session_id"],
+        configuration_key(item["model_configuration"]),
+    )
+
+
+def validate_report_header(report: Any) -> dict[str, Any]:
     if not isinstance(report, dict) or set(report) != {
         "config",
         "comparison_policy",
@@ -308,7 +337,8 @@ def validate_report(
         raise ValueError(
             "Benchmark report structure is invalid; use a new report path."
         )
-    config = validate_config(report["config"])
+    if report["config"] is None:
+        raise ValueError("Benchmark report config is invalid")
     if report["comparison_policy"] != COMPARISON_POLICY:
         raise ValueError(
             "Benchmark comparison policy differs from the current policy; "
@@ -317,6 +347,13 @@ def validate_report(
     _validate_environment(report["environment"])
     if not isinstance(report["warmups"], list) or not isinstance(report["runs"], list):
         raise ValueError("Benchmark report runs are invalid")
+    return report
+
+
+def validate_results(
+    report: dict[str, Any], references: dict[tuple[str, int], dict[str, Any]]
+) -> None:
+    config = report["config"]
     frozen = frozen_sample_keys(report["reference_set"])
     expected_samples = {
         (language, minute)
@@ -326,119 +363,36 @@ def validate_report(
     if frozen != expected_samples or set(references) != expected_samples:
         raise ValueError("Benchmark report reference_set does not match config")
 
-    successful_warmups: list[dict[str, Any]] = []
+    prepared = set()
     for item in report["warmups"]:
-        if not isinstance(item, dict):
-            raise ValueError("Benchmark warmup must be an object")
-        try:
-            identity = (
-                item["provider"],
-                item["language"],
-                item["minutes"],
-                item["mode"],
-                item["repetition"],
-                item["run_id"],
-                item["status"],
-            )
-        except KeyError as exc:
-            raise ValueError("Benchmark warmup identity is incomplete") from exc
-        provider, language, minute, mode, repetition, identifier, status = identity
-        if identifier != run_id(item):
-            raise ValueError("Benchmark run_id does not match its identity")
-        if any(
-            field in item
-            for field in (
-                "peak_rss_bytes",
-                "peak_gpu_memory_mb",
-                "gpu_metric_unavailable_reason",
-            )
-        ):
-            raise ValueError("Benchmark warmup contains removed resource metrics")
-        if (
-            provider not in config["providers"]
-            or language not in config["languages"]
-            or minute not in config["minutes"]
-            or mode not in config["modes"]
-            or not isinstance(repetition, int)
-            or isinstance(repetition, bool)
-            or repetition != 0
-            or status not in ("succeeded", "failed")
-            or not _valid_session_id(item.get("session_id"))
-            or "reference_comparison" in item
-            or "output_comparison" in item
-        ):
-            raise ValueError("Benchmark warmup identity is invalid")
-        if status == "succeeded":
-            if not isinstance(item.get("execution_identity"), dict) or not isinstance(
-                item.get("provider_identity"), dict
-            ):
-                raise ValueError(
-                    "Successful benchmark warmup is missing audit identity"
-                )
-            configuration = _validate_model_configuration(
-                provider, item.get("model_configuration")
-            )
-            if any(
-                warmup["provider"] == provider
-                and warmup["session_id"] == item["session_id"]
-                and warmup["model_configuration"] == configuration
-                for warmup in successful_warmups
-            ):
+        _validate_entry(item, config, warmup=True)
+        if item["status"] == "succeeded":
+            session = _session_key(item)
+            if session in prepared:
                 raise ValueError(
                     "Benchmark warmup duplicates a prepared session configuration"
                 )
-            successful_warmups.append(item)
+            prepared.add(session)
 
-    attempts: dict[str, list[int]] = {}
+    attempts: dict[str, int] = {}
     successful: dict[tuple[str, str, int, str, int], dict[str, Any]] = {}
     for item in report["runs"]:
-        if not isinstance(item, dict):
-            raise ValueError("Benchmark run must be an object")
-        try:
-            provider = item["provider"]
-            language = item["language"]
-            minute = item["minutes"]
-            mode = item["mode"]
-            repetition = item["repetition"]
-            identifier = item["run_id"]
-            attempt = item["attempt"]
-            status = item["status"]
-            audio_sha256 = item["audio_sha256"]
-        except KeyError as exc:
-            raise ValueError("Benchmark run identity is incomplete") from exc
-        if identifier != run_id(item):
-            raise ValueError("Benchmark run_id does not match its identity")
-        if any(
-            field in item
-            for field in (
-                "peak_rss_bytes",
-                "peak_gpu_memory_mb",
-                "gpu_metric_unavailable_reason",
-            )
-        ):
-            raise ValueError("Benchmark run contains removed resource metrics")
-        if (
-            provider not in config["providers"]
-            or language not in config["languages"]
-            or minute not in config["minutes"]
-            or mode not in config["modes"]
-            or not isinstance(repetition, int)
-            or isinstance(repetition, bool)
-            or repetition not in range(1, config["repetitions"] + 1)
-            or not isinstance(attempt, int)
-            or isinstance(attempt, bool)
-            or attempt < 1
-            or status not in ("succeeded", "failed")
-            or not _valid_session_id(item.get("session_id"))
-        ):
-            raise ValueError("Benchmark run identity is outside the frozen config")
+        _validate_entry(item, config, warmup=False)
+        provider, language, minute = item["provider"], item["language"], item["minutes"]
+        mode, repetition, identifier = item["mode"], item["repetition"], item["run_id"]
+        key = (provider, language, minute, mode, repetition)
+        if key in successful:
+            raise ValueError("Benchmark run contains attempts after success")
+        attempt = item.get("attempt")
+        if not _positive_int(attempt) or attempt != attempts.get(identifier, 0) + 1:
+            raise ValueError("Benchmark run attempt sequence is invalid")
+        attempts[identifier] = item["attempt"]
         reference_item = references[(language, minute)]
-        if audio_sha256 != reference_item["audio_sha256"]:
+        if item.get("audio_sha256") != reference_item["audio_sha256"]:
             raise ValueError(
                 "Benchmark run audio identity does not match reference_set"
             )
-        attempts.setdefault(identifier, []).append(attempt)
-        if status == "succeeded":
+        if item["status"] == "succeeded":
             if not isinstance(item.get("text"), str):
                 raise ValueError("Successful benchmark run is missing text")
             if any(
@@ -446,19 +400,7 @@ def validate_report(
                 for field in ("wall_seconds", "rtf", "provider_stage_seconds")
             ):
                 raise ValueError("Successful benchmark run has invalid runtime metrics")
-            if not isinstance(item.get("execution_identity"), dict) or not isinstance(
-                item.get("provider_identity"), dict
-            ):
-                raise ValueError("Successful benchmark run is missing audit identity")
-            configuration = _validate_model_configuration(
-                provider, item.get("model_configuration")
-            )
-            if not any(
-                warmup["provider"] == provider
-                and warmup["session_id"] == item["session_id"]
-                and warmup["model_configuration"] == configuration
-                for warmup in successful_warmups
-            ):
+            if _session_key(item) not in prepared:
                 raise ValueError(
                     "Successful benchmark run has no matching session warmup"
                 )
@@ -469,22 +411,9 @@ def validate_report(
                 raise ValueError(
                     "Benchmark run reference comparison has the wrong identity"
                 )
-            key = (provider, language, minute, mode, repetition)
-            if key in successful:
-                raise ValueError("Benchmark report contains duplicate successful runs")
             successful[key] = item
-        elif "reference_comparison" in item or "output_comparison" in item:
-            raise ValueError("Failed benchmark run must not have a comparison")
         if mode == "provider-native" and "output_comparison" in item:
             raise ValueError("provider-native run must not have output_comparison")
-    if any(values != list(range(1, len(values) + 1)) for values in attempts.values()):
-        raise ValueError("Benchmark run attempt sequence is invalid")
-    if any(
-        item["status"] == "succeeded"
-        and item["attempt"] != attempts[item["run_id"]][-1]
-        for item in report["runs"]
-    ):
-        raise ValueError("Benchmark run contains attempts after success")
 
     for (provider, language, minute, mode, repetition), project in successful.items():
         if mode != "project-slicing":
@@ -514,7 +443,6 @@ def validate_report(
                 raise ValueError(
                     "Benchmark output comparison does not match its paired runs"
                 )
-    return report
 
 
 def summarize(report: dict[str, Any]) -> str:

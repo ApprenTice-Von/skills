@@ -9,6 +9,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
+from benchmark import MINUTES
 from scripts.asr.chunking import (
     DEFAULT_VAD_PARAMETERS,
     decode_normalized_audio,
@@ -19,7 +20,6 @@ from scripts.io_utils import read_json, sha256_file, write_json_atomic
 ROOT = Path(__file__).resolve().parent
 SOURCES = ROOT / "sources.json"
 DATA = ROOT / "data"
-TARGET_MINUTES = (8, 16, 32, 64)
 
 
 def safe_cut(target: int, intervals: list[tuple[int, int]], limit: int) -> int:
@@ -85,7 +85,7 @@ def convert(raw: Path, language: str, lookahead_seconds: int) -> dict[str, Any]:
             "-i",
             str(raw),
             "-t",
-            str(64 * 60 + lookahead_seconds),
+            str(max(MINUTES) * 60 + lookahead_seconds),
             "-ac",
             "1",
             "-ar",
@@ -107,7 +107,7 @@ def convert(raw: Path, language: str, lookahead_seconds: int) -> dict[str, Any]:
                 or source.getsampwidth() != 2
             ):
                 raise ValueError("FFmpeg produced an invalid analysis WAV.")
-            for minutes in TARGET_MINUTES:
+            for minutes in MINUTES:
                 target = minutes * 60 * 16_000
                 if source.getnframes() < target:
                     raise ValueError(

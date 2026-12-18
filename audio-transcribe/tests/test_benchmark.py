@@ -65,24 +65,29 @@ def test_default_matrix_and_explicit_lengths() -> None:
     assert defaults == {
         "providers": ["faster-whisper", "qwen3-asr"],
         "languages": ["zh", "en"],
-        "minutes": [8, 64],
+        "minutes": [4, 16, 64],
         "modes": ["project-slicing", "provider-native"],
         "repetitions": 1,
     }
     assert build_matrix(**defaults) == build_matrix()
-    assert len(build_matrix()) == 16
+    assert len(build_matrix()) == 24
+    for unsupported in ("8", "32", "5"):
+        with pytest.raises(SystemExit):
+            benchmark.parse_args(["--minutes", unsupported])
+        with pytest.raises(ValueError, match="minutes"):
+            build_matrix(minutes=[int(unsupported)])
     custom = benchmark.resolve_config(
         benchmark.parse_args(
-            ["--minutes", "16", "--minutes", "32", "--repetitions", "3"]
+            ["--minutes", "16", "--minutes", "64", "--repetitions", "3"]
         )
     )
-    assert custom["minutes"] == [16, 32]
+    assert custom["minutes"] == [16, 64]
     assert custom["repetitions"] == 3
     assert benchmark.resolve_config(benchmark.parse_args([]), custom) == custom
 
 
 def test_matrix_alternates_modes_and_keeps_repetitions() -> None:
-    matrix = build_matrix(["faster-whisper"], ["zh"], [8], repetitions=3)
+    matrix = build_matrix(["faster-whisper"], ["zh"], [4], repetitions=3)
 
     assert [(item["repetition"], item["mode"]) for item in matrix] == [
         (1, "project-slicing"),
@@ -199,7 +204,7 @@ def test_worker_request_timeout_marks_protocol_failed(
         {
             "provider": "faster-whisper",
             "language": "en",
-            "minutes": 8,
+            "minutes": 4,
             "mode": "project-slicing",
             "repetition": 1,
         },
@@ -261,7 +266,7 @@ def test_persistent_worker_reuses_model_by_configuration(
             "run": {
                 "provider": "faster-whisper",
                 "language": language,
-                "minutes": 8,
+                "minutes": 4,
                 "mode": mode,
                 "repetition": repetition,
             },
@@ -463,9 +468,9 @@ def test_each_provider_warms_immediately_before_its_runs(
         benchmark,
         "load_reference_samples",
         lambda *_args, **_kwargs: {
-            ("zh", 8): {
+            ("zh", 4): {
                 "language": "zh",
-                "minutes": 8,
+                "minutes": 4,
                 "text": "参考",
                 "units": ["参", "考"],
                 "audio_sha256": "1" * 64,
@@ -497,7 +502,7 @@ def test_each_provider_warms_immediately_before_its_runs(
         report=tmp_path / "report.json",
         provider=["faster-whisper", "qwen3-asr"],
         language=["zh"],
-        minutes=[8],
+        minutes=[4],
         mode=["project-slicing"],
         repetitions=1,
     )
@@ -599,7 +604,7 @@ def test_summary_pairs_repetitions_and_uses_comparison_median() -> None:
                 "status": "succeeded",
                 "provider": "faster-whisper",
                 "language": "zh",
-                "minutes": 8,
+                "minutes": 4,
                 "mode": mode,
                 "repetition": repetition,
                 "text": text,
@@ -620,7 +625,7 @@ def test_summary_pairs_repetitions_and_uses_comparison_median() -> None:
                 "samples": [
                     {
                         "language": "zh",
-                        "minutes": 8,
+                        "minutes": 4,
                         "audio_sha256": "1" * 64,
                         "reference_sha256": compare_reference("甲", "甲", "zh")[
                             "reference_sha256"
@@ -653,7 +658,7 @@ def test_summary_pairs_repetitions_and_uses_comparison_median() -> None:
         }
     )
 
-    assert "| zh | 8 | project-slicing" in markdown
+    assert "| zh | 4 | project-slicing" in markdown
     assert "Reference CER/WER" in markdown
     assert "Mode difference" in markdown
     assert "Punctuation (hypothesis/reference)" in markdown
@@ -664,7 +669,7 @@ def test_summary_pairs_repetitions_and_uses_comparison_median() -> None:
     assert "cannot be attributed to the chunk optimizer alone" in markdown
     assert "not an absolute accuracy measure" not in markdown
     assert "100.000%" in markdown
-    assert "| zh | 8 | provider-native" in markdown
+    assert "| zh | 4 | provider-native" in markdown
     assert markdown.count("100.000%") == 2
 
 
@@ -675,7 +680,7 @@ def test_summary_rejects_success_without_reference_comparison() -> None:
             "samples": [
                 {
                     "language": "en",
-                    "minutes": 8,
+                    "minutes": 4,
                     "audio_sha256": "1" * 64,
                     "reference_sha256": "2" * 64,
                 }
@@ -686,7 +691,7 @@ def test_summary_rejects_success_without_reference_comparison() -> None:
                 "status": "succeeded",
                 "provider": "faster-whisper",
                 "language": "en",
-                "minutes": 8,
+                "minutes": 4,
                 "mode": "provider-native",
             }
         ],

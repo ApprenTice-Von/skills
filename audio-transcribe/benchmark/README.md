@@ -14,21 +14,21 @@ uv run --no-sync python -m benchmark.prepare_audio --pin-sha256
 
 该命令会访问网络、写入本地测试音频并固定来源摘要。Agent 仅在用户明确要求首次准备或更新 benchmark 数据身份时运行它，不得把它作为普通测试或环境检查的一部分。
 
-提交固定后的 `sources.json`。之后省略 `--pin-sha256`，工具会在使用缓存前校验 SHA256。下载和发布均使用临时文件；摘要不匹配会停止。
+提交固定后的 `sources.json`。已有固定摘要时，运行 `uv run --no-sync python -m benchmark.prepare_audio` 校验缓存并重建全部样本。若本地样本档位与下文不符，先重建，再用新报告路径运行。下载和发布均使用临时文件；摘要不匹配会停止。
 
-工具使用项目打包的 FFmpeg 生成 16 kHz 单声道 PCM WAV，再用生产 Silero VAD 为 8、16、32、64 分钟的嵌套前缀选择截点。目标落在语音内时顺延到该段结束；默认 300 秒范围内没有安全边界则停止，可用 `--lookahead-seconds` 增大范围。生成文件和原始音频位于被忽略的 `benchmark/data/`。
+工具使用项目打包的 FFmpeg 生成 16 kHz 单声道 PCM WAV，再用生产 Silero VAD 为 4、16、64 分钟的嵌套前缀选择截点。每档从音频开头累计，达到目标时若处于静音就直接切分，若仍在说话就顺延到该段语音结束。实际时长记录在 `samples.json` 的 `actual_seconds`，RTF 按 WAV 实际时长计算。默认 300 秒范围内没有安全边界则停止，可用 `--lookahead-seconds` 增大范围。生成文件和原始音频位于被忽略的 `benchmark/data/`。
 
 ## 固定 Reference
 
-提交到 [references/](references/) 的八个 UTF-8/LF 文本片段为中英文 8、16、32、64 分钟样本提供累积 reference。`manifest.json` 记录作品、作者、朗读者、音频和固定底本 URL，并把每个片段的原始 SHA256、每个 WAV 的 SHA256 与 `benchmark/data/samples.json` 绑定。运行期只读这些文件，不生成、修复或改写 reference。
+提交到 [references/](references/) 的六个 UTF-8/LF 文本片段为中英文 4、16、64 分钟样本提供累积 reference。`manifest.json` 记录作品、作者、朗读者、音频和固定底本 URL，并把每个片段的原始 SHA256、每个 WAV 的 SHA256 与 `benchmark/data/samples.json` 绑定。运行期只读这些文件，不生成、修复或改写 reference。
 
-Reference 以公版原著底本为正文来源，并用 Qwen3-ASR 的 `project-slicing` 和 `provider-native` 去重输出辅助定位，再对底本外口播、朗读/底本冲突和四个截点定点进行人工听校。人工听校并非对整段录音进行了全量逐字听写式校订；因此该 Reference 是固定评估基准，而不是完整录音 ground truth，Reference CER/WER 也不应表述为绝对准确率。
+Reference 以公版原著底本为正文来源，并用 Qwen3-ASR 的 `project-slicing` 和 `provider-native` 去重输出辅助定位，再对底本外口播、朗读/底本冲突和 16、64 分钟截点进行局部人工听校。4 分钟截点用本地 faster-whisper-small 分别转写切点两侧的短片段，与底本核对。人工听校并非对整段录音进行了全量逐字听写式校订；因此该 Reference 是固定评估基准，而不是完整录音 ground truth，Reference CER/WER 也不应表述为绝对准确率。
 
 中文 hypothesis 与 reference 对称执行 NFKC、OpenCC `t2s`，再删除 Unicode 空白和标点，以 reference 字符数为 CER 分母。英文两侧执行 NFKC、`casefold` 后提取 Unicode 单词，保留词内 `'` 和 `’`，以 reference 词数为 WER 分母。标点单独按 Unicode 标点计数。
 
 ## 运行与恢复
 
-真实 benchmark 会加载本地模型、执行预热并处理长音频，可能长时间占用 CPU、GPU、内存和磁盘。默认完整矩阵为 2 种语言 × 2 个 Provider × 2 档长度（8、64 分钟）× 2 种 mode × 1 次，即 16 个正式 run，另有各模型配置的预热：
+真实 benchmark 会加载本地模型、执行预热并处理长音频，可能长时间占用 CPU、GPU、内存和磁盘。默认完整矩阵为 2 种语言 × 2 个 Provider × 3 档长度（4、16、64 分钟）× 2 种 mode × 1 次，即 24 个正式 run，另有各模型配置的预热：
 
 ```powershell
 uv run --no-sync python -m benchmark
@@ -43,7 +43,7 @@ uv run --no-sync python -m benchmark
 | `-h`、`--help` | 不接收值 | 显示命令帮助和可选参数后退出。 |
 | `--provider` | `faster-whisper` 或 `qwen3-asr`；每次一个值，可重复提供 | 选择参与 benchmark 的 Provider；新报告省略时包含全部 Provider，续跑省略时继承已有报告。 |
 | `--language` | `zh` 或 `en`；每次一个值，可重复提供 | 选择参与 benchmark 的语言；新报告省略时包含全部语言，续跑省略时继承已有报告。 |
-| `--minutes` | `8`、`16`、`32` 或 `64`；每次一个整数，可重复提供 | 选择参与 benchmark 的音频长度；新报告省略时选择 8 和 64 分钟，续跑省略时继承已有报告。 |
+| `--minutes` | `4`、`16` 或 `64`；每次一个整数，可重复提供 | 选择参与 benchmark 的音频长度；新报告省略时选择全部三档，续跑省略时继承已有报告。 |
 | `--mode` | `project-slicing` 或 `provider-native`；每次一个值，可重复提供 | 选择参与 benchmark 的执行模式；新报告省略时包含全部模式，续跑省略时继承已有报告。 |
 | `--repetitions` | 大于等于 `1` 的整数 | 设置每个 Provider、语言、长度和 mode 组合的重复次数；新报告省略时为 `1`，续跑省略时继承已有报告。 |
 | `--report` | JSON 文件路径，例如 `benchmark/reports/experiment.json` | 指定报告及恢复点；省略时为 `benchmark/reports/<当天日期>.json`，Markdown 摘要写入同路径、同文件名的 `.md` 文件。指向已有报告时进入续跑。 |

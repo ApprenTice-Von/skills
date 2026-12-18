@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from benchmark import PROVIDERS, ROOT, TMP_DIR
-from benchmark.report import run_id
+from benchmark.report import configuration_key, run_id
 from scripts.asr.prepared_model import model_configuration, validate_prepared_model
 from scripts.io_utils import read_json
 
@@ -72,12 +72,6 @@ def provider_runtime(
         request = adapter.request_identity()
     configuration = model_configuration(request, identity)
     return adapter, policy, identity, configuration
-
-
-def _configuration_key(configuration: dict[str, Any]) -> str:
-    return json.dumps(
-        configuration, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    )
 
 
 def worker(
@@ -312,7 +306,7 @@ def persistent_worker(
             adapter, _policy, identity, configuration = provider_runtime(
                 provider, run["language"], wav_sample_count(audio), run["mode"]
             )
-            key = _configuration_key(configuration)
+            key = configuration_key(configuration)
             action = request.get("action")
             if action == "warmup" and key in models:
                 result = {

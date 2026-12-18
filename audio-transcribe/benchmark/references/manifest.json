@@ -10,27 +10,21 @@
       },
       "parts": [
         {
-          "through_minutes": 8,
-          "path": "zh/000-008.txt",
-          "sha256": "620f7e5dfe3ed96cb5ed8a80ae948f0a5ec6fc8b5b8b429c7df37dd7747be930",
-          "sample_audio_sha256": "bb89450d794067b86703fac74c4ac3cb469cdc112c0d08595be971be59dc37b3"
+          "through_minutes": 4,
+          "path": "zh/000-004.txt",
+          "sha256": "b5a66f13361994470753b6cfb9662eb92e9b90f692f780d62e895853eb99b264",
+          "sample_audio_sha256": "c710c2ec50b3678debddd0a557f31c6c401c2b57fcb63a5d66a12e9045674843"
         },
         {
           "through_minutes": 16,
-          "path": "zh/008-016.txt",
-          "sha256": "31827b8b76ffcccd25d910b42b1ec93db94f992391505f9156a8e93bc04ebc22",
+          "path": "zh/004-016.txt",
+          "sha256": "fc6b8f3fb74bd70ee5c2dd038ea148f29ce95a2bc52830372eea0616cef87b18",
           "sample_audio_sha256": "b08484458346f56a4319e057926d99c53ee5d98fc394bdc62a56b96ceab12c72"
         },
         {
-          "through_minutes": 32,
-          "path": "zh/016-032.txt",
-          "sha256": "b6344b0d6dcb25c710821feb476faaf41eac82809fffe80e1425d8c6633d5e6d",
-          "sample_audio_sha256": "28a4c297eb8e9a9f31ad26b304ba7336c39179629df34282846cf9af7286ac8b"
-        },
-        {
           "through_minutes": 64,
-          "path": "zh/032-064.txt",
-          "sha256": "859fdf2a09491e554fe2e916a051492e937e8e91087fd1679008649c438737a2",
+          "path": "zh/016-064.txt",
+          "sha256": "834b5a0636bbbdd983cd42a1c7ac0308e29ad9f2d702280d1baf419e531552ff",
           "sample_audio_sha256": "b846c2a1e78ac476a111d5c61591932f7c1e43a8c68e9e6b086ee53e2f0f7ba0"
         }
       ]
@@ -45,27 +39,21 @@
       },
       "parts": [
         {
-          "through_minutes": 8,
-          "path": "en/000-008.txt",
-          "sha256": "fb5d3e04ba322bd9b3456ae47f90519cc6135cecaba54933c423e28fee09ca8d",
-          "sample_audio_sha256": "1124c4f6210b861f40fe339cd75075ac89628de00aa4cfc22a3512cdccc523b6"
+          "through_minutes": 4,
+          "path": "en/000-004.txt",
+          "sha256": "54e19e1ddbccf5008f56d3d530494c2160ad346e498b49c7f58141affe1259e1",
+          "sample_audio_sha256": "245e27b21a7b29192b452ab62ef947fd99d7c4ab777188e7da21aa9738bfbb11"
         },
         {
           "through_minutes": 16,
-          "path": "en/008-016.txt",
-          "sha256": "d275b3fd84dcf7e698083656abf61a21c2d277ac45d5cb0262754c5373b1203d",
+          "path": "en/004-016.txt",
+          "sha256": "58676b215d67fc04a1f688b52a96ddd95301eb33708ea516fae841b34e88be62",
           "sample_audio_sha256": "b85e71ac85c85a56dcce2116a9845d86053646cf017ac88432b409f6866ff991"
         },
         {
-          "through_minutes": 32,
-          "path": "en/016-032.txt",
-          "sha256": "e4fd4bc886ed6aff95e47b164c13665a386ea5b87c40e2b174c27b5be1c61504",
-          "sample_audio_sha256": "1d0c9c918aefc1fe00081c09412bf94d7dce2cf2495c77b26ddf3b11ad786702"
-        },
-        {
           "through_minutes": 64,
-          "path": "en/032-064.txt",
-          "sha256": "dd650bb83289b3388865ab9cb2bb6fdbe7f5cff6ddb2f893c43729a8c13411ad",
+          "path": "en/016-064.txt",
+          "sha256": "0e39fe594215695eef58d86d63d728d1565c437159867b1049456268b35857b2",
           "sample_audio_sha256": "309a72ec552bfcf88884b50965132ba3e7caafa0a0ea85ecea6e485165274ec9"
         }
       ]

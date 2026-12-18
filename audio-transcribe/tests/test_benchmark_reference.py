@@ -204,7 +204,7 @@ def test_reference_parts_reject_invalid_content(
     with pytest.raises(ValueError, match=message):
         load_reference_samples(
             manifest,
-            {("en", 8)},
+            {("en", 4)},
             data_dir=data,
             samples_manifest_path=samples_path,
             normalize_units=benchmark.normalize_text,
@@ -218,7 +218,7 @@ def test_reference_loader_rejects_missing_selected_part(tmp_path: Path) -> None:
     (manifest_path.parent / relative).unlink()
 
     with pytest.raises(ValueError, match="regular file"):
-        _load(manifest_path, data, samples_path, {("zh", 8)})
+        _load(manifest_path, data, samples_path, {("zh", 4)})
 
 
 def test_reference_loader_rejects_audio_identity_mismatch(tmp_path: Path) -> None:
@@ -227,21 +227,21 @@ def test_reference_loader_rejects_audio_identity_mismatch(tmp_path: Path) -> Non
     write_json_atomic(manifest_path, value)
 
     with pytest.raises(ValueError, match="samples.json"):
-        _load(manifest_path, data, samples_path, {("zh", 8)})
+        _load(manifest_path, data, samples_path, {("zh", 4)})
 
-    _write_wav(data / "zh-8min.wav")
-    (data / "zh-8min.wav").write_bytes(b"different")
+    _write_wav(data / "zh-4min.wav")
+    (data / "zh-4min.wav").write_bytes(b"different")
     value["languages"]["zh"]["parts"][0]["sample_audio_sha256"] = json.loads(
         samples_path.read_text(encoding="utf-8")
     )["sources"][0]["cuts"][0]["sha256"]
     write_json_atomic(manifest_path, value)
     with pytest.raises(ValueError, match="sample SHA256 mismatch"):
-        _load(manifest_path, data, samples_path, {("zh", 8)})
+        _load(manifest_path, data, samples_path, {("zh", 4)})
 
 
 def test_reference_loader_rejects_invalid_wav_before_worker(tmp_path: Path) -> None:
     manifest_path, data, samples_path, value = _reference_tree(tmp_path)
-    audio = data / "zh-8min.wav"
+    audio = data / "zh-4min.wav"
     audio.write_bytes(b"not a wave file")
     digest = sha256_file(audio)
     value["languages"]["zh"]["parts"][0]["sample_audio_sha256"] = digest
@@ -251,7 +251,7 @@ def test_reference_loader_rejects_invalid_wav_before_worker(tmp_path: Path) -> N
     write_json_atomic(samples_path, samples)
 
     with pytest.raises(ValueError, match="readable PCM WAV"):
-        _load(manifest_path, data, samples_path, {("zh", 8)})
+        _load(manifest_path, data, samples_path, {("zh", 4)})
 
 
 def test_fixed_references_match_all_samples_and_are_cumulative_prefixes() -> None:
@@ -279,7 +279,7 @@ def test_fixed_references_match_all_samples_and_are_cumulative_prefixes() -> Non
         unit_digest=benchmark.unit_digest,
     )
 
-    assert len(samples) == 8
+    assert len(samples) == 6
     for language in benchmark.LANGUAGES:
         prior: list[str] = []
         for minute in benchmark.MINUTES:
@@ -446,26 +446,26 @@ def test_orchestration_freezes_config_and_requires_exact_resume(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
-        tmp_path, actual_samples={("en", 8), ("en", 16)}
+        tmp_path, actual_samples={("en", 4), ("en", 16)}
     )
-    (manifest_path.parent / "en" / "016-032.txt").unlink()
-    (manifest_path.parent / "zh" / "000-008.txt").unlink()
+    (manifest_path.parent / "en" / "016-064.txt").unlink()
+    (manifest_path.parent / "zh" / "000-004.txt").unlink()
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(benchmark, "REFERENCE_MANIFEST", manifest_path)
     monkeypatch.setattr(benchmark, "DATA_DIR", data)
     _patch_runtime(monkeypatch, calls)
     report_path = tmp_path / "report.json"
-    initial_args = _args(report_path, minutes=8)
-    initial_args.minutes = [8, 16]
+    initial_args = _args(report_path, minutes=4)
+    initial_args.minutes = [4, 16]
 
     report = benchmark.run_benchmark(initial_args)
 
     assert [
         (item["language"], item["minutes"])
         for item in report["reference_set"]["samples"]
-    ] == [("en", 8), ("en", 16)]
+    ] == [("en", 4), ("en", 16)]
     assert calls[0]["repetition"] == 0
-    assert calls[0]["sample"] == data / "en-8min.wav"
+    assert calls[0]["sample"] == data / "en-4min.wav"
     assert "reference_comparison" not in report["warmups"][0]
     assert report["runs"][0]["reference_comparison"]["metric"] == "wer"
 
@@ -475,7 +475,7 @@ def test_orchestration_freezes_config_and_requires_exact_resume(
     assert calls == []
 
     with pytest.raises(ValueError, match="config differs"):
-        benchmark.run_benchmark(_args(report_path, minutes=8))
+        benchmark.run_benchmark(_args(report_path, minutes=4))
     assert calls == []
 
 
@@ -483,13 +483,13 @@ def test_orchestration_preserves_failure_and_retries(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
-        tmp_path, actual_samples={("zh", 8)}
+        tmp_path, actual_samples={("zh", 4)}
     )
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(benchmark, "REFERENCE_MANIFEST", manifest_path)
     monkeypatch.setattr(benchmark, "DATA_DIR", data)
     _patch_runtime(monkeypatch, calls, fail_first=True)
-    args = _args(tmp_path / "report.json", language="zh", minutes=8)
+    args = _args(tmp_path / "report.json", language="zh", minutes=4)
 
     monkeypatch.setattr(benchmark, "parse_args", lambda argv: args)
     assert benchmark.main([]) == 1
@@ -524,13 +524,13 @@ def test_resume_rejects_hardware_change_before_worker(
     changed_hardware: dict[str, Any],
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
-        tmp_path, actual_samples={("zh", 8)}
+        tmp_path, actual_samples={("zh", 4)}
     )
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(benchmark, "REFERENCE_MANIFEST", manifest_path)
     monkeypatch.setattr(benchmark, "DATA_DIR", data)
     _patch_runtime(monkeypatch, calls)
-    args = _args(tmp_path / "report.json", language="zh", minutes=8)
+    args = _args(tmp_path / "report.json", language="zh", minutes=4)
     benchmark.run_benchmark(args)
     calls.clear()
     changed = {**_test_environment()["hardware"], **changed_hardware}
@@ -568,13 +568,13 @@ def test_resume_rejects_changed_comparison_policy_before_worker(
     value: Any,
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
-        tmp_path, actual_samples={("en", 8)}
+        tmp_path, actual_samples={("en", 4)}
     )
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(benchmark, "REFERENCE_MANIFEST", manifest_path)
     monkeypatch.setattr(benchmark, "DATA_DIR", data)
     _patch_runtime(monkeypatch, calls)
-    args = _args(tmp_path / "report.json", language="en", minutes=8)
+    args = _args(tmp_path / "report.json", language="en", minutes=4)
     benchmark.run_benchmark(args)
     calls.clear()
     report = json.loads(args.report.read_text(encoding="utf-8"))
@@ -594,7 +594,7 @@ def test_worker_exit_restarts_session_and_rewarms(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
-        tmp_path, actual_samples={("zh", 8)}
+        tmp_path, actual_samples={("zh", 4)}
     )
     events: list[tuple[str, int, str]] = []
 
@@ -650,7 +650,7 @@ def test_worker_exit_restarts_session_and_rewarms(
     environment = _test_environment()
     monkeypatch.setattr(benchmark, "environment", lambda: environment)
     monkeypatch.setattr(benchmark, "WorkerSession", CrashingSession)
-    args = _args(tmp_path / "report.json", language="zh", minutes=8)
+    args = _args(tmp_path / "report.json", language="zh", minutes=4)
     args.repetitions = 2
 
     report = benchmark.run_benchmark(args)
@@ -669,7 +669,7 @@ def test_worker_result_does_not_consume_attempt_before_report_commit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
-        tmp_path, actual_samples={("zh", 8)}
+        tmp_path, actual_samples={("zh", 4)}
     )
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(benchmark, "REFERENCE_MANIFEST", manifest_path)
@@ -685,7 +685,7 @@ def test_worker_result_does_not_consume_attempt_before_report_commit(
         write_report(path, report)
 
     monkeypatch.setattr(benchmark, "write_report", interrupt_second_write)
-    args = _args(tmp_path / "report.json", language="zh", minutes=8)
+    args = _args(tmp_path / "report.json", language="zh", minutes=4)
 
     with pytest.raises(RuntimeError, match="before report commit"):
         benchmark.run_benchmark(args)
@@ -701,12 +701,12 @@ def test_report_rejects_config_outsiders_and_missing_pair_comparison(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
-        tmp_path, actual_samples={("en", 8)}
+        tmp_path, actual_samples={("en", 4)}
     )
     monkeypatch.setattr(benchmark, "REFERENCE_MANIFEST", manifest_path)
     monkeypatch.setattr(benchmark, "DATA_DIR", data)
     _patch_runtime(monkeypatch, [])
-    args = _args(tmp_path / "report.json", language="en", minutes=8)
+    args = _args(tmp_path / "report.json", language="en", minutes=4)
     args.mode = ["project-slicing", "provider-native"]
     benchmark.run_benchmark(args)
     pristine = json.loads(args.report.read_text(encoding="utf-8"))
@@ -734,12 +734,12 @@ def test_resume_does_not_recompute_existing_success_comparison(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
-        tmp_path, actual_samples={("en", 8)}
+        tmp_path, actual_samples={("en", 4)}
     )
     monkeypatch.setattr(benchmark, "REFERENCE_MANIFEST", manifest_path)
     monkeypatch.setattr(benchmark, "DATA_DIR", data)
     _patch_runtime(monkeypatch, [])
-    args = _args(tmp_path / "report.json", language="en", minutes=8)
+    args = _args(tmp_path / "report.json", language="en", minutes=4)
     benchmark.run_benchmark(args)
     report = json.loads(args.report.read_text(encoding="utf-8"))
     report["runs"][0]["text"] = "not rescored on resume"
@@ -754,7 +754,7 @@ def test_orchestration_rejects_invalid_report_and_reference_before_worker(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest_path, data, _samples_path, value = _reference_tree(
-        tmp_path, actual_samples={("zh", 8)}
+        tmp_path, actual_samples={("zh", 4)}
     )
     calls: list[str] = []
     monkeypatch.setattr(benchmark, "REFERENCE_MANIFEST", manifest_path)
@@ -763,7 +763,7 @@ def test_orchestration_rejects_invalid_report_and_reference_before_worker(
     monkeypatch.setattr(
         benchmark, "WorkerSession", lambda *_args: calls.append("worker")
     )
-    args = _args(tmp_path / "report.json", language="zh", minutes=8)
+    args = _args(tmp_path / "report.json", language="zh", minutes=4)
 
     part = manifest_path.parent / value["languages"]["zh"]["parts"][0]["path"]
     part.write_text("damaged", encoding="utf-8")
@@ -781,16 +781,34 @@ def test_report_rejects_identity_and_invalid_comparison_shape(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
-        tmp_path, actual_samples={("en", 8)}
+        tmp_path, actual_samples={("en", 4)}
     )
     monkeypatch.setattr(benchmark, "REFERENCE_MANIFEST", manifest_path)
     monkeypatch.setattr(benchmark, "DATA_DIR", data)
     _patch_runtime(monkeypatch, [])
-    args = _args(tmp_path / "report.json", language="en", minutes=8)
+    args = _args(tmp_path / "report.json", language="en", minutes=4)
     benchmark.run_benchmark(args)
     pristine = json.loads(args.report.read_text(encoding="utf-8"))
 
     for mutation, message in [
+        (lambda r: r["warmups"].append(r["warmups"][0]), "duplicates"),
+        (lambda r: r["warmups"].clear(), "matching session warmup"),
+        (lambda r: r["runs"][0].update(attempt=2), "attempt sequence"),
+        (lambda r: r["runs"][0].update(attempt=True), "attempt sequence"),
+        (
+            lambda r: r["runs"].append({**r["runs"][0], "attempt": 2}),
+            "after success",
+        ),
+        (
+            lambda r: r["environment"]["hardware"].update(logical_cpu_count=True),
+            "hardware identity",
+        ),
+        (
+            lambda r: r["environment"]["hardware"].update(
+                gpus=[{"index": 0, "name": "gpu", "memory_total_bytes": 1}] * 2
+            ),
+            "GPU identity",
+        ),
         (
             lambda report: report["runs"][0].update({"run_id": "changed"}),
             "run_id",
@@ -805,7 +823,7 @@ def test_report_rejects_identity_and_invalid_comparison_shape(
             lambda report: report["warmups"][0].update(
                 {
                     "repetition": False,
-                    "run_id": "faster-whisper-en-8-project-slicing-False",
+                    "run_id": "faster-whisper-en-4-project-slicing-False",
                 }
             ),
             "warmup identity",
@@ -844,12 +862,12 @@ def test_freeze_reference_set_is_stably_sorted(tmp_path: Path) -> None:
         manifest_path,
         data,
         samples_path,
-        {("zh", 8), ("en", 16)},
+        {("zh", 4), ("en", 16)},
     )
 
     frozen = freeze_reference_set(manifest, samples)
 
     assert [(item["language"], item["minutes"]) for item in frozen["samples"]] == [
         ("en", 16),
-        ("zh", 8),
+        ("zh", 4),
     ]
