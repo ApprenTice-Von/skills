@@ -34,7 +34,7 @@ Reference 以公版原著底本为正文来源，并用 Qwen3-ASR 的 `project-s
 uv run --no-sync python -X utf8 -m benchmark --provider cohere --provider cohere-nano --report benchmark/reports/cohere-vad.json
 ```
 
-实验复用项目 Python 3.12、CUDA 版 PyTorch、解码和 VAD。仅在独立 worker 中优先加载 `tmp/cohere-probe/.venv/Lib/site-packages` 的 Transformers 与配套依赖。该环境和同级的 `cohere-transcribe-2.0`、`cohere-transcribe-2.0-nano` 两个完整模型目录仅本机已准备好。其他机器需自行准备，运行时不下载。提交、模型 revision 和权重 SHA256 见 [cohere.py](cohere.py)，加载前核对 Transformers 安装来源和权重摘要。正式版替换条件见[迁移记录](../docs/active/cohere-transcribe-2.md)。
+实验复用项目 Python 3.12、CUDA 版 PyTorch、解码和 VAD。仅在独立 worker 中优先加载 `tmp/cohere-probe/.venv/Lib/site-packages` 的 Transformers 与配套依赖。该环境和同级的 `cohere-transcribe-2.0`、`cohere-transcribe-2.0-nano` 两个完整模型目录仅本机已准备好。其他机器需自行准备，运行时不下载。提交、模型 revision 和权重 SHA256 见[共享推理模块](../scripts/asr/cohere.py)，加载前核对 Transformers 安装来源和权重摘要。正式版替换条件见[迁移记录](../docs/active/cohere-transcribe-2.md)。
 
 - `cohere` 使用 CUDA BF16，每批最多 8 片。`cohere-nano` 使用 CPU FP32，每批最多 4 片。两者均设置 PyTorch 24 线程。语言参数只选择样本和评分，模型使用自动语言。原始正文保存在 JSON，OpenCC 只参与评分。
 - `project-slicing` 用benchmark 专用 Silero VAD 和固定片数规划器，片数为实际秒数除以 32 向上取整，片长限制 15–35 秒。`provider-native` 使用锁定版本特征提取器的原生能量切点，最长 35 秒。两种模式按顺序分批生成和对齐，使用真实采样位置计算跨片时间，不经过生产 artifact 发布。比较范围是两种切片方案，不能直接当成生产端到端耗时。
