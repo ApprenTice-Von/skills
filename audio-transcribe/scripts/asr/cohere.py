@@ -1,0 +1,134 @@
+"""Cohere 原生切片、批量生成与逐词时间戳。"""
+
+from __future__ import annotations
+
+import os
+from importlib.metadata import distribution
+from pathlib import Path
+from typing import Any
+
+from scripts.asr.alignment import (
+    AlignedTranscript,
+    AlignmentContractError,
+    AlignmentItem,
+)
+
+COMMIT = "7e9e270f4cc745639346a7a334924d672c1866fd"
+MODELS = {
+    "cohere": (
+        "cohere-transcribe-2.0",
+        "e7a14c47621a0b2f905fe22e42f601ac0e218201",
+        "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30",
+    ),
+    "cohere-nano": (
+        "cohere-transcribe-2.0-nano",
+        "d99838e261282b5198596c33d7a106ca66230ff0",
+        "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14",
+    ),
+}
+
+
+def pinned_transformers() -> bool:
+    return COMMIT in (distribution("transformers").read_text("direct_url.json") or "")
+
+
+class CohereRuntime:
+    def __init__(self, path: Path, config: dict[str, Any], language: str | None):
+        self.path = path
+        self.config = config
+        self.language = language
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+        if not pinned_transformers():
+            raise RuntimeError("请检查 Cohere 环境的 Transformers 提交")
+        import torch
+        from transformers.models.cohere_asr_v2.processing_cohere_asr_v2 import (  # pyright: ignore[reportMissingImports]
+            _is_chinese_or_japanese_script,
+        )
+
+        self._compact_script = _is_chinese_or_japanese_script
+        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+        torch.set_num_threads(self.config["cpu_threads"])
+        self.processor: Any = AutoProcessor.from_pretrained(
+            str(self.path), local_files_only=True
+        )
+        self.model: Any = (
+            AutoModelForSpeechSeq2Seq.from_pretrained(
+                str(self.path),
+                local_files_only=True,
+                dtype=getattr(torch, self.config["dtype"]),
+            )
+            .eval()
+            .to(self.config["device"])
+        )
+
+    def infer(self, parts: list[Any]) -> list[dict[str, Any]]:
+        import torch
+
+        p = self.processor
+        with torch.inference_mode():
+            x = p.apply_transcription_request(parts, language=self.language)
+            if len(x.pop("audio_chunk_index")) != len(parts):
+                raise ValueError("Cohere 输入被重复切片")
+            mask = x["attention_mask"]
+            y = self.model.generate(
+                **x.to(self.config["device"], dtype=self.model.dtype),
+                return_alignment_logits=True,
+            )
+            txt = p.decode(y.sequences, skip_special_tokens=True)
+            logits = y.alignment_logits
+            cpu_logits = type(logits)(**{k: v.cpu() for k, v in logits.items()})
+            return p.align_word_timestamps(
+                txt, cpu_logits, mask, language=self.language
+            )
+
+    def split(self, samples: Any) -> list[Any]:
+        import torch
+
+        parts = [
+            t.numpy()
+            for t in self.processor.feature_extractor._split_audio_chunks_energy(
+                torch.from_numpy(samples)
+            )
+        ]
+        if (
+            not parts
+            or sum(map(len, parts)) != len(samples)
+            or any(not len(p) for p in parts)
+        ):
+            raise ValueError("Cohere 原生切片未覆盖全部采样")
+        return parts
+
+    def transcribe(self, samples: Any) -> AlignedTranscript:
+        import torch
+
+        torch.manual_seed(0)
+        parts = self.split(samples)
+        size = self.config["batch_size"]
+        texts = []
+        items = []
+        offset = 0
+        for start in range(0, len(parts), size):
+            batch = parts[start : start + size]
+            for part, row in zip(batch, self.infer(batch), strict=True):
+                if row["alignment_error"] or row["unaligned_words"]:
+                    raise AlignmentContractError(
+                        f"Cohere 第 {len(texts) + 1} 片有未对齐文字"
+                    )
+                texts.append(row["text"])
+                for word in row["chunks"]:
+                    a, b = word["timestamp"]
+                    items.append(
+                        AlignmentItem(
+                            word["text"], offset / 16000 + a, offset / 16000 + b
+                        )
+                    )
+                offset += len(part)
+
+        compact = self.language in {"zh", "ja"} or (
+            self.language is None and self._compact_script("".join(texts))
+        )
+        return AlignedTranscript(
+            ("" if compact else " ").join(filter(None, texts)), tuple(items)
+        )

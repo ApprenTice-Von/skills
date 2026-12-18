@@ -15,6 +15,13 @@
 - `pre-cohere-20261218.json` 记录 `wall_seconds`、`worker_seconds`、`provider_stage_seconds`。项目组包含合并发布，原生组不含。只能计算剩余开销，不能将差值归为 VAD 或规划，也没有显存峰值佐证 Qwen 降速原因。
 - `cohere-vad.json` 另有 `decode_seconds`、`vad_seconds`、`split_seconds` 及 CUDA 峰值。两种模式均分批推理，不含发布。中文 64 分钟完整版项目切片与原生分别为 154.871 和 85.185 秒，推理阶段分别为 140.356 和 83.301 秒，参考 CER 同为 6.385%。单次结果仅描述本机样本。
 
+## 原生推理与发布验证
+
+12 月 19 日 PyPI 稳定版仍为 5.27.1。隔离项目 `tmp/cohere-lock/` 用 uv 锁定修复提交，CUDA 环境使用 torch 2.13.0+cu126 与 torchaudio 2.11.0+cu126。PyAV 18.0.0 直接解码，未安装 faster-whisper 或 Qwen。该目录用于试装，不作为生产安装入口。
+
+- 完整版中文、Nano 英文各 67 秒的跨片测试通过 alignment 校验，未触发修复。两款模型各取 20 秒经独立环境推理、写入快照、发布及读取。试用语言码 `und` 时，字幕与总结两个导入器均能读取中文 11 段和英文 8 段。未验证完整字幕或总结任务。
+- 12 个原生组合的报告均无对齐错误、未对齐词或无效时间戳。Nano 中文 64 分钟原生正文经过 NFKC 后，OpenCC 仍改写 6 字，项目切片改写 3 字。其余中文组合未见改写。显式中文仍有保留繁转简的理由，自动模式需避免误改日文。
+
 ## 12 月 18 日旧模型基线
 
 提交 `4529525`，Windows 11、Python 3.12.13、i9-13900HX（32 逻辑核）、63.70 GiB 内存、RTX 4060 Laptop 8 GiB。faster-whisper-small 使用 CPU，Qwen3-ASR-0.6B 和 ForcedAligner 使用 CUDA。已核对硬件、音频、参考文本和报告，24 个组合全部成功，另有 5 次成功预热。正式运行累计约 102 分钟。本地报告为 `benchmark/reports/pre-cohere-20261218.json` 和同名 Markdown，均不提交。

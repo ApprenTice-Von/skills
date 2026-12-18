@@ -5,28 +5,15 @@ from __future__ import annotations
 import math
 import os
 import sys
-from importlib.metadata import distribution
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
 from benchmark import ROOT
+from scripts.asr.cohere import COMMIT, MODELS, CohereRuntime
 from scripts.io_utils import sha256_file
 
 HOME = ROOT / "tmp/cohere-probe"
-COMMIT = "7e9e270f4cc745639346a7a334924d672c1866fd"
-MODELS = {
-    "cohere": (
-        "cohere-transcribe-2.0",
-        "e7a14c47621a0b2f905fe22e42f601ac0e218201",
-        "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30",
-    ),
-    "cohere-nano": (
-        "cohere-transcribe-2.0-nano",
-        "d99838e261282b5198596c33d7a106ca66230ff0",
-        "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14",
-    ),
-}
 
 
 def project_chunks(audio: Any) -> tuple[list[Any], int, float]:
@@ -80,45 +67,11 @@ class Cohere:
             HF_HUB_DISABLE_PROGRESS_BARS="1",
             TOKENIZERS_PARALLELISM="false",
         )
-        if COMMIT not in (
-            distribution("transformers").read_text("direct_url.json") or ""
-        ):
-            raise RuntimeError("请检查 Cohere 隔离环境的 Transformers 提交")
-        import torch
-        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
-
-        torch.set_num_threads(24)
-        self.processor: Any = AutoProcessor.from_pretrained(
-            str(self.path), local_files_only=True
-        )
-        self.model: Any = (
-            AutoModelForSpeechSeq2Seq.from_pretrained(
-                str(self.path),
-                local_files_only=True,
-                dtype=getattr(torch, identity["dtype"]),
-            )
-            .eval()
-            .to(identity["device"])
-        )
+        self.runtime = CohereRuntime(self.path, self.config, None)
         return self
 
     def infer(self, parts: list[Any]) -> list[dict[str, Any]]:
-        import torch
-
-        p = self.processor
-        with torch.inference_mode():
-            x = p.apply_transcription_request(parts, language=None)
-            if len(x.pop("audio_chunk_index")) != len(parts):
-                raise ValueError("Cohere 输入被重复切片")
-            mask = x["attention_mask"]
-            y = self.model.generate(
-                **x.to(self.config["device"], dtype=self.model.dtype),
-                return_alignment_logits=True,
-            )
-            txt = p.decode(y.sequences, skip_special_tokens=True)
-            logits = y.alignment_logits
-            cpu_logits = type(logits)(**{k: v.cpu() for k, v in logits.items()})
-            return p.align_word_timestamps(txt, cpu_logits, mask, language=None)
+        return self.runtime.infer(parts)
 
     def transcribe(self, path: Path, mode: str) -> dict[str, Any]:
         import torch
@@ -140,12 +93,7 @@ class Cohere:
             parts, hard, vad = project_chunks(audio)
         else:
             # 复用固定版本的原生切点，用真实采样数累计偏移，避免逐片 10ms 舍入误差。
-            parts = [
-                t.numpy()
-                for t in self.processor.feature_extractor._split_audio_chunks_energy(
-                    torch.from_numpy(audio.samples)
-                )
-            ]
+            parts = self.runtime.split(audio.samples)
         if sum(map(len, parts)) != audio.sample_count:
             raise ValueError("切片总长度不符")
         ready = perf_counter()
