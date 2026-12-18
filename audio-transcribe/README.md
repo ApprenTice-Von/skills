@@ -4,6 +4,8 @@
 
 ## 使用边界
 
+整段音频交给所选模型处理，默认采用模型返回的语言。混合语言或已知目标语言时可用 `--language` 指定。
+
 - 输入音频必须已存在于本地；本 Skill 不下载媒体，也不修改其他 Skill 的结果。
 - 公共结果由 `manifest.json` 和 `transcript.json` 组成，可一起复制或移动，无需携带日志、workspace 或原音频。`manifest.json` 是唯一公开入口，只读且必须通过 `audio_transcribe_contract.load_result()` 验证后读取。
 - 文本规范化、公共格式版本、兼容边界和损坏恢复方式见[架构说明](references/ARCHITECTURE.md#公共-contract-与发布)。

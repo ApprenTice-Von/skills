@@ -11,8 +11,7 @@ BASE_IMPORTS = (
     "opencc",
 )
 
-LANGUAGE_ID_IMPORTS = (
-    "speechbrain",
+TORCH_IMPORTS = (
     "torch",
     "torchaudio",
 )

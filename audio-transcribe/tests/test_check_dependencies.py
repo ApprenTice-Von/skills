@@ -7,8 +7,8 @@ import pytest
 from scripts import check_dependencies
 from scripts.dependency_policy import (
     BASE_IMPORTS,
-    LANGUAGE_ID_IMPORTS,
     QWEN3_ASR_IMPORTS,
+    TORCH_IMPORTS,
 )
 
 
@@ -115,14 +115,14 @@ def test_report_has_provider_statuses_and_stable_shape(
         for item in report["checks"]
     )
     assert "opencc" in BASE_IMPORTS
-    assert set(LANGUAGE_ID_IMPORTS) == {"speechbrain", "torch", "torchaudio"}
+    assert set(TORCH_IMPORTS) == {"torch", "torchaudio"}
     assert "qwen_asr" in QWEN3_ASR_IMPORTS
     checked_imports = {
         item["id"].removeprefix("import:")
         for item in report["checks"]
         if item["id"].startswith("import:")
     }
-    assert set(BASE_IMPORTS + LANGUAGE_ID_IMPORTS) <= checked_imports
+    assert set(BASE_IMPORTS + TORCH_IMPORTS) <= checked_imports
 
 
 @pytest.mark.parametrize(
@@ -156,13 +156,12 @@ def test_qwen_cuda_repair_distinguishes_build_driver_and_probe_failure(
 
 
 def test_missing_core_import_blocks_all_providers() -> None:
-    import_status = {module: True for module in BASE_IMPORTS + LANGUAGE_ID_IMPORTS}
+    import_status = {module: True for module in BASE_IMPORTS + TORCH_IMPORTS}
     import_status["opencc"] = False
 
     providers = check_dependencies.provider_readiness(
         import_status,
         ffmpeg_ok=True,
-        language_ready=True,
         whisper_model_ready=True,
         qwen_imports=True,
         cuda_build=True,
@@ -363,8 +362,7 @@ def test_shared_dependency_fixes_follow_pytorch_build(
         for check in report["checks"]
         if check["id"] == "uv-pip-check"
         or check["id"] == "ffmpeg-binaries"
-        or check["id"].removeprefix("import:")
-        in set(BASE_IMPORTS + LANGUAGE_ID_IMPORTS)
+        or check["id"].removeprefix("import:") in set(BASE_IMPORTS + TORCH_IMPORTS)
     }
 
     assert len(shared_fixes) == 1
@@ -378,12 +376,11 @@ def test_shared_dependency_fixes_follow_pytorch_build(
 
 
 def test_provider_readiness_allows_whisper_in_cuda_environment() -> None:
-    imports = {module: True for module in BASE_IMPORTS + LANGUAGE_ID_IMPORTS}
+    imports = {module: True for module in BASE_IMPORTS + TORCH_IMPORTS}
 
     providers = check_dependencies.provider_readiness(
         imports,
         ffmpeg_ok=True,
-        language_ready=True,
         whisper_model_ready=True,
         qwen_imports=True,
         cuda_build=True,
@@ -398,14 +395,13 @@ def test_provider_readiness_allows_whisper_in_cuda_environment() -> None:
     }
 
 
-def test_provider_readiness_requires_language_imports_for_whisper() -> None:
-    imports = {module: True for module in BASE_IMPORTS + LANGUAGE_ID_IMPORTS}
+def test_provider_readiness_does_not_require_torch_for_whisper() -> None:
+    imports = {module: True for module in BASE_IMPORTS + TORCH_IMPORTS}
     imports["torch"] = False
 
     providers = check_dependencies.provider_readiness(
         imports,
         ffmpeg_ok=True,
-        language_ready=True,
         whisper_model_ready=True,
         qwen_imports=True,
         cuda_build=False,
@@ -414,7 +410,7 @@ def test_provider_readiness_requires_language_imports_for_whisper() -> None:
         qwen_aligner_ready=True,
     )
 
-    assert providers["faster-whisper"]["status"] == "not_ready"
+    assert providers["faster-whisper"]["status"] == "ready"
     assert providers["qwen3-asr"]["status"] == "not_ready"
 
 

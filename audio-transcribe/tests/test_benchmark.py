@@ -345,7 +345,7 @@ def test_project_slicing_worker_uses_in_memory_pipeline_metrics(
         speech_load_msre=0.125,
     )
     monkeypatch.setattr(
-        "scripts.transcribe.run_transcribe",
+        "benchmark.project.run_project",
         lambda *_args, **_kwargs: SimpleNamespace(
             manifest_path=manifest_path,
             pipeline_outcome=SimpleNamespace(metrics=metrics),
@@ -370,7 +370,7 @@ def test_project_slicing_worker_rejects_missing_pipeline_diagnostics(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(
-        "scripts.transcribe.run_transcribe",
+        "benchmark.project.run_project",
         lambda *_args, **_kwargs: SimpleNamespace(
             manifest_path=tmp_path / "manifest.json",
             pipeline_outcome=None,

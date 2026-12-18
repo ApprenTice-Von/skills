@@ -14,7 +14,6 @@ if repo_root_text not in sys.path:
 @pytest.fixture
 def installed_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Tiny marked installations for tests that mock inference, not validation."""
-    from scripts.model_artifacts import LANGUAGE_ID_REQUIRED_FILES
     from scripts.model_identity import MODEL_REVISIONS
 
     root = tmp_path / "models"
@@ -26,11 +25,7 @@ def installed_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             encoding="utf-8",
         )
         filenames = (
-            LANGUAGE_ID_REQUIRED_FILES
-            if provider == "language-id"
-            else ("model.bin",)
-            if provider == "faster-whisper"
-            else ("model.safetensors",)
+            ("model.bin",) if provider == "faster-whisper" else ("model.safetensors",)
         )
         for filename in filenames:
             (directory / filename).write_bytes(b"fake model")

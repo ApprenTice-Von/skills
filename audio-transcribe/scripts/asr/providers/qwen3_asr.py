@@ -18,7 +18,7 @@ from scripts.config import (
     QWEN3_ASR_MAX_NEW_TOKENS,
     QWEN3_ASR_MODEL_DIR,
 )
-from scripts.import_compat import clear_optional_aliases, describe_import_error
+from scripts.import_compat import describe_import_error
 from scripts.model_identity import validate_model
 from scripts.process_logging import get_logger
 from scripts.utils import path_to_posix
@@ -36,6 +36,7 @@ QWEN3_ASR_LANGUAGE_NAMES = {
     "yue": "Cantonese",
     "zh": "Chinese",
 }
+QWEN_LANGUAGE_CODES = {name: code for code, name in QWEN3_ASR_LANGUAGE_NAMES.items()}
 QWEN3_ASR_END_TIME_TOLERANCE_SECONDS = 0.1
 
 logger = get_logger(__name__)
@@ -75,7 +76,11 @@ class Qwen3AsrProvider:
     def __init__(self, language: str) -> None:
         self.language = language
         try:
-            self.model_language = QWEN3_ASR_LANGUAGE_NAMES[language.lower()]
+            self.model_language = (
+                None
+                if language == "auto"
+                else QWEN3_ASR_LANGUAGE_NAMES[language.lower()]
+            )
         except KeyError as exc:
             supported = ", ".join(sorted(QWEN3_ASR_LANGUAGE_NAMES))
             raise ValueError(
@@ -98,7 +103,6 @@ class Qwen3AsrProvider:
 
     def prepare(self, execution_identity: dict[str, Any]) -> Any:
         verified_request = self.request_identity()
-        clear_optional_aliases()
         try:
             import torch
             from qwen_asr import Qwen3ASRModel  # pyright: ignore[reportMissingImports]
@@ -159,7 +163,11 @@ class Qwen3AsrProvider:
             layout.end_sample,
             str(getattr(result, "text", "") or ""),
             words,
-            {},
+            {
+                "language": QWEN_LANGUAGE_CODES.get(
+                    str(getattr(result, "language", "")).partition(",")[0].strip()
+                )
+            },
             round(elapsed_seconds, 3),
         )
         return transcript

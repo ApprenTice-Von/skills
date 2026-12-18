@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Any
 
 from scripts.model_artifacts import (
-    LANGUAGE_ID_REQUIRED_FILES,
     QWEN3_ASR_WEIGHT_PATTERNS,
     WHISPER_WEIGHT_PATTERNS,
     model_has_required_files,
@@ -65,13 +64,11 @@ def validate_model(
         if provider == "faster-whisper"
         else QWEN3_ASR_WEIGHT_PATTERNS
     )
-    required = LANGUAGE_ID_REQUIRED_FILES if provider == "language-id" else ()
     validate_installation(
         directory,
         identity["repo"],
         identity["revision"],
-        () if required else patterns,
-        required,
+        patterns,
     )
     if provider == "qwen3-asr":
         if aligner_directory is None:
@@ -100,11 +97,6 @@ MODEL_REVISIONS = {
         "aligner_repo": "Qwen/Qwen3-ForcedAligner-0.6B",
         "aligner_revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7",
         "aligner_logical_id": "qwen3-forcedaligner-0.6b",
-    },
-    "language-id": {
-        "repo": "speechbrain/lang-id-voxlingua107-ecapa",
-        "revision": "0253049ae131d6a4be1c4f0d8b0ff483a0f8c8e9",
-        "logical_id": "lang-id-voxlingua107-ecapa",
     },
 }
 

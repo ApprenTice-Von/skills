@@ -10,9 +10,7 @@ Windows 下的本地快照、发布和下载暂存目录使用随机名称加独
 
 ## 依赖导入兼容
 
-安装器、检查器和运行时复用 `scripts/import_compat.py`，在依赖导入前后仅移除已知 SpeechBrain 可选旧路径的懒加载别名，保留真实模块和其他异常。自动语言检测在语言模型加载前处理别名；Qwen 加载入口同样处理，覆盖显式语言和自动检测路径。
-
-检查器保留各模块的独立子进程探测，并额外在同一进程按语言识别依赖、Qwen 依赖的顺序探测。组合失败时 Qwen 不能 ready，即使独立探测全部通过。探测失败保留正在导入的模块、异常类型、缺失模块名和原始异常链，完整 traceback 写入已建立的日志。
+检查器保留各模块的独立子进程探测，并额外在同一进程按PyTorch 依赖、Qwen 依赖的顺序探测。组合失败时 Qwen 不能 ready，即使独立探测全部通过。探测失败保留正在导入的模块、异常类型、缺失模块名和原始异常链，完整 traceback 写入已建立的日志。
 
 必需依赖、可选模块误触发及 CUDA build/runtime 的故障恢复边界见[连续导入兼容](ERROR-HANDLING.md#连续导入兼容)，不得通过安装无关可选模块或吞掉异常消除表面失败。
 
@@ -36,7 +34,7 @@ prepared model 必须携带加载时绑定的身份和配置摘要；缺失或�
 
 ## 恢复与发布诊断
 
-workspace snapshot 已包含规范化文本，公共转换不再次运行 OpenCC。chunk 重建仍执行完整合并和规范化。新接受的 chunk 每块最多记录一次聚合修复警告，包含四类处理计数和被处理时间戳的原始范围。局部重试将子块诊断时间偏移到父块坐标后合计。cleanup report 不包含文本，也不写入 chunk cache，恢复不重放历史警告。pipeline 不新写或删除历史 `progress.json`、`metrics.json`。
+workspace snapshot 已包含规范化文本，公共转换不再次运行 OpenCC。整段转写最多记录一次聚合修复警告，包含各类处理计数和被处理时间戳的原始范围，不包含正文。恢复不重放历史警告。
 
 成功安装公共 manifest 后才记录发布诊断：相同 digest 的精确恢复为 INFO；不同 digest 的重新发布为 WARNING，包含 `audio_id`、`config_digest` 和旧/新 digest；无有效原 manifest 的发布为 INFO。诊断不包含转写文本，失败不记录发布成功，不增加公共审计字段。发布与回滚协议见[公共 contract 与发布](ARCHITECTURE.md#公共-contract-与发布)。
 

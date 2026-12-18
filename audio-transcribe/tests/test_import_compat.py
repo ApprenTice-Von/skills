@@ -1,57 +1,7 @@
-import sys
-from types import ModuleType
-
 import pytest
 
 from scripts import check_dependencies, import_compat
-from scripts.dependency_policy import LANGUAGE_ID_IMPORTS, QWEN3_ASR_IMPORTS
-
-
-def test_only_known_lazy_aliases_are_removed(monkeypatch):
-    lazy_type = type(
-        "LazyModule", (ModuleType,), {"__module__": "speechbrain.utils.importutils"}
-    )
-    lazy = lazy_type("speechbrain.k2_integration")
-    real = ModuleType("speechbrain.wordemb")
-    unrelated = lazy_type("unrelated")
-    monkeypatch.setitem(sys.modules, "speechbrain.k2_integration", lazy)
-    monkeypatch.setitem(sys.modules, "speechbrain.wordemb", real)
-    monkeypatch.setitem(sys.modules, "unrelated", unrelated)
-    import_compat.clear_optional_aliases()
-    assert "speechbrain.k2_integration" not in sys.modules
-    assert sys.modules["speechbrain.wordemb"] is real
-    assert sys.modules["unrelated"] is unrelated
-
-
-def test_speechbrain_aliases_are_cleared_before_next_import(monkeypatch):
-    lazy_type = type(
-        "LazyModule", (ModuleType,), {"__module__": "speechbrain.utils.importutils"}
-    )
-
-    def importing(name):
-        if name == "speechbrain":
-            monkeypatch.setitem(
-                sys.modules, "speechbrain.k2_integration", lazy_type("alias")
-            )
-        else:
-            assert "speechbrain.k2_integration" not in sys.modules
-        return ModuleType(name)
-
-    monkeypatch.setattr(import_compat.importlib, "import_module", importing)
-    import_compat.import_dependency("speechbrain")
-    import_compat.import_dependency("qwen_asr")
-
-
-def test_import_exception_is_preserved(monkeypatch):
-    failure = RuntimeError("binary compatibility failure")
-
-    def importing(name):
-        raise failure
-
-    monkeypatch.setattr(import_compat.importlib, "import_module", importing)
-    with pytest.raises(RuntimeError) as captured:
-        import_compat.import_dependency("qwen_asr")
-    assert captured.value is failure
+from scripts.dependency_policy import QWEN3_ASR_IMPORTS, TORCH_IMPORTS
 
 
 @pytest.mark.parametrize(
@@ -127,7 +77,7 @@ def test_real_continuous_import_in_existing_qwen_environment():
     if importlib.util.find_spec("qwen_asr") is None:
         pytest.skip("Qwen optional dependencies are not installed")
     ok, actual, error = check_dependencies.check_import_sequence(
-        LANGUAGE_ID_IMPORTS + QWEN3_ASR_IMPORTS
+        TORCH_IMPORTS + QWEN3_ASR_IMPORTS
     )
     assert ok, error
     assert actual == "importable"

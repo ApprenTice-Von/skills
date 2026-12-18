@@ -1,38 +1,5 @@
 from __future__ import annotations
 
-import importlib
-import sys
-from types import ModuleType
-
-# SpeechBrain 1.1 的可选旧路径是懒加载模块；inspect 会意外触发它们。
-OPTIONAL_ALIASES = (
-    "speechbrain.pretrained",
-    "speechbrain.k2_integration",
-    "speechbrain.wordemb",
-    "speechbrain.lobes.models.huggingface_transformers",
-    "speechbrain.lobes.models.spacy",
-    "speechbrain.lobes.models.flair",
-    "speechbrain.nnet.loss.transducer_loss",
-)
-
-
-def clear_optional_aliases() -> None:
-    for name in OPTIONAL_ALIASES:
-        module = sys.modules.get(name)
-        # 不删除真实模块，不通过 getattr 触发懒加载。
-        if (
-            module is not None
-            and type(module).__module__ == "speechbrain.utils.importutils"
-        ):
-            sys.modules.pop(name, None)
-
-
-def import_dependency(name: str) -> ModuleType:
-    clear_optional_aliases()
-    module = importlib.import_module(name)
-    clear_optional_aliases()
-    return module
-
 
 def describe_import_error(module: str, exc: Exception) -> str:
     causes = []
@@ -65,10 +32,11 @@ def probe_statement(modules: tuple[str, ...]) -> str:
     return f"""
 import json
 import traceback
-from scripts.import_compat import import_dependency, describe_import_error
+from importlib import import_module
+from scripts.import_compat import describe_import_error
 for name in {modules!r}:
     try:
-        module = import_dependency(name)
+        import_module(name)
     except Exception as exc:
         print(json.dumps({{"error": describe_import_error(name, exc)}}))
         traceback.print_exc()

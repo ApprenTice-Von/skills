@@ -16,7 +16,7 @@ uv run --no-sync python -m benchmark.prepare_audio --pin-sha256
 
 提交固定后的 `sources.json`。已有固定摘要时，运行 `uv run --no-sync python -m benchmark.prepare_audio` 校验缓存并重建全部样本。若本地样本档位与下文不符，先重建，再用新报告路径运行。下载和发布均使用临时文件；摘要不匹配会停止。
 
-工具使用项目打包的 FFmpeg 生成 16 kHz 单声道 PCM WAV，再用生产 Silero VAD 为 4、16、64 分钟的嵌套前缀选择截点。每档从音频开头累计，达到目标时若处于静音就直接切分，若仍在说话就顺延到该段语音结束。实际时长记录在 `samples.json` 的 `actual_seconds`，RTF 按 WAV 实际时长计算。默认 300 秒范围内没有安全边界则停止，可用 `--lookahead-seconds` 增大范围。生成文件和原始音频位于被忽略的 `benchmark/data/`。
+工具使用项目打包的 FFmpeg 生成 16 kHz 单声道 PCM WAV，再用benchmark 专用 Silero VAD 为 4、16、64 分钟的嵌套前缀选择截点。每档从音频开头累计，达到目标时若处于静音就直接切分，若仍在说话就顺延到该段语音结束。实际时长记录在 `samples.json` 的 `actual_seconds`，RTF 按 WAV 实际时长计算。默认 300 秒范围内没有安全边界则停止，可用 `--lookahead-seconds` 增大范围。生成文件和原始音频位于被忽略的 `benchmark/data/`。
 
 ## 固定 Reference
 
@@ -37,7 +37,7 @@ uv run --no-sync python -X utf8 -m benchmark --provider cohere --provider cohere
 实验复用项目 Python 3.12、CUDA 版 PyTorch、解码和 VAD。仅在独立 worker 中优先加载 `tmp/cohere-probe/.venv/Lib/site-packages` 的 Transformers 与配套依赖。该环境和同级的 `cohere-transcribe-2.0`、`cohere-transcribe-2.0-nano` 两个完整模型目录仅本机已准备好。其他机器需自行准备，运行时不下载。提交、模型 revision 和权重 SHA256 见 [cohere.py](cohere.py)，加载前核对 Transformers 安装来源和权重摘要。正式版替换条件见[迁移记录](../docs/active/cohere-transcribe-2.md)。
 
 - `cohere` 使用 CUDA BF16，每批最多 8 片。`cohere-nano` 使用 CPU FP32，每批最多 4 片。两者均设置 PyTorch 24 线程。语言参数只选择样本和评分，模型使用自动语言。原始正文保存在 JSON，OpenCC 只参与评分。
-- `project-slicing` 用生产 Silero VAD 和固定片数规划器，片数为实际秒数除以 32 向上取整，片长限制 15–35 秒。`provider-native` 使用锁定版本特征提取器的原生能量切点，最长 35 秒。两种模式按顺序分批生成和对齐，使用真实采样位置计算跨片时间，不经过生产 artifact 发布。比较范围是两种切片方案，不能直接当成生产端到端耗时。
+- `project-slicing` 用benchmark 专用 Silero VAD 和固定片数规划器，片数为实际秒数除以 32 向上取整，片长限制 15–35 秒。`provider-native` 使用锁定版本特征提取器的原生能量切点，最长 35 秒。两种模式按顺序分批生成和对齐，使用真实采样位置计算跨片时间，不经过生产 artifact 发布。比较范围是两种切片方案，不能直接当成生产端到端耗时。
 - JSON 分列解码、VAD、切片和推理耗时，记录切点、每片首尾词时间、对齐异常及未对齐词数。异常计入诊断，不自动丢弃正文。GPU 还记录模型加载后的可用显存与本轮 PyTorch 峰值已分配、预留显存（MiB）。预留值不包括驱动和其他进程。显存不足时保留失败记录，不降批量或换模型。
 
 ## 运行与恢复
@@ -70,7 +70,7 @@ uv run --no-sync python -m benchmark
 
 当前格式 JSON 会原子保存恢复点，Markdown 摘要也通过原子替换发布：成功 run 按 identity 跳过，失败 attempt 保留并在下次执行时追加重试。报告中的 `comparison_policy` 必须与当前指标策略完全一致，否则必须使用新报告路径。缺少当前 Qwen `max_new_tokens` 加载配置的报告同样要求新路径。旧格式不迁移、不重评分，也不为已有成功 run 重新计算指标；缺少当前硬件身份、session 或 warmup 信息的旧报告必须使用新路径。
 
-每个仍有待执行项的 Provider 启动一个持久 worker 子进程。正式 run 所需的每种模型加载配置首次出现时，worker 使用该 run 相同的音频和 mode 完成一次不计入统计的预热，然后在同一 session 中复用 prepared model；Qwen 加载时的 `max_new_tokens` 也属于配置；语言不影响模型加载，因此不属于缓存 key。faster-whisper 的 `project-slicing` 配置可能随时长改变，`provider-native` 则固定使用单 worker 和生产 policy 算出的全部 CPU 线程预算；不同配置会分别预热。每个正式 run 仍使用带随机 nonce 的独立 `benchmark/tmp/<run-id>-<nonce>/results/`，不会复用先前 run 的 workspace。worker 意外退出时当前 run 失败，后续 run 在新 session 中重新预热。续跑也总是创建新 session 并重新预热待执行配置；若没有待执行项，则不启动 worker。
+每个仍有待执行项的 Provider 启动一个持久 worker 子进程。正式 run 所需的每种模型加载配置首次出现时，worker 使用该 run 相同的音频和 mode 完成一次不计入统计的预热，然后在同一 session 中复用 prepared model；Qwen 加载时的 `max_new_tokens` 也属于配置；语言不影响模型加载，因此不属于缓存 key。faster-whisper 的 `project-slicing` 配置可能随时长改变，`provider-native` 则固定使用单 worker 和旧 policy 算出的全部 CPU 线程预算；不同配置会分别预热。每个正式 run 仍使用带随机 nonce 的独立 `benchmark/tmp/<run-id>-<nonce>/results/`，不会复用先前 run 的 workspace。worker 意外退出时当前 run 失败，后续 run 在新 session 中重新预热。续跑也总是创建新 session 并重新预热待执行配置；若没有待执行项，则不启动 worker。
 
 worker 启动必须在 30 秒内返回协议握手。warmup 和正式 run 的响应超时为 300 秒与音频时长 5 倍中的较大值；超时的当前操作记为失败并终止复用该 worker，后续 run 在新 session 中重新预热。
 
@@ -80,8 +80,8 @@ worker 启动必须在 30 秒内返回协议握手。warmup 和正式 run 的响
 
 ## 模式与报告
 
-- `project-slicing` 调用生产 `run_transcribe()`，包括 VAD、规划、Provider、合并和公开 artifact 发布。
-- `provider-native` 复用生产 Provider adapter 和模型参数，但完整音频只作为一个 Provider 输入，不调用项目 VAD、规划、合并或发布。faster-whisper 使用 `num_workers=1`，并把生产 CPU policy 为该机器算出的全部线程预算作为 `cpu_threads`；该 benchmark identity 不执行项目切片合法性检查。Qwen3-ASR 0.0.6 在时间戳模式下仍可能原生按最长 180 秒切分。
+- `project-slicing` 调用 [旧流水线入口](project.py)，包括 VAD、规划、Provider、合并和公开 artifact 发布。
+- `provider-native` 复用生产 Provider adapter 和模型参数，但完整音频只作为一个 Provider 输入，不调用项目 VAD、规划、合并或发布。两种模式均保留历史 faster-whisper 内置 VAD 设置。原生模式的 faster-whisper 使用 `num_workers=1`，并把旧 CPU policy 为该机器算出的全部线程预算作为 `cpu_threads`；该 benchmark identity 不执行项目切片合法性检查。Qwen3-ASR 0.0.6 在时间戳模式下仍可能原生按最长 180 秒切分。
 
 正式 wall time 从发送请求前计到收到 worker 响应，包含读取 WAV 头、解析配置和实际转写，不含模型预热和报告评分。配置解析只读取 WAV 帧数。曾在配置解析时额外解码整段音频的旧报告不能用于续跑。
 

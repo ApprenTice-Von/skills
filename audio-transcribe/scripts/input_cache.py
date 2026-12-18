@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-from scripts.asr.language_resolution import LanguageDetection
 from scripts.io_utils import canonical_sha256, read_json, write_json_atomic
 
 
@@ -21,15 +19,13 @@ def audio_preparation_identity() -> dict[str, Any]:
     }
 
 
-def load_input(
-    path: Path, identity: dict[str, Any]
-) -> tuple[int, LanguageDetection | None] | None:
+def load_input(path: Path, identity: dict[str, Any]) -> tuple[int, str | None] | None:
     try:
         value = read_json(path)
         if not isinstance(value, dict) or set(value) != {
             "identity",
             "sample_count",
-            "language_detection",
+            "reported_language",
             "digest",
         }:
             return None
@@ -39,18 +35,18 @@ def load_input(
             or canonical_sha256(payload) != value["digest"]
         ):
             return None
-        count, detection = value["sample_count"], value["language_detection"]
+        count, reported_language = value["sample_count"], value["reported_language"]
         if type(count) is not int or count <= 0:
             return None
-        if identity["language_detection"] is None:
-            return (count, None) if detection is None else None
-        if not isinstance(detection, dict) or set(detection) != {
-            "top_language",
-            "top_probability",
-            "probabilities",
-        }:
+        if "automatic_request" in identity:
+            if (
+                not isinstance(reported_language, str)
+                or not reported_language.isalpha()
+            ):
+                return None
+        elif reported_language is not None:
             return None
-        return count, LanguageDetection(**detection)
+        return count, reported_language
     except (OSError, ValueError, TypeError, UnicodeError, json.JSONDecodeError):
         return None
 
@@ -59,11 +55,11 @@ def save_input(
     path: Path,
     identity: dict[str, Any],
     count: int,
-    detection: LanguageDetection | None,
+    reported_language: str | None,
 ) -> None:
     payload = {
         "identity": identity,
         "sample_count": count,
-        "language_detection": asdict(detection) if detection is not None else None,
+        "reported_language": reported_language,
     }
     write_json_atomic(path, {**payload, "digest": canonical_sha256(payload)})

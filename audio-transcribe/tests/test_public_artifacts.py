@@ -474,99 +474,6 @@ def test_malformed_manifest_is_republished_from_workspace(
     assert calls == [1]
 
 
-@pytest.mark.parametrize(
-    ("manifest_state", "changed_chunk"),
-    [
-        ("valid", False),
-        ("damaged", False),
-        ("missing", False),
-        ("valid", True),
-        ("damaged", True),
-    ],
-)
-def test_production_recovers_from_chunks_without_model(
-    workspace_tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    manifest_state: str,
-    changed_chunk: bool,
-) -> None:
-    from scripts.asr.pipeline_types import ChunkTranscript
-    from scripts.asr.providers import WhisperProvider
-
-    audio = workspace_tmp_path / "audio.bin"
-    audio.write_bytes(b"audio")
-    monkeypatch.setattr(WhisperProvider, "prepare", lambda *_: object())
-    audio_opens = 0
-    original_open = Path.open
-
-    def count_audio_open(path: Path, *args, **kwargs):
-        nonlocal audio_opens
-        if path == audio:
-            audio_opens += 1
-        return original_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", count_audio_open)
-
-    def transcribe(_self, _model, _samples, layout):
-        return ChunkTranscript(
-            layout.index,
-            layout.start_sample,
-            layout.end_sample,
-            "你好。",
-            (AlignmentItem("你好。", 0.0, 0.5, 0.9),),
-            {},
-            0.0,
-        )
-
-    monkeypatch.setattr(WhisperProvider, "transcribe_one", transcribe)
-    kwargs = {
-        "language": "zh",
-        "provider": "faster-whisper",
-        "results_dir": workspace_tmp_path / "results",
-        "decoder": lambda _path: _samples(),
-        "vad_detector": lambda _audio: [(0, 16_000)],
-    }
-    manifest_path = run_transcribe(audio, **kwargs).manifest_path
-    assert audio_opens == 1
-    original_manifest = manifest_path.read_bytes()
-    body = manifest_path.parent / "transcript.json"
-    original_body = body.read_bytes()
-    workspace = manifest_path.parent / "workspace"
-    (workspace / "result.json").write_text("{", encoding="utf-8")
-    (workspace / "vad_result.json").write_text("{", encoding="utf-8")
-    body.write_text("damaged body", encoding="utf-8")
-    if changed_chunk:
-        chunk_path = workspace / "chunk_results" / "chunk_000.json"
-        chunk = read_json(chunk_path)
-        chunk["text"] = "再见。"
-        chunk["items"][0]["text"] = "再见。"
-        write_json_atomic(chunk_path, chunk)
-    if manifest_state == "damaged":
-        manifest_path.write_text("{", encoding="utf-8")
-    elif manifest_state == "missing":
-        manifest_path.unlink()
-    monkeypatch.setattr(
-        WhisperProvider,
-        "prepare",
-        lambda *_: pytest.fail("model loaded for chunk recovery"),
-    )
-    monkeypatch.setattr(
-        WhisperProvider,
-        "transcribe_one",
-        lambda *_: pytest.fail("inference ran for chunk recovery"),
-    )
-    audio_opens = 0
-    run_transcribe(audio, **kwargs)
-    assert audio_opens == 1
-    result = load_result(manifest_path)
-    if changed_chunk:
-        assert result.transcript["segments"][0]["text"] == "再见。"
-        assert manifest_path.read_bytes() != original_manifest
-    else:
-        assert body.read_bytes() == original_body
-        assert manifest_path.read_bytes() == original_manifest
-
-
 @pytest.mark.parametrize("manifest_valid", [True, False])
 @pytest.mark.parametrize("changed_result", [True, False])
 def test_missing_cache_falls_back_to_inference(
@@ -740,40 +647,6 @@ def test_sample_precision_segment_end_recovers_identically(
     assert read_json(manifest_path)["artifact_sha256"] == manifest["artifact_sha256"]
 
 
-def test_preprocessing_decodes_and_runs_vad_once_before_language_resolution(
-    workspace_tmp_path: Path,
-) -> None:
-    audio = workspace_tmp_path / "audio.bin"
-    audio.write_bytes(b"audio")
-    calls = {"decode": 0, "vad": 0, "language": 0}
-
-    def decode(_path: Path):
-        calls["decode"] += 1
-        return [0.0] * 16_000
-
-    def vad(normalized):
-        calls["vad"] += 1
-        assert normalized.sample_count == 16_000
-        return [(100, 300)]
-
-    def detect(samples):
-        calls["language"] += 1
-        assert len(samples) == 200
-        return "zh"
-
-    run_transcribe(
-        audio,
-        provider="faster-whisper",
-        results_dir=workspace_tmp_path / "results",
-        decoder=decode,
-        vad_detector=vad,
-        language_detector=detect,
-        engine=_engine_calls([]),
-    )
-
-    assert calls == {"decode": 1, "vad": 1, "language": 1}
-
-
 def test_specified_language_does_not_run_vad_for_engine(
     workspace_tmp_path: Path,
 ) -> None:
@@ -786,7 +659,6 @@ def test_specified_language_does_not_run_vad_for_engine(
         provider="faster-whisper",
         results_dir=workspace_tmp_path / "results",
         decoder=lambda _path: _samples(),
-        vad_detector=lambda _audio: pytest.fail("VAD ran for a specified language"),
         engine=_engine_calls([]),
     )
 

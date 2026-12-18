@@ -4,7 +4,7 @@
 
 ## 项目范围
 
-`audio-transcribe` 是面向本地音频文件的转写 Agent Skill，负责音频身份、语言检测、Provider 选择、ASR pipeline、转写 cache、公开 artifact 发布和结果复用。
+`audio-transcribe` 是面向本地音频文件的转写 Agent Skill，负责音频身份、Provider 选择、ASR pipeline、转写 cache、公开 artifact 发布和结果复用。
 
 生产 Skill 不下载媒体，也不处理 Bilibili 元数据、字幕选择、总结 prompt 或 summary job。开发用 benchmark 可以通过其明确的数据准备流程下载固定测试素材，但不得把该能力引入生产转写路径。其他 Skill 只能通过公开的 `manifest.json` 和 `audio-transcribe-contract` 使用结果，不得 import 本项目源码或读取、修改内部 `workspace/`。
 
@@ -30,7 +30,7 @@
 | --- | --- | --- |
 | CLI 或用户可见转写行为 | `README.md`、`SKILL.md` | `tests/test_cli_output.py` 及直接相关测试 |
 | manifest、公开 artifact、result identity、cache 或恢复 | `README.md`、`SKILL.md`、`references/ARCHITECTURE.md`、`references/ERROR-HANDLING.md` | `tests/test_result_contract.py`、`tests/test_public_artifacts.py`、`tests/test_asr_workspace.py` |
-| pipeline、VAD、规划、alignment 或 merge | `references/ARCHITECTURE.md` | `tests/test_asr_chunking.py`、`tests/test_asr_pipeline.py`、`tests/test_asr_pipeline_runtime.py`、`tests/test_qwen3_alignment.py` 中与改动相关的测试 |
+| 生产 alignment 或 benchmark 切片流水线 | `references/ARCHITECTURE.md` | `tests/test_asr_chunking.py`、`tests/test_asr_pipeline.py`、`tests/test_asr_pipeline_runtime.py`、`tests/test_qwen3_alignment.py` 中与改动相关的测试 |
 | Provider、execution policy、模型 revision 或 setup | `references/ARCHITECTURE.md`、`references/ERROR-HANDLING.md` | `tests/test_asr_providers_and_policies.py`、`tests/test_setup_revisions.py`、`tests/test_check_dependencies.py` 及相关 pipeline 测试 |
 | benchmark runner、worker、指标、数据、reference、报告或恢复 | `benchmark/README.md` | 按 `benchmark/README.md` 的维护规则选择聚焦测试 |
 | 纯文档 | 对应长期文档 | 检查命令、路径、模块名、Markdown 链接和冲突标记，并运行 `git diff --check` |

@@ -6,17 +6,15 @@ import sys
 from pathlib import Path
 
 from scripts.dependency_policy import (
-    LANGUAGE_ID_IMPORTS,
     PYTORCH_PROBE,
     QWEN3_ASR_IMPORTS,
+    TORCH_IMPORTS,
     parse_pytorch_probe,
 )
 from scripts.import_compat import probe_statement
 from scripts.model_artifacts import (
-    LANGUAGE_ID_REQUIRED_FILES,
     QWEN3_ASR_WEIGHT_PATTERNS,
     WHISPER_WEIGHT_PATTERNS,
-    model_has_required_files,
 )
 from scripts.model_identity import MODEL_REVISIONS
 from scripts.process_logging import ProcessLogger, SetupError, filesystem_cli
@@ -36,36 +34,10 @@ QWEN3_ASR_MODEL_REPO = str(MODEL_REVISIONS["qwen3-asr"]["repo"])
 QWEN3_ASR_MODEL_REVISION = str(MODEL_REVISIONS["qwen3-asr"]["revision"])
 QWEN3_ASR_ALIGNER_MODEL_REPO = str(MODEL_REVISIONS["qwen3-asr"]["aligner_repo"])
 QWEN3_ASR_ALIGNER_MODEL_REVISION = str(MODEL_REVISIONS["qwen3-asr"]["aligner_revision"])
-LANGUAGE_ID_MODEL_REPO = str(MODEL_REVISIONS["language-id"]["repo"])
-LANGUAGE_ID_MODEL_REVISION = str(MODEL_REVISIONS["language-id"]["revision"])
-
-
-def install_language_id_model(
-    python: Path,
-    paths: SetupPaths,
-    logger: ProcessLogger,
-) -> None:
-    download_model(
-        python,
-        LANGUAGE_ID_MODEL_REPO,
-        LANGUAGE_ID_MODEL_REVISION,
-        paths.language_id_model_dir,
-        LANGUAGE_ID_REQUIRED_FILES,
-        logger,
-        os.environ,
-        require_all=True,
-    )
-    if not model_has_required_files(
-        paths.language_id_model_dir, LANGUAGE_ID_REQUIRED_FILES
-    ):
-        raise SetupError(
-            "Downloaded language identification model is incomplete: "
-            f"{paths.language_id_model_dir}"
-        )
 
 
 def verify_qwen3_asr_environment(python: Path, logger: ProcessLogger) -> None:
-    imports = LANGUAGE_ID_IMPORTS + QWEN3_ASR_IMPORTS
+    imports = TORCH_IMPORTS + QWEN3_ASR_IMPORTS
     try:
         logger.run(
             [python, "-c", probe_statement(imports)],
@@ -105,7 +77,7 @@ def install_faster_whisper_model(
     paths: SetupPaths,
     logger: ProcessLogger,
 ) -> None:
-    logger.step(3, 3, "Download and verify faster-whisper model")
+    logger.step(2, 2, "Download and verify faster-whisper model")
     download_model(
         python,
         WHISPER_MODEL_REPO,
@@ -122,7 +94,7 @@ def install_qwen_models(
     paths: SetupPaths,
     logger: ProcessLogger,
 ) -> None:
-    logger.step(4, 5, "Download and verify Qwen3-ASR model")
+    logger.step(3, 4, "Download and verify Qwen3-ASR model")
     download_model(
         python,
         QWEN3_ASR_MODEL_REPO,
@@ -133,7 +105,7 @@ def install_qwen_models(
         os.environ,
     )
 
-    logger.step(5, 5, "Download and verify Qwen3-ASR aligner model")
+    logger.step(4, 4, "Download and verify Qwen3-ASR aligner model")
     download_model(
         python,
         QWEN3_ASR_ALIGNER_MODEL_REPO,
@@ -161,16 +133,12 @@ def run_model_setup(
                 rf"uv run --no-sync python -m scripts.setup.install_model --model {model}"
             )
 
-        total_steps = 3 if model == "faster-whisper" else 5
+        total_steps = 2 if model == "faster-whisper" else 4
         logger.step(1, total_steps, "Verify uv-managed Python 3.12 environment")
         assert_python_312(read_python_version(python, logger), "Existing .venv")
         if model == "qwen3-asr":
             logger.step(2, total_steps, "Verify Qwen3-ASR CUDA environment")
             verify_qwen3_asr_environment(python, logger)
-        language_step = 2 if model == "faster-whisper" else 3
-        logger.step(language_step, total_steps, "Download and verify language ID model")
-        install_language_id_model(python, paths, logger)
-
         if model == "faster-whisper":
             install_faster_whisper_model(python, paths, logger)
         elif model == "qwen3-asr":

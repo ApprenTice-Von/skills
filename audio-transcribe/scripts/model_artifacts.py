@@ -4,12 +4,6 @@ from typing import Sequence
 
 WHISPER_WEIGHT_PATTERNS = ("model.bin",)
 QWEN3_ASR_WEIGHT_PATTERNS = ("model*.safetensors",)
-LANGUAGE_ID_REQUIRED_FILES = (
-    "embedding_model.ckpt",
-    "classifier.ckpt",
-    "hyperparams.yaml",
-    "label_encoder.txt",
-)
 
 
 def model_has_weights(model_dir: Path, patterns: Sequence[str]) -> bool:

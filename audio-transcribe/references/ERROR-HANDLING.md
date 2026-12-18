@@ -19,7 +19,6 @@
 - [Setup 与依赖](#setup-与依赖)
 - [模型安装](#模型安装)
 - [输入音频与解码](#输入音频与解码)
-- [VAD 与语言检测](#vad-与语言检测)
 - [Provider 选择](#provider-选择)
 - [Execution Policy](#execution-policy)
 - [模型加载与推理](#模型加载与推理)
@@ -59,15 +58,13 @@ uv sync --python 3.12 --no-dev --extra qwen3-asr
 uv run --no-sync python -m scripts.setup.install_model --model qwen3-asr
 ```
 
-Qwen 模型安装会在下载语言识别模型、ASR 模型或 aligner 前验证 `torch.version.cuda` 非空且 `torch.cuda.is_available()` 为 true。若 `pytorch:build` 显示 CPU build，重新同步 `qwen3-asr` extra；若已经是 CUDA build 但 `provider:qwen3-asr:cuda` 仍为 warning，先修复 NVIDIA driver、GPU 可见性或 runtime，不得开始模型下载。切回默认 CPU 环境时重新运行 `.\scripts\setup\setup_windows.bat`。
+Qwen 模型安装会在下载 ASR 模型或 aligner 前验证 `torch.version.cuda` 非空且 `torch.cuda.is_available()` 为 true。若 `pytorch:build` 显示 CPU build，重新同步 `qwen3-asr` extra；若已经是 CUDA build 但 `provider:qwen3-asr:cuda` 仍为 warning，先修复 NVIDIA driver、GPU 可见性或 runtime，不得开始模型下载。切回默认 CPU 环境时重新运行 `.\scripts\setup\setup_windows.bat`。
 
 安装校验检查 `.model_identity.json` 是否与固定模型身份匹配，以及必需文件、权重和分片是否完整；模型加载仍负责识别文件内容是否可用。
 
 marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略安装所请求的模型，安装器跳过已有效的模型；不为模型问题重复 setup。禁止推测 revision 或手工补写 marker。显式 Provider 未 ready 时停止转写，但已有环境配置授权可执行适用修复与复查；解析完成后的加载或推理失败不切换 Provider。自动选择排除不合格候选。模型加载前复核；完整 cache 不能绕过请求身份前的模型检查。Whisper 自定义路径同样必须匹配固定身份；Qwen 的 ASR 与 aligner 独立校验。
 
 这只证明目录具有匹配安装记录及基本文件结构，不证明安装后每个模型字节未变。项目不计算全量/抽样权重摘要，不以 mtime 或文件大小指纹冒充内容身份。运行期间不得替换模型目录。consumer loader 只验证 bundle，不访问模型。
-
-省略 `--language` 时必须使用语言识别模型。如果该模型缺失，通过 setup 安装模型，或传入明确的 `--language` 重新运行。
 
 ## 输入音频与解码
 
@@ -77,26 +74,18 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 - 如果解码失败，检查 faster-whisper 音频解码依赖和打包的 ffmpeg 是否可用。
 - Audio identity 基于文件字节。不得仅根据文件名、标题或目录就假定两个路径是同一输入。
 
-## VAD 与语言检测
-
-- 自动语言检测最多使用 30 秒按 VAD 顺序排列的语音。VAD 未找到可用语音时跳过转写，诊断见[空结果处理](#alignment-与空结果)。
-- 语言识别模型返回空分布或无效分布时停止执行。置信度低于 0.8 时记录警告，Provider 选择规则见下节。
-- 显式 `--language` 直接用于解析请求，跳过语言检测。
-
 ## Provider 选择
 
 - 受支持的公共 Provider 为 `faster-whisper` 和 `qwen3-asr`。
 - 如果 `--provider` 指定了不受支持的 Provider，停止执行。
-- 显式 `--provider qwen3-asr` 搭配不受支持的显式语言时，停止并报告受支持的语言集合。搭配自动语言时，使用原始分布中得分最高的受支持语言；分布里没有候选时才停止。显式 Whisper 使用检测首选语言。
-- 自动选择仅考虑 ready 的 Provider。显式语言优先使用支持该语言的 Qwen，其次使用 Whisper。自动语言的首选受 Qwen 支持时优先用 Qwen；首选不受支持且置信度低于 0.8 或仅 Qwen ready 时，尝试使用 Qwen 支持的最高分候选。其余情况下使用 ready 的 Whisper 和检测首选。仅 Qwen ready 且分布无受支持候选时报告语言不受支持。
-- 受支持候选同分时按语言代码排序取第一项。改选时日志记录原始和选定的语言与分数，以及选择原因。
+- 自动选择优先使用就绪且支持指定语言的 Qwen，其次使用 Whisper。指定 Qwen 和不支持的语言时停止。
+- 省略语言时由模型自行识别。Qwen 返回多种语言时采用首个代码。若模型未返回可用的语言代码，请明确指定 `--language` 或选择支持该语言的模型。
 - 如果没有 Provider ready，停止转写；已有环境配置授权时按环境策略修复并复查，仍未 ready 则报告失败。
 - Provider 一旦解析完成，发生加载、推理、alignment 或 artifact 失败后，不得静默切换 Provider。
 
 ## Execution Policy
 
-- faster-whisper 按 CPU policy 运行。提供 `--num-workers` 和 `--cpu-threads` 时，其值必须为正整数。
-- faster-whisper 的 worker/thread 乘积必须处于计算得到的 CPU budget 内。如果超出 budget，减少 worker 或 thread 后重新运行。
+- faster-whisper 以单 worker 处理整段音频，关闭内置 VAD。`--cpu-threads` 为正整数，默认和上限均为逻辑核数的 75% 向下取整，最少为 1。
 - Qwen3-ASR 按 CUDA policy 运行，并要求 CUDA 可用，同时存在本地 ASR 和 forced-aligner 模型 artifact。
 - Execution policy value 是 `config_digest` 的组成部分。不得编辑 manifest，伪装失败运行使用了不同的 policy。
 
@@ -108,8 +97,7 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 
 ## Alignment 与空结果
 
-- 完整转写必须包含非空文本和 timestamp item。合并跳过修复后为空的 chunk。若最终没有可识别语音，或自动检测前 VAD 未找到可用语音，Python API 抛出 `NoSpeechDetectedError`，本次不发布 manifest。
-- Qwen 单块隔离推理仍超出块尾容差时，[尝试沿停顿重新切分该块](ARCHITECTURE.md#alignment-与规范化)。日志记录各轮停顿阈值和找到的子块长度。块太短、没有合法切法或子块失败时，记录原因并尝试直接修复原块。
+- 完整转写必须包含非空文本和 timestamp item。若没有可识别语音，Python API 抛出 `NoSpeechDetectedError`，本次不发布 manifest。
 - 若时间戳、probability 或字符归属校验最终失败，停止转写并保留错误。检查 Provider 和依赖，不修改产物或放宽校验。
 - 保留由标点驱动的分段行为。如果句子输出看起来有误，检查 alignment item 和 segmentation 规则，不得手动编辑已发布的 `transcript.json`。
 - alignment 验证失败时，不得发布 `manifest.json`。
@@ -127,11 +115,9 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 
 恢复只由生产命令执行，consumer loader 不修复文件。输入音频仍需存在；命令计算 `audio_id` 和当前 resolved request 的 `config_digest`，定位本地结果目录及其固定 `workspace/result.json`。manifest 不记录或控制私有路径。自动 Provider、语言或其他配置变化会定位到不同结果，不能仅凭相同音频复用另一配置。
 
-私有 ASR cache 只存储通过校验的结果。复用 plan 时，`alignment_policy` 必须匹配当前策略，重新计算的 `plan_id` 也必须与记录一致。读取 chunk 时核对所属的 `plan_id` 并重新验证 alignment。字段、格式或身份不匹配的条目失效，不迁移或手动编辑旧 cache。
-
 有效且匹配当前请求的 bundle 直接命中 cache，无需日志或 workspace。有效 manifest 若与当前音频或 resolved request 不匹配，停止执行并保留文件。
 
-manifest 或正文缺失、损坏时，优先严格读取 workspace snapshot；snapshot 不可用时进入 pipeline，从合法 plan/chunks 重建，缓存不足再执行正常推理。合法 plan 不依赖 VAD cache；只有 plan miss 时才读取或重算 VAD。已有完整 manifest 不再阻断 chunk 恢复。
+manifest 或正文缺失、损坏时，优先严格读取 workspace snapshot；snapshot 不可用时重新转写。
 
 - manifest 元数据有效且身份匹配：重建 SHA-256 相同时精确恢复，保留原 manifest 字节；不同时允许重新发布，仅更新 `artifact_sha256.transcript`，保留原 artifact 相对路径和其他元数据。SHA-256 覆盖整个正文文件，包括元数据、segments、items 和 JSON 字节格式。
 - manifest 缺失或无效：允许使用当前音频、resolved request 和合法 snapshot 重新发布；不承诺复现历史结果字节。
