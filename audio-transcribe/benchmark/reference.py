@@ -7,10 +7,9 @@ import wave
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 
+from benchmark import LANGUAGES, MINUTES
 from scripts.io_utils import sha256_file
 
-LANGUAGES = ("zh", "en")
-MINUTES = (8, 16, 32, 64)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -114,7 +113,9 @@ def load_reference_manifest(path: Path) -> dict[str, Any]:
         }
         parts = entry["parts"]
         if not isinstance(parts, list) or len(parts) != len(MINUTES):
-            raise ValueError(f"reference parts for {language} must contain four items")
+            raise ValueError(
+                f"reference parts for {language} must contain {len(MINUTES)} items"
+            )
         normalized_parts = []
         through_minutes = []
         for index, raw_part in enumerate(parts):
@@ -194,7 +195,9 @@ def _samples_digests(path: Path) -> dict[tuple[str, int], str]:
             result[key] = digest
     expected = {(language, minute) for language in LANGUAGES for minute in MINUTES}
     if set(result) != expected:
-        raise ValueError("Benchmark samples metadata must describe all eight samples")
+        raise ValueError(
+            "Benchmark samples metadata must describe all configured samples"
+        )
     return result
 
 

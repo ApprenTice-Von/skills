@@ -13,7 +13,6 @@ from typing import Any, Iterable
 
 from benchmark import (
     DATA_DIR,
-    DEFAULT_MINUTES,
     DEFAULT_REPETITIONS,
     LANGUAGES,
     MINUTES,
@@ -34,7 +33,14 @@ from benchmark.reference import (
     load_reference_manifest,
     load_reference_samples,
 )
-from benchmark.report import run_id, validate_config, validate_report, write_report
+from benchmark.report import (
+    run_id,
+    validate_config,
+    validate_hardware,
+    validate_report_header,
+    validate_results,
+    write_report,
+)
 from benchmark.worker import WorkerSession, fresh_worker_directory
 from scripts.io_utils import read_json
 from scripts.model_identity import MODEL_REVISIONS
@@ -43,15 +49,18 @@ from scripts.model_identity import MODEL_REVISIONS
 def build_matrix(
     providers: Iterable[str] = PROVIDERS,
     languages: Iterable[str] = LANGUAGES,
-    minutes: Iterable[int] = DEFAULT_MINUTES,
+    minutes: Iterable[int] = MINUTES,
     modes: Iterable[str] = MODES,
     repetitions: int = DEFAULT_REPETITIONS,
 ) -> list[dict[str, Any]]:
     runs: list[dict[str, Any]] = []
+    selected_minutes = tuple(minutes)
+    if any(minute not in MINUTES for minute in selected_minutes):
+        raise ValueError("Invalid benchmark minutes")
     selected_modes = tuple(modes)
     for provider in providers:
         for language in languages:
-            for minute in minutes:
+            for minute in selected_minutes:
                 for repetition in range(1, repetitions + 1):
                     order = MODES if repetition % 2 else tuple(reversed(MODES))
                     runs.extend(
@@ -68,13 +77,10 @@ def build_matrix(
     return runs
 
 
-def _command(*args: str) -> str | None:
-    try:
-        return subprocess.run(
-            args, cwd=ROOT, capture_output=True, text=True, timeout=5, check=True
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
+def _command(*args: str) -> str:
+    return subprocess.run(
+        args, cwd=ROOT, capture_output=True, text=True, timeout=5, check=True
+    ).stdout.strip()
 
 
 def _cpu_model() -> str:
@@ -122,24 +128,15 @@ def _physical_memory_bytes() -> int:
 
 def _gpus() -> list[dict[str, Any]]:
     try:
-        output = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,name,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=True,
-        ).stdout.strip()
+        output = _command(
+            "nvidia-smi",
+            "--query-gpu=index,name,memory.total",
+            "--format=csv,noheader,nounits",
+        )
     except FileNotFoundError:
         return []
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError("Could not collect NVIDIA GPU identity") from exc
-    if not output:
-        return []
     devices = []
     for line in output.splitlines():
         fields = [field.strip() for field in line.split(",", 2)]
@@ -157,29 +154,27 @@ def _gpus() -> list[dict[str, Any]]:
 
 
 def hardware_identity() -> dict[str, Any]:
-    identity = {
-        "cpu_model": _cpu_model(),
-        "logical_cpu_count": os.cpu_count(),
-        "physical_memory_bytes": _physical_memory_bytes(),
-        "gpus": _gpus(),
-    }
-    if (
-        not identity["cpu_model"]
-        or not isinstance(identity["logical_cpu_count"], int)
-        or identity["logical_cpu_count"] < 1
-        or identity["physical_memory_bytes"] < 1
-    ):
-        raise RuntimeError("Required benchmark hardware identity is unavailable")
-    return identity
+    return validate_hardware(
+        {
+            "cpu_model": _cpu_model(),
+            "logical_cpu_count": os.cpu_count(),
+            "physical_memory_bytes": _physical_memory_bytes(),
+            "gpus": _gpus(),
+        }
+    )
 
 
 def environment() -> dict[str, Any]:
+    try:
+        commit = _command("git", "rev-parse", "HEAD")
+    except (OSError, subprocess.SubprocessError):
+        commit = None
     return {
         "hardware": hardware_identity(),
         "audit": {
             "platform": platform.platform(),
             "python": sys.version,
-            "commit": _command("git", "rev-parse", "HEAD"),
+            "commit": commit,
             "dependencies": "\n".join(
                 sorted(f"{dist.name}=={dist.version}" for dist in distributions())
             ),
@@ -208,8 +203,7 @@ def resolve_config(
     ):
         supplied = getattr(args, argument, None)
         if supplied is None:
-            default = DEFAULT_MINUTES if field == "minutes" else allowed
-            values[field] = list(saved[field] if saved is not None else default)
+            values[field] = list(saved[field] if saved is not None else allowed)
         else:
             values[field] = _canonical(supplied, allowed, argument)
     repetitions = getattr(args, "repetitions", None)
@@ -250,27 +244,19 @@ def _load_references(
 
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     report_path: Path = args.report
-    if report_path.exists():
-        candidate = read_json(report_path)
-        if not isinstance(candidate, dict) or set(candidate) != {
-            "config",
-            "comparison_policy",
-            "reference_set",
-            "environment",
-            "warmups",
-            "runs",
-        }:
-            raise ValueError(
-                "Benchmark report structure is invalid; use a new report path."
-            )
-        config = resolve_config(args, candidate.get("config"))
-        manifest, references = _load_references(config)
-        expected_reference_set = freeze_reference_set(manifest, references)
-        if candidate.get("reference_set") != expected_reference_set:
+    saved = (
+        validate_report_header(read_json(report_path)) if report_path.exists() else None
+    )
+    config = resolve_config(args, saved["config"] if saved is not None else None)
+    manifest, references = _load_references(config)
+    reference_set = freeze_reference_set(manifest, references)
+    if saved is not None:
+        report = saved
+        if report["reference_set"] != reference_set:
             raise ValueError(
                 "Benchmark reference identity changed; use a new report path."
             )
-        report = validate_report(candidate, references)
+        validate_results(report, references)
         if report["environment"]["hardware"] != hardware_identity():
             raise ValueError(
                 "Benchmark hardware differs from the existing report; "
@@ -282,12 +268,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             file=sys.stderr,
         )
     else:
-        config = resolve_config(args)
-        manifest, references = _load_references(config)
         report = {
             "config": config,
             "comparison_policy": COMPARISON_POLICY,
-            "reference_set": freeze_reference_set(manifest, references),
+            "reference_set": reference_set,
             "environment": environment(),
             "warmups": [],
             "runs": [],

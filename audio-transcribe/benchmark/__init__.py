@@ -10,6 +10,5 @@ TMP_DIR = ROOT / "benchmark" / "tmp"
 MODES = ("project-slicing", "provider-native")
 PROVIDERS = ("faster-whisper", "qwen3-asr")
 LANGUAGES = ("zh", "en")
-MINUTES = (8, 16, 32, 64)
-DEFAULT_MINUTES = (8, 64)
+MINUTES = (4, 16, 64)
 DEFAULT_REPETITIONS = 1

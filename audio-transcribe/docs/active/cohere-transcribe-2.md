@@ -1,12 +1,12 @@
 # Cohere Transcribe 2 迁移交接
 
-分支 `refactor/new-model-for-transcribe`，起点 `a1c0d6e`。2026-12-17 先精简 benchmark，允许在独立环境用短音频验证新模型。**完整测试留到 12 月 18 日。旧模型基线收齐之前，保持生产代码、依赖锁、模型和推理策略不变。**
+分支 `refactor/new-model-for-transcribe`，起点 `a1c0d6e`。**旧模型基线收齐之前，保持生产代码、依赖锁、模型和推理策略不变。**
 
 ## 下一步
 
-**待执行：旧模型完整基线。** 先读 [开发约束](../../AGENTS.md) 和 [benchmark 方法](../../benchmark/README.md)。以下命令在 `audio-transcribe` 目录执行，使用项目 `.venv`，不要激活 Cohere 实验环境。
+**待执行的下一步是旧模型完整基线。** 由用户在独立终端运行。确认全部 24 个组合成功后再继续 Cohere 能力验证，运行期间避免其他 CPU 或 GPU 密集任务。 先读 [开发约束](../../AGENTS.md) 和 [benchmark 方法](../../benchmark/README.md)。以下命令在 `audio-transcribe` 目录执行，使用项目 `.venv`，不要激活 Cohere 实验环境。
 
-1. 检查工作树和提交号，确认两个旧模型及 Qwen 对齐器可用，核对固定音频和 reference。已有样本无需重新固定摘要。避免并行占用 CPU 或 GPU。
+1. 检查工作树和提交号，确认两个旧模型及 Qwen 对齐器可用，核对固定音频和 reference。已有样本无需重新固定摘要。
 2. 使用新报告路径启动。相同提交、环境、模型和样本下中断时原命令续跑。发生变化则另起报告。
 
 ```powershell
@@ -16,8 +16,12 @@ git rev-parse HEAD
 uv run --no-sync python -m benchmark --report benchmark/reports/pre-cohere-20261218.json
 ```
 
-3. 核对 faster-whisper-small（CPU）、Qwen3-ASR-0.6B + ForcedAligner（CUDA）各覆盖中英文、8/64 分钟、原生和项目切片并发，合计 16 个不同组合成功。缺项先修复再续跑。保存本地 JSON 和 Markdown，将提交号、环境、报告位置及分组结果摘要写回此文，生成报告不提交。
+3. 核对 faster-whisper-small（CPU）、Qwen3-ASR-0.6B + ForcedAligner（CUDA）各覆盖中英文、4/16/64 分钟、原生和项目切片并发，合计 24 个不同组合成功。缺项先修复再续跑。保存本地 JSON 和 Markdown，将提交号、环境、报告位置及分组结果摘要写回此文，生成报告不提交。
 4. 每组比较耗时、RTF、推理阶段耗时、Reference CER/WER 和切片加速比。固定底本只做过局部听校。单次结果接近或异常时再定向复测。原生允许模型内部切片，项目路径还包含规划、合并和发布，两者差值不能全部归因于并发。
+
+## 12 月 18 日样本准备
+
+已用固定源重建中英文三档样本并校验全部六份 WAV 和累积 reference，16 和 64 分钟的音频摘要及累计正文保持一致。下方 12 月 17 日的耗时估算和并发配置只适用于当时的矩阵。
 
 ## 12 月 17 日交接状态
 
@@ -43,5 +47,5 @@ Nano 自动语言模式能转写中文 40 秒和英文 10 秒，但当前输出�
 ## 基线完成后的开发顺序
 
 - 旧基线完成后，使用同一套本地推理实现接入 [Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)（可用 GPU 优先）与 [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)（仅 CPU）。先验证原生语言检测、长音频切片、时间戳和静音处理。检查 8 GB 显存下的批量上限，避免重复切片。选定后失败不静默换模型。
-- 同口径跑新模型 16 项，按设备与旧模型比较。仅在有实测收益或恢复、资源限制等具体需求时保留自建调度、VAD 和切片。删除旧接入前处理音频解码和 VAD 对 faster-whisper 的依赖。最终推理行为若变化，复测受影响组合。
+- 用相同的六份音频和两种模式跑新模型 24 项，按设备与旧模型比较。仅在有实测收益或恢复、资源限制等具体需求时保留自建调度、VAD 和切片。删除旧接入前处理音频解码和 VAD 对 faster-whisper 的依赖。最终推理行为若变化，复测受影响组合。
 - 验收覆盖 [结果身份、缓存与公共合同](../../references/ARCHITECTURE.md)、无语音退出、时间戳及下游读取。同步安装流程、CLI 和相关文档，运行完整测试、静态与文档检查。完成后归档交接记录。
