@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-SAMPLE_RATE = 16000
+SAMPLE_RATE = 16_000
 
 
 def decode_audio(path: Path) -> np.ndarray:
@@ -12,7 +12,7 @@ def decode_audio(path: Path) -> np.ndarray:
 
     resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
     pcm = bytearray()
-    with av.open(str(path), metadata_errors="ignore") as container:
+    with av.open(path) as container:
         if not container.streams.audio:
             raise ValueError("Input contains no audio stream.")
         for frame in container.decode(audio=0):

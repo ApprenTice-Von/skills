@@ -4,7 +4,7 @@
 
 ## 使用边界
 
-整段音频交给所选模型处理，默认采用模型返回的语言。混合语言或已知目标语言时可用 `--language` 指定。
+默认优先使用 Cohere Transcribe 2（CUDA），其次使用 Nano（CPU）。自动模式输出语言码 `und`，表示语言未确定。需要简体中文时请指定 `--language zh`。
 
 - 输入音频必须已存在于本地；本 Skill 不下载媒体，也不修改其他 Skill 的结果。
 - 公共结果由 `manifest.json` 和 `transcript.json` 组成，可一起复制或移动，无需携带日志、workspace 或原音频。`manifest.json` 是唯一公开入口，只读且必须通过 `audio_transcribe_contract.load_result()` 验证后读取。
@@ -13,7 +13,7 @@
 
 ## 安装与运行数据
 
-使用 Windows、Python 3.12、`uv` 和 Git。合同包通过 GitHub 固定 tag 安装，首次安装需要访问 GitHub，各 Skill 可独立安装，不依赖相邻目录关系。通用依赖源按官方 PyPI、清华、阿里的顺序配置（`first-index` 策略）；CPU 与 Qwen3-ASR 环境的安装和切换见 [Setup 与依赖](references/ERROR-HANDLING.md#setup-与依赖)。
+使用 Windows、Python 3.12、`uv` 和 Git。合同包通过 GitHub 固定 tag 安装，首次安装需要访问 GitHub，各 Skill 可独立安装，不依赖相邻目录关系。通用依赖源按官方 PyPI、清华、阿里的顺序配置（`first-index` 策略）；CPU 与 CUDA 环境的安装和切换见 [Setup 与依赖](references/ERROR-HANDLING.md#setup-与依赖)。
 
 运行日志、报告、缓存和结果可保存在指定的可写数据目录，默认使用 Skill 根目录。切换位置不会自动迁移历史任务或模型；配置方法见 [SKILL.md](SKILL.md)，写入错误与恢复影响见[错误处理](references/ERROR-HANDLING.md#运行目录与写入失败)。
 

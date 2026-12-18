@@ -21,8 +21,8 @@ def test_dependency_profiles_and_sources_are_explicit_and_mutually_exclusive() -
 
     for dependency in ("torch", "torchaudio"):
         assert dependency not in project["dependencies"]
-        assert dependency in extras["cpu"]
-        assert dependency in extras["qwen3-asr"]
+        assert any(dep.startswith(dependency + "==") for dep in extras["cpu"])
+        assert any(dep.startswith(dependency + "==") for dep in extras["cuda"])
 
     uv = config["tool"]["uv"]
     assert uv["sources"]["audio-transcribe-contract"] == {
@@ -32,10 +32,10 @@ def test_dependency_profiles_and_sources_are_explicit_and_mutually_exclusive() -
     }
     assert uv["sources"]["torch"] == [
         {"index": "pytorch-cpu", "extra": "cpu"},
-        {"index": "pytorch-cu126", "extra": "qwen3-asr"},
+        {"index": "pytorch-cu126", "extra": "cuda"},
     ]
     assert uv["sources"]["torchaudio"] == uv["sources"]["torch"]
-    assert uv["conflicts"] == [[{"extra": "cpu"}, {"extra": "qwen3-asr"}]]
+    assert uv["conflicts"] == [[{"extra": "cpu"}, {"extra": "cuda"}]]
     indexes = {entry["name"]: entry for entry in uv["index"]}
     assert indexes["pytorch-cpu"]["explicit"] is True
     assert indexes["pytorch-cpu"]["url"] == "https://download.pytorch.org/whl/cpu"
@@ -74,7 +74,7 @@ def test_default_setup_requires_cpu_pytorch_build(cuda_build, raises) -> None:
         ("12.6", False, "available CUDA GPU"),
     ],
 )
-def test_qwen_environment_rejects_unready_cuda_before_model_download(
+def test_cohere_environment_rejects_unready_cuda_before_model_download(
     cuda_build, cuda_available, error
 ) -> None:
     events: list[str] = []
@@ -92,12 +92,12 @@ def test_qwen_environment_rejects_unready_cuda_before_model_download(
             return type("Result", (), {"output": ""})()
 
     with pytest.raises(SetupError, match=error):
-        install_model.verify_qwen3_asr_environment(Path("python.exe"), Logger())
+        install_model.verify_cuda_environment(Path("python.exe"), Logger())
 
-    assert events == ["Verify Qwen3-ASR imports", "Verify Qwen3-ASR CUDA environment"]
+    assert events == ["Verify Cohere imports", "Verify Cohere CUDA environment"]
 
 
-def test_qwen_environment_accepts_cuda_build_with_available_gpu() -> None:
+def test_cohere_environment_accepts_cuda_build_with_available_gpu() -> None:
     class Logger:
         def run(self, _command, description, **_kwargs):
             output = ""
@@ -111,22 +111,12 @@ def test_qwen_environment_accepts_cuda_build_with_available_gpu() -> None:
                 )
             return type("Result", (), {"output": output})()
 
-    install_model.verify_qwen3_asr_environment(Path("python.exe"), Logger())
+    install_model.verify_cuda_environment(Path("python.exe"), Logger())
 
 
-def test_setup_and_config_identity_share_pinned_revisions() -> None:
-    assert (
-        install_model.WHISPER_MODEL_REVISION
-        == (MODEL_REVISIONS["faster-whisper"]["revision"])
-    )
-    assert (
-        install_model.QWEN3_ASR_MODEL_REVISION
-        == MODEL_REVISIONS["qwen3-asr"]["revision"]
-    )
-    assert (
-        install_model.QWEN3_ASR_ALIGNER_MODEL_REVISION
-        == (MODEL_REVISIONS["qwen3-asr"]["aligner_revision"])
-    )
+def test_setup_and_config_identity_share_pinned_revisions():
+    assert install_model.MODEL_REVISIONS is MODEL_REVISIONS
+    assert set(MODEL_REVISIONS) == {"cohere", "cohere-nano"}
 
 
 def test_existing_weights_are_reused_only_with_matching_revision_marker(
@@ -301,13 +291,13 @@ def test_single_safetensors_model_does_not_require_shard_index(
     assert model_has_weights(model_dir, ("model*.safetensors",))
 
 
-def test_qwen_import_failure_preserves_cause_without_claiming_missing_packages():
+def test_cohere_import_failure_preserves_cause_without_claiming_missing_packages():
     class Logger:
         def run(self, *_args, **_kwargs):
             raise SetupError("ImportError: lazy import conflict")
 
     with pytest.raises(SetupError, match="import verification failed") as captured:
-        install_model.verify_qwen3_asr_environment(Path("python.exe"), Logger())
+        install_model.verify_cuda_environment(Path("python.exe"), Logger())
     assert "lazy import conflict" in str(captured.value)
     assert "dependencies are missing" not in str(captured.value)
     assert isinstance(captured.value.__cause__, SetupError)

@@ -42,7 +42,7 @@ from benchmark.report import (
     validate_results,
     write_report,
 )
-from benchmark.worker import WorkerSession, fresh_worker_directory
+from benchmark.worker import WorkerSession
 from scripts.io_utils import read_json
 from scripts.model_identity import MODEL_REVISIONS
 
@@ -316,22 +316,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 reference = references[(run["language"], run["minutes"])]
                 sample = DATA_DIR / f"{run['language']}-{run['minutes']}min.wav"
-                warmup = session.ensure_warmup(
-                    run,
-                    sample,
-                    fresh_worker_directory(
-                        f"warmup-{provider}-{len(report['warmups']) + 1}"
-                    ),
-                )
+                warmup = session.ensure_warmup(run, sample)
                 if not warmup.pop("already_prepared", False):
                     report["warmups"].append(warmup)
                     write_report(report_path, report)
                 if warmup.get("status") == "succeeded":
-                    result = session.run(
-                        run,
-                        sample,
-                        fresh_worker_directory(f"{identifier}-attempt-{attempt}"),
-                    )
+                    result = session.run(run, sample)
                 else:
                     result = {
                         **run,

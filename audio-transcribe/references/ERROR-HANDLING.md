@@ -31,38 +31,32 @@
 
 - 使用 Python 3.12 和 `uv`，先运行只读检查器。已有环境配置授权时，对适用依赖失败执行一次对应 setup 并复查；模型缺失或安装校验失败时只安装所需模型并复查，不重复同步环境。复查仍失败则报告并停止自动修复。不得据此删除或替换现有 `.venv`。
 - 合同包 0.4.1 从 GitHub tag `audio-transcribe-contract-v0.4.1` 的 `audio-transcribe/packages/audio-transcribe-contract` 子目录安装，锁文件固定解析到的提交。拉取失败时检查 Git、GitHub 网络访问和 setup 日志，不改回本地路径或复制合同实现。
-- 从此 Skill 目录运行 `.\scripts\setup\setup_windows.bat --environment cpu|qwen3-asr`。默认 `cpu` 同步 CPU extra（CPU PyTorch wheel）并验证 `torch.version.cuda is None`；`qwen3-asr` 同步同名互斥 extra（CUDA 12.6 wheel），复用模型安装器的连续导入与 CUDA 检查，不下载模型。Python bootstrap 接受相同 `--environment`。`cpu` 与 `qwen3-asr` extra 互斥，切换或开发同步时只指定目标 extra，禁止同时启用或使用 `--all-extras`。
-- 必需依赖缺失、已安装包不一致或所请求 Qwen 使用 CPU build，适用对应环境同步；可选模块误触发或其他导入兼容异常保留原始原因，不盲目重装。CUDA build 已正确但 GPU runtime 不可用时诊断 GPU/driver，不进入依赖重装。项目文件缺失、Python 版本错误、子进程启动失败、权限或日志/报告写入失败分别诊断，不作为缺包处理。
+- 从此 Skill 目录运行 `.\scripts\setup\setup_windows.bat --environment cpu|cuda`。默认 `cpu` 同步 CPU extra（CPU PyTorch wheel）并验证 `torch.version.cuda is None`；`cuda` 同步同名互斥 extra（CUDA 12.6 wheel），复用模型安装器的连续导入与 CUDA 检查，不下载模型。Python bootstrap 接受相同 `--environment`。`cpu` 与 `cuda` extra 互斥，切换或开发同步时只指定目标 extra，禁止同时启用或使用 `--all-extras`。
+- 必需依赖缺失、已安装包不一致或所请求完整版 使用 CPU build，适用对应环境同步；可选模块误触发或其他导入兼容异常保留原始原因，不盲目重装。CUDA build 已正确但 GPU runtime 不可用时诊断 GPU/driver，不进入依赖重装。项目文件缺失、Python 版本错误、子进程启动失败、权限或日志/报告写入失败分别诊断，不作为缺包处理。
 - 依赖安装完成后，使用 `uv run --no-sync python` 运行转写命令和 setup 子命令。
 - 依赖同步失败时，检查 setup 日志、`pyproject.toml` 和 `uv.lock`，停止本轮自动修复，不重复 setup。
 - 项目 setup 提供打包的 ffmpeg 支持。打包依赖缺失时按上述一次修复策略处理；路径或执行权限失败诊断真实原因，不得依赖无关的系统安装。
 
 ### 连续导入兼容
 
-各模块独立检查通过但 `provider:qwen3-asr:combined-imports` 失败时，Qwen 仍未 ready；依据组合检查的原始异常和日志诊断，不忽略该失败。
+各模块独立检查通过但 `cohere:imports` 失败时，两个模型均未就绪；依据组合检查的原始异常和日志诊断，不忽略该失败。
 
 必需依赖缺失、可选模块误触发或兼容异常分别诊断；不能把任意 ImportError 或子进程启动失败归为缺包，也不得把安装可选 `k2` 当作通用修复。CUDA build 与 GPU runtime 由独立 PyTorch 检查项区分，驱动或 GPU 问题不会由安装可选模块解决。
 
 ## 模型安装
 
-转写前至少安装一个本地转写模型：
+CPU 环境使用 Nano。CUDA 环境可同时安装两个模型。按需运行对应命令。
 
 ```powershell
-uv run --no-sync python -m scripts.setup.install_model --model faster-whisper
+uv run --no-sync python -m scripts.setup.install_model --model cohere-nano
+uv run --no-sync python -m scripts.setup.install_model --model cohere
 ```
 
-对于 Qwen3-ASR，先安装可选依赖，并确保 CUDA 可用：
-
-```powershell
-uv sync --python 3.12 --no-dev --extra qwen3-asr
-uv run --no-sync python -m scripts.setup.install_model --model qwen3-asr
-```
-
-Qwen 模型安装会在下载 ASR 模型或 aligner 前验证 `torch.version.cuda` 非空且 `torch.cuda.is_available()` 为 true。若 `pytorch:build` 显示 CPU build，重新同步 `qwen3-asr` extra；若已经是 CUDA build 但 `provider:qwen3-asr:cuda` 仍为 warning，先修复 NVIDIA driver、GPU 可见性或 runtime，不得开始模型下载。切回默认 CPU 环境时重新运行 `.\scripts\setup\setup_windows.bat`。
+完整版要求 BF16 可用的 CUDA 设备。`provider:cohere:cuda` 提示异常时，先区分 CPU build、驱动和设备能力。Transformers 暂时固定在修复中文对齐的上游提交，运行时检查安装来源，正式版切换见[迁移记录](../docs/active/cohere-transcribe-2.md)。
 
 安装校验检查 `.model_identity.json` 是否与固定模型身份匹配，以及必需文件、权重和分片是否完整；模型加载仍负责识别文件内容是否可用。
 
-marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略安装所请求的模型，安装器跳过已有效的模型；不为模型问题重复 setup。禁止推测 revision 或手工补写 marker。显式 Provider 未 ready 时停止转写，但已有环境配置授权可执行适用修复与复查；解析完成后的加载或推理失败不切换 Provider。自动选择排除不合格候选。模型加载前复核；完整 cache 不能绕过请求身份前的模型检查。Whisper 自定义路径同样必须匹配固定身份；Qwen 的 ASR 与 aligner 独立校验。
+marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略安装所请求的模型，安装器跳过已有效的模型；不为模型问题重复 setup。禁止推测 revision 或手工补写 marker。显式 Provider 未 ready 时停止转写，但已有环境配置授权可执行适用修复与复查；解析完成后的加载或推理失败不切换 Provider。自动选择排除不合格候选。模型加载前复核；完整 cache 不能绕过请求身份前的模型检查。
 
 这只证明目录具有匹配安装记录及基本文件结构，不证明安装后每个模型字节未变。项目不计算全量/抽样权重摘要，不以 mtime 或文件大小指纹冒充内容身份。运行期间不得替换模型目录。consumer loader 只验证 bundle，不访问模型。
 
@@ -71,28 +65,23 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 - 如果输入路径不存在或不是文件，停止执行并要求提供有效的本地音频路径。
 - 不得用下载的副本或其他媒体来源替代缺失的本地文件。
 - 如果解码未返回 sample，停止执行。解码后的空音频不得发布完整 manifest。
-- 如果解码失败，检查 faster-whisper 音频解码依赖和打包的 ffmpeg 是否可用。
+- 如果解码失败，检查 PyAV 及输入音轨。
 - Audio identity 基于文件字节。不得仅根据文件名、标题或目录就假定两个路径是同一输入。
 
 ## Provider 选择
 
-- 受支持的公共 Provider 为 `faster-whisper` 和 `qwen3-asr`。
-- 如果 `--provider` 指定了不受支持的 Provider，停止执行。
-- 自动选择优先使用就绪且支持指定语言的 Qwen，其次使用 Whisper。指定 Qwen 和不支持的语言时停止。
-- 省略语言时由模型自行识别。Qwen 返回多种语言时采用首个代码。若模型未返回可用的语言代码，请明确指定 `--language` 或选择支持该语言的模型。
+- 优先选择就绪的 `cohere`，其次选择 `cohere-nano`。显式指定的模型不可用时停止。
+- 支持的语言代码见 `scripts.transcribe --help`。自动模式不返回语种标签，不能将 `und` 用作显式输入。
 - 如果没有 Provider ready，停止转写；已有环境配置授权时按环境策略修复并复查，仍未 ready 则报告失败。
 - Provider 一旦解析完成，发生加载、推理、alignment 或 artifact 失败后，不得静默切换 Provider。
 
 ## Execution Policy
 
-- faster-whisper 以单 worker 处理整段音频，关闭内置 VAD。`--cpu-threads` 为正整数，默认和上限均为逻辑核数的 75% 向下取整，最少为 1。
-- Qwen3-ASR 按 CUDA policy 运行，并要求 CUDA 可用，同时存在本地 ASR 和 forced-aligner 模型 artifact。
-- Execution policy value 是 `config_digest` 的组成部分。不得编辑 manifest，伪装失败运行使用了不同的 policy。
+- 完整版使用 CUDA BF16，每批最多 8 片。Nano 使用 CPU FP32，每批最多 4 片。`--cpu-threads` 为正整数，默认取逻辑核数与 24 中的较小值。执行参数参与结果身份。
 
 ## 模型加载与推理
 
-- 如果 faster-whisper 未安装或其本地 `model.bin` 缺失，安装或修复 faster-whisper 后再重试。
-- 如果缺少 Qwen3-ASR 依赖、CUDA、ASR weight 或 forced-aligner weight，安装或修复 Qwen3-ASR 后再重试。
+- 模型文件不完整时重新安装相应模型。显存不足时关闭占用显存的应用，或在用户授权后改用 Nano。
 - 如果 Provider 返回意外的结果 shape，先核对固定依赖版本并保留错误日志；需要修改 adapter 或公共合同的开发任务，参见[开发实现约束](DEVELOPMENT.md)。
 
 ## Alignment 与空结果

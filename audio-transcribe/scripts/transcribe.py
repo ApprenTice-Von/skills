@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import os
 import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-import numpy as np
 from audio_transcribe_contract import ResultValidationError
 
 from scripts.artifacts import (
@@ -27,14 +26,12 @@ from scripts.asr.alignment import (
     accept_provider_transcript,
     log_cleanup_report,
 )
-from scripts.asr.chunking.types import SAMPLE_RATE
+from scripts.asr.cohere import COMMIT, MODELS, CohereRuntime, pinned_transformers
+from scripts.asr.decode import SAMPLE_RATE, decode_audio
 from scripts.asr.errors import NoSpeechDetectedError as NoSpeechDetectedError
-from scripts.asr.pipeline_types import PipelineOutcome
-from scripts.asr.prepared_model import validate_prepared_model
-from scripts.asr.providers.qwen3_asr import Qwen3AsrProvider
 from scripts.input_cache import audio_preparation_identity, load_input, save_input
 from scripts.io_utils import canonical_sha256, sha256_file
-from scripts.model_identity import validate_model
+from scripts.model_identity import MODEL_REVISIONS, MODELS_DIR, validate_model
 from scripts.process_logging import (
     LoggingSession,
     create_timestamped_log_path,
@@ -45,10 +42,23 @@ from scripts.process_logging import (
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 from scripts.text_normalization import TEXT_NORMALIZATION_POLICY
 
-SKILL_ROOT = Path(__file__).resolve().parents[1]
-MODELS_DIR = SKILL_ROOT / "models"
-SUPPORTED_PROVIDERS = ("faster-whisper", "qwen3-asr")
-QWEN3_ASR_LANGUAGES = Qwen3AsrProvider.supported_languages
+SUPPORTED_PROVIDERS = tuple(MODELS)
+LANGUAGES = (
+    "ar",
+    "de",
+    "el",
+    "en",
+    "es",
+    "fr",
+    "it",
+    "ja",
+    "ko",
+    "nl",
+    "pl",
+    "pt",
+    "vi",
+    "zh",
+)
 EXIT_CODE_NO_SPEECH = 2
 logger = get_logger(__name__)
 
@@ -62,46 +72,24 @@ class Engine(Protocol):
 @dataclass(frozen=True)
 class TranscribeOutcome:
     manifest_path: Path
-    pipeline_outcome: PipelineOutcome | None
 
 
-def _decode_audio(path: Path) -> Any:
-    try:
-        from faster_whisper.audio import decode_audio
-    except ImportError as exc:
-        raise RuntimeError(
-            "faster-whisper is required to decode local audio. Run setup first."
-        ) from exc
-    return decode_audio(str(path), sampling_rate=SAMPLE_RATE)
+def select_provider(requested: str | None) -> str:
+    if requested is not None and requested not in SUPPORTED_PROVIDERS:
+        raise ValueError(f"Unsupported transcription provider: {requested}")
+    for name in [requested] if requested else SUPPORTED_PROVIDERS:
+        try:
+            validate_model(name, MODELS_DIR / MODEL_REVISIONS[name]["logical_id"])
+            if name == "cohere":
+                import torch
 
-
-def _qwen3_asr_ready() -> bool:
-    if (
-        importlib.util.find_spec("qwen_asr") is None
-        or importlib.util.find_spec("torch") is None
-    ):
-        return False
-    try:
-        validate_model(
-            "qwen3-asr",
-            MODELS_DIR / "qwen3-asr-0.6b",
-            MODELS_DIR / "qwen3-forcedaligner-0.6b",
-        )
-    except RuntimeError:
-        return False
-    import torch
-
-    return bool(torch.cuda.is_available())
-
-
-def _whisper_ready() -> bool:
-    if importlib.util.find_spec("faster_whisper") is None:
-        return False
-    try:
-        validate_model("faster-whisper", MODELS_DIR / "faster-whisper-small")
-    except RuntimeError:
-        return False
-    return True
+                if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+                    raise RuntimeError("Cohere requires a BF16-capable CUDA device.")
+            return name
+        except RuntimeError:
+            if requested:
+                raise
+    raise RuntimeError("No Cohere model is ready. Run scripts/check_dependencies.bat.")
 
 
 def run_transcribe(
@@ -109,14 +97,11 @@ def run_transcribe(
     *,
     language: str | None = None,
     provider: str | None = None,
-    beam_size: int = 5,
-    compute_type: str = "float32",
     cpu_threads: int | None = None,
     results_dir: Path | None = None,
     log_path: Path | None = None,
-    decoder: Callable[[Path], Any] = _decode_audio,
+    decoder: Callable[[Path], Any] = decode_audio,
     engine: Engine | None = None,
-    prepared_model: Any | None = None,
 ) -> TranscribeOutcome:
     results_dir = (results_dir or RuntimePaths.resolve().results_dir).resolve()
     audio_path = audio_path.resolve()
@@ -127,123 +112,67 @@ def run_transcribe(
     # require loading the whole source file into a second memory buffer.
     audio_id = sha256_file(audio_path)
     size = audio_path.stat().st_size
-    from scripts.asr.chunking import ChunkLayout
-    from scripts.config import QWEN3_ASR_MAX_INFERENCE_BATCH_SIZE
-
     if language is not None:
         language = language.strip().lower()
-        if not language.isascii() or not language.isalpha() or language == "auto":
-            raise ValueError("Specify a language code or omit --language.")
-    if provider is None:
-        if (language is None or language in QWEN3_ASR_LANGUAGES) and _qwen3_asr_ready():
-            provider = "qwen3-asr"
-        elif _whisper_ready():
-            provider = "faster-whisper"
-        else:
-            raise RuntimeError("No transcription Provider is ready.")
-    if provider not in SUPPORTED_PROVIDERS:
-        raise ValueError(f"Unsupported transcription provider: {provider}")
-    resolved_language = language or "auto"
-    from scripts.asr.providers import WhisperProvider
-    from scripts.runtime_options import TranscribeOptions
-
-    if provider == "faster-whisper":
-        options = TranscribeOptions(
-            language=resolved_language,
-            compute_type=compute_type,
-            beam_size=beam_size,
-            cpu_threads=cpu_threads,
-        )
-        provider_strategy = WhisperProvider(options)
-        budget = max(1, (os.cpu_count() or 1) * 3 // 4)
-        if cpu_threads is not None and not 1 <= cpu_threads <= budget:
-            raise ValueError(f"cpu_threads must be between 1 and {budget}")
-        execution: dict[str, Any] = {
-            "policy": "whisper-cpu",
-            "num_workers": 1,
-            "cpu_threads": cpu_threads or budget,
-        }
-    else:
-        provider_strategy = Qwen3AsrProvider(resolved_language)
-        execution = {
-            "policy": "qwen3-asr-cuda",
-            "batch_size": QWEN3_ASR_MAX_INFERENCE_BATCH_SIZE,
-        }
+        if language not in LANGUAGES:
+            raise ValueError("Unsupported language. Choose " + ", ".join(LANGUAGES))
+    provider = select_provider(provider)
+    resolved_language = language or "und"
+    if not pinned_transformers():
+        raise RuntimeError("Transformers revision mismatch. Run setup.")
+    if cpu_threads is not None and (type(cpu_threads) is not int or cpu_threads < 1):
+        raise ValueError("cpu_threads must be a positive integer.")
+    gpu = provider == "cohere"
+    model = MODEL_REVISIONS[provider]
+    execution = {
+        "device": "cuda" if gpu else "cpu",
+        "dtype": "bfloat16" if gpu else "float32",
+        "batch_size": 8 if gpu else 4,
+        "cpu_threads": cpu_threads or min(24, os.cpu_count() or 1),
+        "seed": 0,
+    }
+    preparation = audio_preparation_identity()
     canonical_request: dict[str, Any] = {
         "provider": provider,
         "language": resolved_language,
         "provider_identity": {
-            **provider_strategy.request_identity(),
-            "audio_preparation": audio_preparation_identity(),
+            "model": model,
+            "language": language or "auto",
+            "transformers_commit": COMMIT,
+            "dependencies": {
+                name: version(name)
+                for name in (
+                    "torch",
+                    "torchaudio",
+                    "tokenizers",
+                    "transformers",
+                    "OpenCC",
+                )
+            },
+            "audio_preparation": preparation,
         },
         "execution_policy": execution,
-        "vad_parameters": {"vad_filter": False} if provider == "faster-whisper" else {},
-        "planning_parameters": {"mode": "provider-native"},
+        "vad_parameters": {},
+        "planning_parameters": {
+            "mode": "native-energy",
+            "offset": "samples",
+            "join": "processor-script",
+        },
         "text_normalization": TEXT_NORMALIZATION_POLICY,
         "alignment_policy": dict(ALIGNMENT_POLICY),
     }
-    if prepared_model is not None:
-        validate_prepared_model(
-            prepared_model, canonical_request["provider_identity"], execution
-        )
-    input_identity = {
-        "audio_id": audio_id,
-        "size": size,
-        "decoder": audio_preparation_identity(),
-    }
+    input_identity = {"audio_id": audio_id, "size": size, "decoder": preparation}
     input_path = results_dir / audio_id / "input.json"
-    if language is None:
-        automatic_request = canonical_sha256(canonical_request)
-        input_identity["automatic_request"] = automatic_request
-        input_path = input_path.with_name(f"input-{automatic_request}.json")
-    cacheable = decoder is _decode_audio
-    cached = load_input(input_path, input_identity) if cacheable else None
+    cacheable = decoder is decode_audio
+    sample_count = load_input(input_path, input_identity) if cacheable else None
     samples = None
-    candidate = None
-
-    def infer(data: Any) -> tuple[AlignedTranscript, str]:
-        if engine is not None:
-            return engine(data, canonical_request, execution), resolved_language
-        model = (
-            prepared_model
-            if prepared_model is not None
-            else provider_strategy.prepare(execution)
-        )
-        validate_prepared_model(
-            model, canonical_request["provider_identity"], execution
-        )
-        chunk = provider_strategy.transcribe_one(
-            model,
-            np.asarray(data, dtype=np.float32),
-            ChunkLayout(0, 0, len(data), "source", len(data)),
-        )
-        if not chunk.text.strip():
-            raise NoSpeechDetectedError(
-                "No recognizable speech remained after transcription."
-            )
-        reported = language or chunk.provider_metadata.get("language")
-        if not isinstance(reported, str) or not reported.isalpha():
-            raise ValueError("Provider returned no usable language code.")
-        return chunk.alignment, reported.lower()
-
-    if cached is None:
+    if sample_count is None:
         samples = decoder(audio_path)
         sample_count = len(samples)
         if not sample_count:
             raise ValueError("Decoded audio is empty.")
-        if language is None:
-            candidate, resolved_language = infer(samples)
         if cacheable:
-            save_input(
-                input_path,
-                input_identity,
-                sample_count,
-                resolved_language if language is None else None,
-            )
-    else:
-        sample_count, reported = cached
-        resolved_language = language or reported or resolved_language
-    canonical_request["language"] = resolved_language
+            save_input(input_path, input_identity, sample_count)
     config_digest = canonical_sha256(canonical_request)
     request = {"config_digest": config_digest, **canonical_request}
     result_dir = (
@@ -268,7 +197,7 @@ def run_transcribe(
             except ResultValidationError:
                 pass
             else:
-                return TranscribeOutcome(manifest_path.resolve(), None)
+                return TranscribeOutcome(manifest_path.resolve())
 
         current_session = LoggingSession.current()
         session_context = (
@@ -302,22 +231,22 @@ def run_transcribe(
                     logger.warning(
                         "Workspace result invalid: rebuilding from pipeline state."
                     )
-            pipeline_outcome: PipelineOutcome | None = None
             if workspace_result is None:
-                if candidate is None:
-                    if samples is None:
-                        samples = decoder(audio_path)
-                        if len(samples) != sample_count:
-                            input_path.unlink(missing_ok=True)
-                            raise ValueError(
-                                "Decoded audio changed; input cache invalidated. Retry transcription."
-                            )
-                    candidate, reported = infer(samples)
-                    if reported != resolved_language:
+                if samples is None:
+                    samples = decoder(audio_path)
+                    if len(samples) != sample_count:
                         input_path.unlink(missing_ok=True)
                         raise ValueError(
-                            "Provider language changed; input cache invalidated. Retry transcription."
+                            "Decoded audio changed; input cache invalidated. Retry transcription."
                         )
+                if engine is None:
+                    path = MODELS_DIR / model["logical_id"]
+                    validate_model(provider, path)
+                    candidate = CohereRuntime(path, execution, language).transcribe(
+                        samples
+                    )
+                else:
+                    candidate = engine(samples, canonical_request, execution)
                 result, report = accept_provider_transcript(
                     candidate,
                     duration=audio["duration"],
@@ -348,16 +277,14 @@ def run_transcribe(
                 existing_bundle_checked=True,
                 workspace_result=workspace_result,
             ).resolve()
-            return TranscribeOutcome(manifest, pipeline_outcome)
+            return TranscribeOutcome(manifest)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Transcribe a local audio file.")
     parser.add_argument("audio_path", type=Path)
-    parser.add_argument("--language")
+    parser.add_argument("--language", choices=LANGUAGES, type=str.lower)
     parser.add_argument("--provider", choices=SUPPORTED_PROVIDERS)
-    parser.add_argument("--beam-size", type=int, default=5)
-    parser.add_argument("--compute-type", default="float32")
     parser.add_argument("--cpu-threads", type=int)
     add_data_dir_argument(parser)
     parser.add_argument("--results-dir", type=Path)
@@ -388,8 +315,6 @@ def main(argv: list[str] | None = None) -> int:
                 args.audio_path,
                 language=args.language,
                 provider=args.provider,
-                beam_size=args.beam_size,
-                compute_type=args.compute_type,
                 cpu_threads=args.cpu_threads,
                 results_dir=(args.results_dir or paths.results_dir).resolve(),
                 log_path=startup_path,

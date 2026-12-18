@@ -5,9 +5,9 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import Iterable, Literal
 
-from scripts.asr.chunking.optimizer import optimize_chunk_boundaries
-from scripts.asr.chunking.timeline import normalize_speech_intervals
-from scripts.asr.chunking.types import (
+from benchmark.chunking.optimizer import optimize_chunk_boundaries
+from benchmark.chunking.timeline import normalize_speech_intervals
+from benchmark.chunking.types import (
     BOUNDARY_AUDIO_END,
     BOUNDARY_HARD,
     BOUNDARY_SILENCE,

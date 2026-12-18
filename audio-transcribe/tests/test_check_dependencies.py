@@ -7,7 +7,7 @@ import pytest
 from scripts import check_dependencies
 from scripts.dependency_policy import (
     BASE_IMPORTS,
-    QWEN3_ASR_IMPORTS,
+    COHERE_IMPORTS,
     TORCH_IMPORTS,
 )
 
@@ -28,10 +28,10 @@ def test_model_check_requires_revision_marker_and_required_files(
     assert result["status"] == "pass"
 
 
-def test_qwen_import_check_runs_in_a_clean_process() -> None:
-    if importlib.util.find_spec("qwen_asr") is None:
-        pytest.skip("qwen3-asr optional dependencies are not installed")
-    imported, actual, error = check_dependencies.check_module_import("qwen_asr")
+def test_cohere_import_check_runs_in_a_clean_process() -> None:
+    if importlib.util.find_spec("transformers") is None:
+        pytest.skip("cohere optional dependencies are not installed")
+    imported, actual, error = check_dependencies.check_module_import("transformers")
     assert imported is True
     assert actual
     assert error == ""
@@ -106,8 +106,8 @@ def test_report_has_provider_statuses_and_stable_shape(
 
     report = check_dependencies.run_check(tmp_path)
     assert report["providers"] == {
-        "faster-whisper": {"status": "ready"},
-        "qwen3-asr": {"status": "ready"},
+        "cohere-nano": {"status": "ready"},
+        "cohere": {"status": "ready"},
     }
     assert report["overall_status"] == ("ready" if report["windows"] else "not_ready")
     assert all(
@@ -116,7 +116,7 @@ def test_report_has_provider_statuses_and_stable_shape(
     )
     assert "opencc" in BASE_IMPORTS
     assert set(TORCH_IMPORTS) == {"torch", "torchaudio"}
-    assert "qwen_asr" in QWEN3_ASR_IMPORTS
+    assert "transformers" in COHERE_IMPORTS
     checked_imports = {
         item["id"].removeprefix("import:")
         for item in report["checks"]
@@ -134,7 +134,7 @@ def test_report_has_provider_statuses_and_stable_shape(
         (False, None, False, "probe failure"),
     ],
 )
-def test_qwen_cuda_repair_distinguishes_build_driver_and_probe_failure(
+def test_cohere_cuda_repair_distinguishes_build_driver_and_probe_failure(
     probe_ok, cuda_build, cuda_available, repair
 ):
     checks, _, _ = check_dependencies.pytorch_checks(
@@ -162,17 +162,16 @@ def test_missing_core_import_blocks_all_providers() -> None:
     providers = check_dependencies.provider_readiness(
         import_status,
         ffmpeg_ok=True,
-        whisper_model_ready=True,
-        qwen_imports=True,
+        nano_model_ready=True,
+        cohere_imports=True,
         cuda_build=True,
         cuda_available=True,
-        qwen_asr_model_ready=True,
-        qwen_aligner_ready=True,
+        cohere_model_ready=True,
     )
 
     assert providers == {
-        "faster-whisper": {"status": "not_ready"},
-        "qwen3-asr": {"status": "not_ready"},
+        "cohere-nano": {"status": "not_ready"},
+        "cohere": {"status": "not_ready"},
     }
 
 
@@ -203,7 +202,7 @@ def test_missing_core_import_blocks_all_providers() -> None:
             "warn",
             True,
             False,
-            check_dependencies.QWEN_SYNC_COMMAND,
+            check_dependencies.CUDA_SYNC_COMMAND,
         ),
         (
             True,
@@ -212,7 +211,7 @@ def test_missing_core_import_blocks_all_providers() -> None:
             "pass",
             True,
             True,
-            check_dependencies.QWEN_SYNC_COMMAND,
+            check_dependencies.CUDA_SYNC_COMMAND,
         ),
         (
             False,
@@ -240,7 +239,7 @@ def test_pytorch_checker_maps_build_and_runtime(
 
     assert [check["id"] for check in checks] == [
         "pytorch:build",
-        "provider:qwen3-asr:cuda",
+        "provider:cohere:cuda",
     ]
     assert checks[0]["status"] == build_status
     assert checks[1]["status"] == cuda_status
@@ -249,7 +248,7 @@ def test_pytorch_checker_maps_build_and_runtime(
     if expected_fix is None:
         assert "Choose one mutually exclusive profile" in checks[0]["fix"]
         assert check_dependencies.CPU_SYNC_COMMAND in checks[0]["fix"]
-        assert check_dependencies.QWEN_SYNC_COMMAND in checks[0]["fix"]
+        assert check_dependencies.CUDA_SYNC_COMMAND in checks[0]["fix"]
     else:
         assert checks[0]["fix"] == expected_fix
 
@@ -269,7 +268,7 @@ def test_pytorch_checker_maps_build_and_runtime(
                 "cuda_build": "12.6",
                 "cuda_available": True,
             },
-            check_dependencies.QWEN_SYNC_COMMAND,
+            check_dependencies.CUDA_SYNC_COMMAND,
         ),
     ],
 )
@@ -304,7 +303,7 @@ def test_dependency_sync_fix_follows_detected_build(
                 },
                 "",
             ),
-            check_dependencies.QWEN_SYNC_COMMAND,
+            check_dependencies.CUDA_SYNC_COMMAND,
         ),
         ((False, {}, "torch import failed"), None),
     ],
@@ -370,48 +369,46 @@ def test_shared_dependency_fixes_follow_pytorch_build(
     if expected_fix is None:
         assert "Choose one mutually exclusive profile" in actual_fix
         assert check_dependencies.CPU_SYNC_COMMAND in actual_fix
-        assert check_dependencies.QWEN_SYNC_COMMAND in actual_fix
+        assert check_dependencies.CUDA_SYNC_COMMAND in actual_fix
     else:
         assert actual_fix == expected_fix
 
 
-def test_provider_readiness_allows_whisper_in_cuda_environment() -> None:
+def test_provider_readiness_allows_nano_in_cuda_environment() -> None:
     imports = {module: True for module in BASE_IMPORTS + TORCH_IMPORTS}
 
     providers = check_dependencies.provider_readiness(
         imports,
         ffmpeg_ok=True,
-        whisper_model_ready=True,
-        qwen_imports=True,
+        nano_model_ready=True,
+        cohere_imports=True,
         cuda_build=True,
         cuda_available=True,
-        qwen_asr_model_ready=True,
-        qwen_aligner_ready=True,
+        cohere_model_ready=True,
     )
 
     assert providers == {
-        "faster-whisper": {"status": "ready"},
-        "qwen3-asr": {"status": "ready"},
+        "cohere-nano": {"status": "ready"},
+        "cohere": {"status": "ready"},
     }
 
 
-def test_provider_readiness_does_not_require_torch_for_whisper() -> None:
+def test_provider_readiness_requires_torch_for_nano() -> None:
     imports = {module: True for module in BASE_IMPORTS + TORCH_IMPORTS}
     imports["torch"] = False
 
     providers = check_dependencies.provider_readiness(
         imports,
         ffmpeg_ok=True,
-        whisper_model_ready=True,
-        qwen_imports=True,
+        nano_model_ready=True,
+        cohere_imports=True,
         cuda_build=False,
         cuda_available=False,
-        qwen_asr_model_ready=True,
-        qwen_aligner_ready=True,
+        cohere_model_ready=True,
     )
 
-    assert providers["faster-whisper"]["status"] == "ready"
-    assert providers["qwen3-asr"]["status"] == "not_ready"
+    assert providers["cohere-nano"]["status"] == "not_ready"
+    assert providers["cohere"]["status"] == "not_ready"
 
 
 def test_main_compresses_pass_lines_in_terminal_but_keeps_them_in_log(
@@ -424,7 +421,7 @@ def test_main_compresses_pass_lines_in_terminal_but_keeps_them_in_log(
             {"id": "uv", "status": "pass", "message": "uv is ready"},
             {"id": "torch", "status": "fail", "message": "module failed"},
         ],
-        "providers": {"faster-whisper": {"status": "not_ready"}},
+        "providers": {"cohere-nano": {"status": "not_ready"}},
         "logs": {},
     }
     monkeypatch.setattr(check_dependencies, "run_check", lambda _root: report)
@@ -437,7 +434,7 @@ def test_main_compresses_pass_lines_in_terminal_but_keeps_them_in_log(
     assert "[PASS] Dependencies OK (1 checks passed)" in output
     assert "[PASS] uv: uv is ready" not in output
     assert "[FAIL] torch: module failed" in output
-    assert "Provider faster-whisper: not_ready" in output
+    assert "Provider cohere-nano: not_ready" in output
     assert "[PASS] uv: uv is ready" in log
 
 

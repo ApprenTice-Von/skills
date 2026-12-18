@@ -5,7 +5,7 @@ from typing import Any
 
 BASE_IMPORTS = (
     "audio_transcribe_contract",
-    "faster_whisper",
+    "av",
     "ffmpeg_binaries",
     "numpy",
     "opencc",
@@ -16,14 +16,11 @@ TORCH_IMPORTS = (
     "torchaudio",
 )
 
-QWEN3_ASR_IMPORTS = (
-    "accelerate",
-    "huggingface_hub",
-    "librosa",
-    "numba",
-    "qwen_asr",
-    "soundfile",
+COHERE_IMPORTS = (
     "transformers",
+    "huggingface_hub",
+    "transformers.models.cohere_asr_v2.processing_cohere_asr_v2",
+    "transformers.models.cohere_asr_v2.modeling_cohere_asr_v2",
 )
 
 PYTORCH_PROBE = """

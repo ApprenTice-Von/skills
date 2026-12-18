@@ -12,24 +12,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from scripts.config import (
-    DEFAULT_WHISPER_MODEL_DIR,
-    QWEN3_ASR_ALIGNER_MODEL_DIR,
-    QWEN3_ASR_MODEL_DIR,
-)
+from scripts.asr.cohere import pinned_transformers
 from scripts.dependency_policy import (
     BASE_IMPORTS,
+    COHERE_IMPORTS,
     PYTORCH_PROBE,
-    QWEN3_ASR_IMPORTS,
     TORCH_IMPORTS,
     parse_pytorch_probe,
 )
 from scripts.import_compat import probe_statement
-from scripts.model_artifacts import (
-    QWEN3_ASR_WEIGHT_PATTERNS,
-    WHISPER_WEIGHT_PATTERNS,
+from scripts.model_identity import (
+    MODEL_FILES,
+    MODEL_REVISIONS,
+    MODELS_DIR,
+    validate_installation,
 )
-from scripts.model_identity import MODEL_REVISIONS, validate_installation
 from scripts.process_logging import (
     LoggingSession,
     filesystem_cli,
@@ -40,7 +37,7 @@ from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 
 SKILL_NAME = "audio-transcribe"
 CPU_SYNC_COMMAND = "uv sync --python 3.12 --no-dev --extra cpu"
-QWEN_SYNC_COMMAND = "uv sync --python 3.12 --no-dev --extra qwen3-asr"
+CUDA_SYNC_COMMAND = "uv sync --python 3.12 --no-dev --extra cuda"
 
 
 def item(
@@ -114,14 +111,14 @@ def dependency_sync_fix(probe_ok: bool, probe: dict[str, str | bool | None]) -> 
     """Select the repair command without persisting an environment profile."""
     if probe_ok:
         return (
-            QWEN_SYNC_COMMAND
+            CUDA_SYNC_COMMAND
             if probe.get("cuda_build") is not None
             else CPU_SYNC_COMMAND
         )
     return (
         "Choose one mutually exclusive profile for the target Provider: "
-        f"faster-whisper -> {CPU_SYNC_COMMAND} | "
-        f"qwen3-asr -> {QWEN_SYNC_COMMAND}"
+        f"cohere-nano -> {CPU_SYNC_COMMAND} | "
+        f"cohere -> {CUDA_SYNC_COMMAND}"
     )
 
 
@@ -147,11 +144,9 @@ def pytorch_checks(
     if not probe_ok:
         cuda_fix = "Inspect the PyTorch probe failure before choosing a repair."
     elif not cuda_build:
-        cuda_fix = QWEN_SYNC_COMMAND
+        cuda_fix = CUDA_SYNC_COMMAND
     elif not cuda_available:
-        cuda_fix = (
-            "Verify the NVIDIA driver and GPU runtime; do not reinstall dependencies."
-        )
+        cuda_fix = "Verify the NVIDIA driver, BF16 support and GPU runtime; do not reinstall dependencies."
     else:
         cuda_fix = ""
     return (
@@ -165,15 +160,15 @@ def pytorch_checks(
                 sync_fix,
             ),
             item(
-                "provider:qwen3-asr:cuda",
+                "provider:cohere:cuda",
                 "pass" if cuda_build and cuda_available else "warn",
-                "CUDA PyTorch build and available GPU runtime",
+                "CUDA PyTorch build and available BF16 GPU runtime",
                 f"build={'cuda' if cuda_build else 'cpu-or-missing'}; "
                 f"runtime={cuda_available}",
                 "CUDA build and GPU runtime are available."
                 if cuda_build and cuda_available
                 else (
-                    "Qwen3-ASR requires both a CUDA PyTorch build and an available GPU."
+                    "Cohere requires both a CUDA PyTorch build and an available GPU."
                 ),
                 cuda_fix,
             ),
@@ -205,7 +200,7 @@ def model_check(
         "Model artifacts are ready."
         if status == "pass"
         else "Model directory is incomplete or has the wrong revision marker.",
-        f"uv run --no-sync python -m scripts.setup.install_model --model {'qwen3-asr' if 'qwen3-asr' in check_id else 'faster-whisper'}",
+        f"uv run --no-sync python -m scripts.setup.install_model --model {'cohere-nano' if 'cohere-nano' in check_id else 'cohere'}",
     )
 
 
@@ -213,27 +208,28 @@ def provider_readiness(
     import_status: dict[str, bool],
     *,
     ffmpeg_ok: bool,
-    whisper_model_ready: bool,
-    qwen_imports: bool,
+    nano_model_ready: bool,
+    cohere_imports: bool,
     cuda_build: bool,
     cuda_available: bool,
-    qwen_asr_model_ready: bool,
-    qwen_aligner_ready: bool,
+    cohere_model_ready: bool,
 ) -> dict[str, dict[str, str]]:
-    base_ready = all(import_status.get(module, False) for module in BASE_IMPORTS)
-    whisper_ready = base_ready and ffmpeg_ok and whisper_model_ready
-    qwen_ready = (
-        base_ready
-        and qwen_imports
-        and cuda_build
-        and cuda_available
-        and ffmpeg_ok
-        and qwen_asr_model_ready
-        and qwen_aligner_ready
+    ready = (
+        ffmpeg_ok
+        and cohere_imports
+        and all(
+            import_status.get(module, False) for module in BASE_IMPORTS + TORCH_IMPORTS
+        )
     )
     return {
-        "faster-whisper": {"status": "ready" if whisper_ready else "not_ready"},
-        "qwen3-asr": {"status": "ready" if qwen_ready else "not_ready"},
+        "cohere-nano": {
+            "status": "ready" if ready and nano_model_ready else "not_ready"
+        },
+        "cohere": {
+            "status": "ready"
+            if ready and cuda_build and cuda_available and cohere_model_ready
+            else "not_ready"
+        },
     }
 
 
@@ -413,82 +409,35 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
                 )
             )
     checks.extend(ffmpeg_checks(sync_fix))
-    whisper = model_check(
-        "provider:faster-whisper:model",
-        DEFAULT_WHISPER_MODEL_DIR,
-        WHISPER_WEIGHT_PATTERNS,
-        {
-            "repo": MODEL_REVISIONS["faster-whisper"]["repo"],
-            "revision": MODEL_REVISIONS["faster-whisper"]["revision"],
-        },
-    )
-    checks.append(whisper)
-    qwen_asr = model_check(
-        "provider:qwen3-asr:asr-model",
-        QWEN3_ASR_MODEL_DIR,
-        QWEN3_ASR_WEIGHT_PATTERNS,
-        {
-            "repo": MODEL_REVISIONS["qwen3-asr"]["repo"],
-            "revision": MODEL_REVISIONS["qwen3-asr"]["revision"],
-        },
-    )
-    qwen_aligner = model_check(
-        "provider:qwen3-asr:forced-aligner",
-        QWEN3_ASR_ALIGNER_MODEL_DIR,
-        QWEN3_ASR_WEIGHT_PATTERNS,
-        {
-            "repo": MODEL_REVISIONS["qwen3-asr"]["aligner_repo"],
-            "revision": MODEL_REVISIONS["qwen3-asr"]["aligner_revision"],
-        },
-    )
-    checks.extend((qwen_asr, qwen_aligner))
-    qwen_optional_imports: dict[str, bool] = {}
-    for module in QWEN3_ASR_IMPORTS:
-        imported_ok, actual, stderr = check_module_import(module)
-        if imported_ok:
-            qwen_optional_imports[module] = True
-        else:
-            qwen_optional_imports[module] = False
-            checks.append(
-                item(
-                    f"import:{module}",
-                    "warn",
-                    "Qwen3-ASR optional module imports",
-                    actual or "import failed",
-                    stderr or actual,
-                    "uv sync --python 3.12 --no-dev --extra qwen3-asr",
-                )
-            )
-    combined_ok, combined_actual, combined_error = check_import_sequence(
-        TORCH_IMPORTS + QWEN3_ASR_IMPORTS
-    )
+    installed = {}
+    for name, identity in MODEL_REVISIONS.items():
+        check = model_check(
+            f"provider:{name}:model",
+            MODELS_DIR / identity["logical_id"],
+            (),
+            identity,
+            MODEL_FILES,
+        )
+        installed[name] = check["status"] == "pass"
+        checks.append(check)
+    combined_ok, actual, error = check_import_sequence(TORCH_IMPORTS + COHERE_IMPORTS)
+    if combined_ok and not pinned_transformers():
+        combined_ok = False
+        error = "Transformers revision mismatch."
     checks.append(
         item(
-            "provider:qwen3-asr:combined-imports",
-            "pass" if combined_ok else "warn",
-            "PyTorch then Qwen imports in one process",
-            combined_actual,
-            combined_error or "Combined imports succeeded.",
-            QWEN_SYNC_COMMAND,
+            "cohere:imports",
+            "pass" if combined_ok else "fail",
+            "Pinned Cohere runtime",
+            actual,
+            error or "Combined imports succeeded.",
+            sync_fix,
         )
     )
-    qwen_imports = all(qwen_optional_imports.values()) and combined_ok
     pytorch_check_items, cuda_build, cuda_available = pytorch_checks(
         pytorch_ok, pytorch, pytorch_error
     )
     checks.extend(pytorch_check_items)
-    checks.append(
-        item(
-            "provider:qwen3-asr:imports",
-            "pass" if qwen_imports else "warn",
-            "Qwen3-ASR optional imports",
-            "available" if qwen_imports else "failed",
-            "Qwen3-ASR imports are available."
-            if qwen_imports
-            else "Qwen3-ASR import verification failed; inspect individual and combined diagnostics.",
-            "uv sync --python 3.12 --no-dev --extra qwen3-asr",
-        )
-    )
     ffmpeg_ok = all(
         check["status"] == "pass"
         for check in checks
@@ -497,12 +446,11 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
     providers = provider_readiness(
         import_status,
         ffmpeg_ok=ffmpeg_ok,
-        whisper_model_ready=whisper["status"] == "pass",
-        qwen_imports=qwen_imports,
+        nano_model_ready=installed["cohere-nano"],
+        cohere_imports=combined_ok and pytorch_ok,
         cuda_build=cuda_build,
         cuda_available=cuda_available,
-        qwen_asr_model_ready=qwen_asr["status"] == "pass",
-        qwen_aligner_ready=qwen_aligner["status"] == "pass",
+        cohere_model_ready=installed["cohere"],
     )
     core_ids = {
         "platform",

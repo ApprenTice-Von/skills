@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from scripts.asr.chunking import (
+from benchmark.chunking import (
     DEFAULT_VAD_PARAMETERS,
     MAX_CHUNK_SAMPLES,
     SAMPLE_RATE,
@@ -18,7 +18,7 @@ from scripts.asr.chunking import (
     plan_chunks,
     plan_fixed_chunk_count,
 )
-from scripts.asr.chunking.optimizer import optimize_chunk_boundaries
+from benchmark.chunking.optimizer import optimize_chunk_boundaries
 
 
 def _complete_boundary_oracle(
@@ -58,16 +58,14 @@ def test_decode_normalizes_once_to_mono_float32(
 ) -> None:
     calls = []
 
-    def fake_decode(path: str, *, sampling_rate: int):
-        calls.append((path, sampling_rate))
+    def fake_decode(path):
+        calls.append(path)
         return np.arange(32, dtype=np.float64)
 
-    monkeypatch.setattr("faster_whisper.decode_audio", fake_decode)
-    audio = decode_normalized_audio(workspace_tmp_path / "input.m4a")
-
-    assert calls == [
-        (str(workspace_tmp_path / "input.m4a").replace("\\", "/"), SAMPLE_RATE)
-    ]
+    monkeypatch.setattr("scripts.asr.decode.decode_audio", fake_decode)
+    source = workspace_tmp_path / "input.m4a"
+    audio = decode_normalized_audio(source)
+    assert calls == [source]
     assert audio.samples.dtype == np.float32
     assert audio.samples.ndim == 1
     assert audio.sample_rate == SAMPLE_RATE
@@ -75,10 +73,14 @@ def test_decode_normalizes_once_to_mono_float32(
 
 
 def test_detect_speech_samples_reads_faster_whisper_timestamps(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "faster_whisper.vad.get_speech_timestamps",
-        lambda *_args, **_kwargs: [{"start": 10, "end": 20}],
+    import sys
+    from types import SimpleNamespace
+
+    vad = SimpleNamespace(
+        VadOptions=SimpleNamespace,
+        get_speech_timestamps=lambda *_args, **_kwargs: [{"start": 10, "end": 20}],
     )
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", vad)
 
     assert detect_speech_samples(
         NormalizedAudio(np.zeros(32, dtype=np.float32)), DEFAULT_VAD_PARAMETERS

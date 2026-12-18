@@ -28,7 +28,7 @@ def test_native_batch_offsets_and_silence(monkeypatch, language, word, expected)
         sys.modules, "torch", SimpleNamespace(manual_seed=lambda _: None)
     )
     model = object.__new__(CohereRuntime)
-    model.config = {"batch_size": 2}
+    model.config = {"batch_size": 2, "seed": 0}
     model.language = language
     model._compact_script = lambda _: True
     model.split = lambda _: [range(16001), range(16002), range(16000)]
@@ -48,3 +48,20 @@ def test_native_batch_offsets_and_silence(monkeypatch, language, word, expected)
     model.infer = lambda _: [dict(row, unaligned_words=[word]), row]
     with pytest.raises(AlignmentContractError):
         model.transcribe(None)
+
+
+def test_revision_guard_rejects_unrelated_source(monkeypatch):
+    import json
+
+    from scripts.asr import cohere
+
+    for url, expected in [
+        (
+            f"https://github.com/huggingface/transformers/archive/{cohere.COMMIT}.zip",
+            True,
+        ),
+        (f"https://example.org/{cohere.COMMIT}.zip", False),
+    ]:
+        package = SimpleNamespace(read_text=lambda _, url=url: json.dumps({"url": url}))
+        monkeypatch.setattr(cohere, "distribution", lambda _, package=package: package)
+        assert cohere.pinned_transformers() is expected

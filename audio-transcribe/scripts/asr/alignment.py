@@ -352,9 +352,8 @@ def accept_provider_transcript(
     duration: float,
     chunk_index: int | str,
     language: str,
-    max_end_overrun_seconds: float | None = None,
 ) -> tuple[AlignedTranscript, CleanupReport]:
-    """校验 candidate，按需触发块尾重试，再修复时间轴和字符归属。"""
+    """校验 candidate，修复时间轴和字符归属。"""
     if not _is_finite_number(duration) or duration < 0:
         raise AlignmentContractError(
             "Alignment duration must be finite and non-negative."
@@ -369,22 +368,6 @@ def accept_provider_transcript(
         chunk_index=chunk_index,
         language=language,
     )
-    if max_end_overrun_seconds is not None:
-        for index, item in enumerate(candidate.items):
-            if (
-                item.end > item.start
-                and item.end > duration + max_end_overrun_seconds + 1e-9
-            ):
-                raise _contract_error(
-                    chunk_index=chunk_index,
-                    language=language,
-                    item_index=index,
-                    expected=f"end <= {duration} + {max_end_overrun_seconds}",
-                    actual=(item.start, item.end),
-                    reason="positive-duration timestamp exceeds retry tolerance",
-                    error_type=AlignmentEndOutOfBoundsError,
-                )
-
     positive: dict[int, AlignmentItem] = {}
     zero_times: dict[int, float] = {}
     surviving: list[int] = []
@@ -542,24 +525,6 @@ def _clean_alignment(
             )
         items.append(item)
     return AlignedTranscript(cleaned_text, tuple(items))
-
-
-def offset_alignment(
-    alignment: AlignedTranscript, offset: float, *, end: float
-) -> AlignedTranscript:
-    """Translate accepted local times within the exact global sample boundary."""
-    return AlignedTranscript(
-        alignment.text,
-        tuple(
-            AlignmentItem(
-                item.text,
-                min(offset + item.start, end),
-                min(offset + item.end, end),
-                item.probability,
-            )
-            for item in alignment.items
-        ),
-    )
 
 
 def project_normalized_text(

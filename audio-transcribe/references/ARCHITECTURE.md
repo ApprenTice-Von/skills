@@ -6,7 +6,6 @@
 
 ```text
 本地音频 -> SHA-256 与 ready Provider -> 解析缓存
-  -> 自动语言缓存缺失时整段推理，取得语言和转写
   -> resolved request 与 config_digest -> 完整公共结果复用或 workspace 恢复
   -> 按需整段推理 -> alignment 接受与文字规范化 -> 句子分段
   -> 候选 bundle 验证 -> 正文发布 -> manifest 最后发布
@@ -19,9 +18,9 @@
 | 模块 | 职责 |
 | --- | --- |
 | `scripts/transcribe.py` | 音频身份、请求解析、完整结果复用及恢复编排 |
-| `scripts/input_cache.py` | 可再生的解码长度和模型返回的语言缓存 |
+| `scripts/input_cache.py` | 可再生的解码长度缓存 |
 | `scripts/asr/errors.py` | 无可识别语音的共享异常 |
-| `scripts/asr/providers/` | 第三方模型加载及返回值适配 |
+| `scripts/asr/cohere.py` | 模型加载、原生切片、生成和词级对齐 |
 | `scripts/asr/alignment.py` | alignment 接受、字符归属、时间戳修复、偏移与验证 |
 | `scripts/artifacts.py` | 候选 bundle、自验证、锁与 manifest-last 发布 |
 | `scripts/model_identity.py`、`model_artifacts.py`、`setup/` | 本地模型身份和环境安装校验 |
@@ -33,9 +32,9 @@
 - `config_digest` 是 canonical resolved request 的 SHA-256，包含实际模型 revision、执行策略、原生处理配置、alignment 和文字规范化字段，不是一次调用编号。
 - `audio_id + config_digest` 定位公共结果。正文 SHA-256 标识该次发布的完整文件字节；同身份的损坏修复可以重新发布不同正文。
 
-显式语言时，`input.json` 只缓存解码采样数。自动语言时，`input-<自动请求摘要>.json` 还保存模型返回的语言代码，摘要绑定选择的模型、解码和执行配置。模型接收空语言参数，Provider 身份记录 `auto`，公共 `request.language` 保留实际语言代码。解析缓存仅用于默认解码，不能代替公共校验。命中仍验证模型安装。
+默认 PyAV 解码为 16 kHz 单声道 PCM，`input.json` 只缓存采样数并绑定音频和解码依赖。命中仍核对模型安装和公共结果。省略语言时，Provider 身份记录 `auto`，公共语言码使用 `und`（未确定）。明确指定的代码原样参与身份。两者不复用同一转写。
 
-生产路径不执行项目 VAD、切片规划或并行调度。旧规划器和分块流水线仅供 [benchmark](../benchmark/README.md) 对照使用。
+生产调用 Cohere 的原生能量切片，逐批生成并对齐，按每片实际采样数累计全局时间偏移。显式中文、日文或自动模式中以中日文字为主的正文直接拼接，其余使用空格。对齐失败或存在未对齐词时停止发布。项目 VAD 和切片规划仅供 [benchmark](../benchmark/README.md) 对照使用。
 
 ## Alignment 与规范化
 

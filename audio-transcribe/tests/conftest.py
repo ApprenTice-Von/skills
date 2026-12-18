@@ -17,40 +17,19 @@ def installed_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     from scripts.model_identity import MODEL_REVISIONS
 
     root = tmp_path / "models"
-    for provider, identity in MODEL_REVISIONS.items():
+    for identity in MODEL_REVISIONS.values():
         directory = root / identity["logical_id"]
         directory.mkdir(parents=True)
         (directory / ".model_identity.json").write_text(
             json.dumps({key: identity[key] for key in ("repo", "revision")}),
             encoding="utf-8",
         )
-        filenames = (
-            ("model.bin",) if provider == "faster-whisper" else ("model.safetensors",)
-        )
-        for filename in filenames:
-            (directory / filename).write_bytes(b"fake model")
-        if provider == "qwen3-asr":
-            aligner = root / identity["aligner_logical_id"]
-            aligner.mkdir()
-            (aligner / ".model_identity.json").write_text(
-                json.dumps(
-                    {key: identity[f"aligner_{key}"] for key in ("repo", "revision")}
-                ),
-                encoding="utf-8",
-            )
-            (aligner / "model.safetensors").write_bytes(b"fake aligner")
+        from scripts.model_identity import MODEL_FILES
+
+        for filename in MODEL_FILES:
+            (directory / filename).parent.mkdir(exist_ok=True)
+            (directory / filename).write_bytes(b"fixture")
     monkeypatch.setattr("scripts.transcribe.MODELS_DIR", root)
-    monkeypatch.setattr(
-        "scripts.asr.providers.whisper.DEFAULT_WHISPER_MODEL_DIR",
-        root / "faster-whisper-small",
-    )
-    monkeypatch.setattr(
-        "scripts.asr.providers.qwen3_asr.QWEN3_ASR_MODEL_DIR", root / "qwen3-asr-0.6b"
-    )
-    monkeypatch.setattr(
-        "scripts.asr.providers.qwen3_asr.QWEN3_ASR_ALIGNER_MODEL_DIR",
-        root / "qwen3-forcedaligner-0.6b",
-    )
     return root
 
 

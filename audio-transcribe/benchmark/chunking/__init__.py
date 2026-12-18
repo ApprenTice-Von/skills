@@ -1,5 +1,5 @@
-from scripts.asr.chunking.audio import decode_normalized_audio, detect_speech_samples
-from scripts.asr.chunking.planner import (
+from benchmark.chunking.audio import decode_normalized_audio, detect_speech_samples
+from benchmark.chunking.planner import (
     DEFAULT_PLANNING_PARAMETERS,
     CountStrategy,
     PlanningParameters,
@@ -9,7 +9,7 @@ from scripts.asr.chunking.planner import (
     plan_fixed_chunk_count,
     validate_layouts,
 )
-from scripts.asr.chunking.types import (
+from benchmark.chunking.types import (
     BOUNDARY_AUDIO_END,
     BOUNDARY_HARD,
     BOUNDARY_SILENCE,

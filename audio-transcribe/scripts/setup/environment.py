@@ -23,9 +23,6 @@ class SetupPaths:
     uv_cache_dir: Path
     results_dir: Path
     models_dir: Path
-    whisper_model_dir: Path
-    qwen3_asr_model_dir: Path
-    qwen3_aligner_model_dir: Path
     venv_dir: Path
     venv_python: Path
 
@@ -42,9 +39,6 @@ class SetupPaths:
             uv_cache_dir=cache_dir / "uv",
             results_dir=runtime.results_dir,
             models_dir=root / "models",
-            whisper_model_dir=root / "models" / "faster-whisper-small",
-            qwen3_asr_model_dir=root / "models" / "qwen3-asr-0.6b",
-            qwen3_aligner_model_dir=root / "models" / "qwen3-forcedaligner-0.6b",
             venv_dir=venv_dir,
             venv_python=venv_dir / "Scripts" / "python.exe",
         )

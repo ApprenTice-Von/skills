@@ -294,7 +294,7 @@ def _args(
 ) -> argparse.Namespace:
     return argparse.Namespace(
         report=report,
-        provider=["faster-whisper"],
+        provider=["cohere"],
         language=[language],
         minutes=[minutes],
         mode=["project-slicing"],
@@ -314,7 +314,7 @@ def _resume_args(report: Path) -> argparse.Namespace:
 
 
 def _fake_worker(calls: list[dict[str, Any]], fail_first: bool = False):
-    def run(run: dict[str, Any], sample: Path, _directory: Path) -> dict[str, Any]:
+    def run(run: dict[str, Any], sample: Path) -> dict[str, Any]:
         calls.append({**run, "sample": sample})
         failed = (
             fail_first
@@ -355,27 +355,9 @@ def _test_environment() -> dict[str, Any]:
 
 
 def _test_model_configuration(provider: str) -> dict[str, Any]:
-    model = {"repo": "test/repo", "revision": "revision", "logical_id": "model"}
-    if provider == "faster-whisper":
-        return {
-            "model": model,
-            "device": "cpu",
-            "compute_type": "float32",
-            "cpu_threads": 1,
-            "num_workers": 1,
-        }
-    return {
-        "model": model,
-        "aligner": {
-            "repo": "test/aligner",
-            "revision": "revision",
-            "logical_id": "aligner",
-        },
-        "device": "cuda:0",
-        "dtype": "bfloat16",
-        "batch_size": 1,
-        "max_new_tokens": 1024,
-    }
+    from benchmark.cohere import Cohere
+
+    return Cohere(provider).config
 
 
 def _fake_session_factory(
@@ -393,9 +375,7 @@ def _fake_session_factory(
             self.alive = True
             self.warmed = False
 
-        def ensure_warmup(
-            self, run: dict[str, Any], sample: Path, directory: Path
-        ) -> dict[str, Any]:
+        def ensure_warmup(self, run: dict[str, Any], sample: Path) -> dict[str, Any]:
             if self.warmed:
                 return {
                     **run,
@@ -405,7 +385,7 @@ def _fake_session_factory(
                     "session_id": self.session_id,
                 }
             self.warmed = True
-            result = invoke({**run, "repetition": 0}, sample, directory)
+            result = invoke({**run, "repetition": 0}, sample)
             return {
                 **result,
                 "already_prepared": False,
@@ -413,11 +393,9 @@ def _fake_session_factory(
                 "model_configuration": _test_model_configuration(self.provider),
             }
 
-        def run(
-            self, run: dict[str, Any], sample: Path, directory: Path
-        ) -> dict[str, Any]:
+        def run(self, run: dict[str, Any], sample: Path) -> dict[str, Any]:
             return {
-                **invoke(run, sample, directory),
+                **invoke(run, sample),
                 "session_id": self.session_id,
                 "model_configuration": _test_model_configuration(self.provider),
             }
@@ -622,14 +600,14 @@ def test_worker_exit_restarts_session_and_rewarms(
                 "provider_stage_seconds": 0.5,
             }
 
-        def ensure_warmup(self, run, _sample, _directory):
+        def ensure_warmup(self, run, _sample):
             events.append(("warmup", run["repetition"], self.session_id))
             return {
                 **self._success({**run, "repetition": 0}),
                 "already_prepared": False,
             }
 
-        def run(self, run, _sample, _directory):
+        def run(self, run, _sample):
             events.append(("run", run["repetition"], self.session_id))
             if self.count == 1:
                 self.alive = False
@@ -713,7 +691,7 @@ def test_report_rejects_config_outsiders_and_missing_pair_comparison(
 
     mutations = [
         lambda report: report["runs"][0].update({"repetition": 2}),
-        lambda report: report["warmups"][0].update({"provider": "qwen3-asr"}),
+        lambda report: report["warmups"][0].update({"provider": "cohere-nano"}),
         lambda report: report["warmups"][0].pop("session_id"),
         lambda report: report["environment"]["hardware"].pop("cpu_model"),
         lambda report: report["runs"][0].update({"peak_rss_bytes": 1}),
@@ -823,7 +801,7 @@ def test_report_rejects_identity_and_invalid_comparison_shape(
             lambda report: report["warmups"][0].update(
                 {
                     "repetition": False,
-                    "run_id": "faster-whisper-en-4-project-slicing-False",
+                    "run_id": "cohere-en-4-project-slicing-False",
                 }
             ),
             "warmup identity",

@@ -4,33 +4,25 @@ version = "0.2.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "audio-transcribe-contract==0.4.1",
-    "faster-whisper==1.2.1",
+    "av>=18.0.0",
+    "huggingface-hub",
+    "transformers @ https://github.com/huggingface/transformers/archive/7e9e270f4cc745639346a7a334924d672c1866fd.zip",
+    "librosa",
+    "soundfile",
     "ffmpeg-binaries-compat",
     "numpy",
-    "OpenCC==1.4.1",
+    "OpenCC>=1.4.1",
 ]
 
 [project.optional-dependencies]
-cpu = [
-    "torch",
-    "torchaudio",
-]
-qwen3-asr = [
-    "accelerate",
-    "huggingface-hub",
-    "librosa",
-    "numba>=0.59.1",
-    "qwen-asr",
-    "soundfile",
-    "torch",
-    "torchaudio",
-    "transformers",
-]
+cpu = ["torch==2.13.0", "torchaudio==2.11.0"]
+cuda = ["torch==2.13.0", "torchaudio==2.11.0"]
 
 [dependency-groups]
+benchmark = ["faster-whisper==1.2.1"]
 dev = [
     "pyright>=1.1.411",
-    "pytest>=8.0,<9",
+    "pytest>=8.0,<10",
     "pytest-mock>=3.14,<4",
     "ruff>=0.15.22",
 ]
@@ -49,7 +41,7 @@ url = "https://mirrors.aliyun.com/pypi/simple"
 
 [tool.uv]
 index-strategy = "first-index"
-conflicts = [[{ extra = "cpu" }, { extra = "qwen3-asr" }]]
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -65,11 +57,11 @@ explicit = true
 audio-transcribe-contract = { git = "https://github.com/Apprentice-Geo/skills.git", tag = "audio-transcribe-contract-v0.4.1", subdirectory = "audio-transcribe/packages/audio-transcribe-contract" }
 torch = [
     { index = "pytorch-cpu", extra = "cpu" },
-    { index = "pytorch-cu126", extra = "qwen3-asr" },
+    { index = "pytorch-cu126", extra = "cuda" },
 ]
 torchaudio = [
     { index = "pytorch-cpu", extra = "cpu" },
-    { index = "pytorch-cu126", extra = "qwen3-asr" },
+    { index = "pytorch-cu126", extra = "cuda" },
 ]
 
 [tool.ruff]

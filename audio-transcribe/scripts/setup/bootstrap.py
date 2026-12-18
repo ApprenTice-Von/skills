@@ -26,9 +26,9 @@ def run_setup(
         verify_cpu_pytorch_build,
         verify_ffmpeg_executables,
     )
-    from scripts.setup.install_model import verify_qwen3_asr_environment
+    from scripts.setup.install_model import verify_cuda_environment
 
-    if environment not in {"cpu", "qwen3-asr"}:
+    if environment not in {"cpu", "cuda"}:
         raise SetupError(f"Unsupported setup environment: {environment}")
     root = root or Path(__file__).resolve().parents[2]
     paths = SetupPaths.from_root(root, data_dir)
@@ -58,7 +58,7 @@ def run_setup(
         if environment == "cpu":
             verify_cpu_pytorch_build(venv_python, logger, os.environ)
         else:
-            verify_qwen3_asr_environment(venv_python, logger)
+            verify_cuda_environment(venv_python, logger)
         ffmpeg, ffprobe = resolve_packaged_ffmpeg(
             venv_python,
             logger,
@@ -81,7 +81,7 @@ def run_setup(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Set up the Skill environment.")
     add_data_dir_argument(parser)
-    parser.add_argument("--environment", choices=("cpu", "qwen3-asr"), default="cpu")
+    parser.add_argument("--environment", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args(argv)
     try:
         run_setup(data_dir=args.data_dir, environment=args.environment)

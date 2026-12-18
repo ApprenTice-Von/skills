@@ -12,10 +12,9 @@ import wave
 from pathlib import Path
 from typing import Any, TextIO
 
-from benchmark import COHERE, PROVIDERS, ROOT, TMP_DIR
-from benchmark.report import configuration_key, run_id
-from scripts.asr.prepared_model import model_configuration, validate_prepared_model
-from scripts.io_utils import read_json
+from benchmark import PROVIDERS, ROOT
+from benchmark.cohere import Cohere
+from benchmark.report import run_id
 
 PROTOCOL_PREFIX = "@@benchmark-worker@@"
 WORKER_START_TIMEOUT_SECONDS = 30.0
@@ -32,131 +31,6 @@ def wav_sample_count(path: Path) -> int:
 
 def wav_duration(path: Path) -> float:
     return wav_sample_count(path) / 16_000
-
-
-def fresh_worker_directory(label: str) -> Path:
-    return TMP_DIR / f"{label}-{uuid.uuid4().hex}"
-
-
-def transcript_text(manifest_path: Path) -> str:
-    manifest = read_json(manifest_path)
-    transcript = read_json(manifest_path.parent / manifest["artifacts"]["transcript"])
-    return "".join(str(segment["text"]) for segment in transcript["segments"])
-
-
-def provider_runtime(
-    provider: str, language: str, sample_count: int, mode: str
-) -> tuple[Any, Any, dict[str, Any], dict[str, Any]]:
-    if provider in COHERE:
-        from benchmark.cohere import Cohere
-
-        engine = Cohere(provider)
-        return engine, None, engine.config, engine.config
-    from scripts.asr.execution import Qwen3AsrCudaPolicy, WhisperCpuPolicy
-    from scripts.asr.providers import Qwen3AsrProvider, WhisperProvider
-    from scripts.runtime_options import TranscribeOptions
-
-    if provider == "faster-whisper":
-        options = TranscribeOptions(language=language)
-        adapter = WhisperProvider(options, vad_filter=True)
-        policy = WhisperCpuPolicy(options)
-        identity = policy.execution_identity(sample_count)
-        if mode == "provider-native":
-            identity = {
-                **identity,
-                "num_workers": 1,
-                "cpu_threads": identity["cpu_budget"],
-                "group_size": 1,
-            }
-        request = adapter.request_identity()
-
-    else:
-        adapter = Qwen3AsrProvider(language)
-        policy = Qwen3AsrCudaPolicy()
-        identity = policy.execution_identity(sample_count)
-        request = adapter.request_identity()
-    configuration = model_configuration(request, identity)
-    return adapter, policy, identity, configuration
-
-
-def worker(
-    audio: Path,
-    provider: str,
-    language: str,
-    mode: str,
-    results_dir: Path,
-    *,
-    prepared_model: Any | None = None,
-) -> dict[str, Any]:
-    if provider in COHERE:
-        if prepared_model is None:
-            raise RuntimeError("Cohere model was not warmed")
-        return prepared_model.transcribe(audio, mode)
-    from benchmark.project import run_project
-    from scripts.asr.chunking import ChunkLayout, decode_normalized_audio
-
-    audio = audio.resolve()
-    started = time.perf_counter()
-    if mode == "project-slicing":
-        outcome = run_project(
-            audio,
-            language=language,
-            provider=provider,
-            results_dir=results_dir,
-            prepared_model=prepared_model,
-        )
-        manifest = outcome.manifest_path
-        if outcome.pipeline_outcome is None:
-            raise RuntimeError(
-                "Fresh project-slicing benchmark run produced no pipeline diagnostics"
-            )
-        metrics = outcome.pipeline_outcome.metrics
-        request = read_json(manifest)["request"]
-        text = transcript_text(manifest)
-        identity = request["execution_policy"]
-        provider_identity = request["provider_identity"]
-        details = {
-            key: getattr(metrics, key)
-            for key in (
-                "provider_stage_seconds",
-                "chunk_count",
-                "batch_count",
-                "hard_cut_count",
-                "max_estimated_speech_duration",
-                "speech_load_msre",
-            )
-        }
-    else:
-        samples = decode_normalized_audio(audio)
-        adapter, _policy, identity, _configuration = provider_runtime(
-            provider, language, samples.sample_count, mode
-        )
-        provider_identity = adapter.request_identity()
-        layout = ChunkLayout(0, 0, samples.sample_count, "source", samples.sample_count)
-        provider_started = time.perf_counter()
-        model = (
-            prepared_model if prepared_model is not None else adapter.prepare(identity)
-        )
-        validate_prepared_model(model, provider_identity, identity)
-        transcript = adapter.transcribe_one(model, samples.samples, layout)
-        text = transcript.text
-        details = {
-            "provider_stage_seconds": time.perf_counter() - provider_started,
-            "chunk_count": None,
-            "batch_count": None,
-            "hard_cut_count": None,
-            "provider_native_internal_chunking": "qwen-asr 0.0.6 timestamps: up to 180 seconds"
-            if provider == "qwen3-asr"
-            else "single provider input with faster-whisper native VAD",
-        }
-    return {
-        "status": "succeeded",
-        "worker_seconds": time.perf_counter() - started,
-        "text": text,
-        "execution_identity": identity,
-        "provider_identity": provider_identity,
-        **details,
-    }
 
 
 class WorkerSession:
@@ -230,9 +104,7 @@ class WorkerSession:
         action: str,
         run: dict[str, Any],
         sample: Path,
-        directory: Path,
     ) -> dict[str, Any]:
-        directory.mkdir(parents=True, exist_ok=True)
         started = time.perf_counter()
         duration = wav_duration(sample)
         timeout = max(MIN_REQUEST_TIMEOUT_SECONDS, duration * REQUEST_TIMEOUT_RTF)
@@ -240,7 +112,6 @@ class WorkerSession:
             "action": action,
             "run": run,
             "audio": str(sample.resolve()),
-            "results_dir": str((directory / "results").resolve()),
         }
         try:
             if self.process.stdin is None or self.process.stdout is None:
@@ -262,13 +133,11 @@ class WorkerSession:
             "rtf": wall_seconds / duration,
         }
 
-    def ensure_warmup(
-        self, run: dict[str, Any], sample: Path, directory: Path
-    ) -> dict[str, Any]:
-        return self._request("warmup", {**run, "repetition": 0}, sample, directory)
+    def ensure_warmup(self, run: dict[str, Any], sample: Path) -> dict[str, Any]:
+        return self._request("warmup", {**run, "repetition": 0}, sample)
 
-    def run(self, run: dict[str, Any], sample: Path, directory: Path) -> dict[str, Any]:
-        return self._request("run", run, sample, directory)
+    def run(self, run: dict[str, Any], sample: Path) -> dict[str, Any]:
+        return self._request("run", run, sample)
 
     def close(self) -> None:
         if self.process.poll() is None:
@@ -300,7 +169,8 @@ def persistent_worker(
     provider: str, input_stream: TextIO, output_stream: TextIO
 ) -> int:
     session_id = uuid.uuid4().hex
-    models: dict[str, Any] = {}
+    model = Cohere(provider)
+    warmed = False
     _write_protocol(output_stream, {"session_id": session_id})
     for line in input_stream:
         try:
@@ -311,47 +181,26 @@ def persistent_worker(
             if run["provider"] != provider:
                 raise ValueError("Worker request provider does not match its session")
             audio = Path(request["audio"])
-            results_dir = Path(request["results_dir"])
-            adapter, _policy, identity, configuration = provider_runtime(
-                provider, run["language"], wav_sample_count(audio), run["mode"]
-            )
-            key = configuration_key(configuration)
+            if not audio.is_file():
+                raise FileNotFoundError(audio)
             action = request.get("action")
-            if action == "warmup" and key in models:
-                result = {
-                    "status": "succeeded",
-                    "already_prepared": True,
-                    "model_configuration": configuration,
-                }
+            result: dict[str, Any]
+            if action == "warmup" and warmed:
+                result = {"status": "succeeded", "already_prepared": True}
             elif action == "warmup":
                 print("预热中…", end="  ", file=sys.stderr, flush=True)
-                prepared = adapter.prepare(identity)
-                result = worker(
-                    audio,
-                    provider,
-                    run["language"],
-                    run["mode"],
-                    results_dir,
-                    prepared_model=prepared,
-                )
-                print("预热完成  ", end="", file=sys.stderr, flush=True)
-                models[key] = prepared
+                model.prepare()
+                result = model.transcribe(audio, run["mode"])
+                warmed = True
                 result["already_prepared"] = False
-                result["model_configuration"] = configuration
+                print("预热完成  ", end="", file=sys.stderr, flush=True)
             elif action == "run":
-                if key not in models:
+                if not warmed:
                     raise RuntimeError("Benchmark model configuration was not warmed")
-                result = worker(
-                    audio,
-                    provider,
-                    run["language"],
-                    run["mode"],
-                    results_dir,
-                    prepared_model=models[key],
-                )
-                result["model_configuration"] = configuration
+                result = model.transcribe(audio, run["mode"])
             else:
                 raise ValueError("Unknown benchmark worker action")
+            result["model_configuration"] = model.config
         except Exception as exc:
             result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
         result["session_id"] = session_id

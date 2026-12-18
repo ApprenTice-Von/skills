@@ -4,9 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from scripts.asr.cohere import MODELS
 from scripts.model_artifacts import (
-    QWEN3_ASR_WEIGHT_PATTERNS,
-    WHISPER_WEIGHT_PATTERNS,
     model_has_required_files,
     model_has_weights,
 )
@@ -55,50 +54,31 @@ def validate_installation(
     return {"repo": repo, "revision": revision}
 
 
-def validate_model(
-    provider: str, directory: Path, aligner_directory: Path | None = None
-) -> dict[str, Any]:
-    identity = provider_model_identity(provider)
-    patterns = (
-        WHISPER_WEIGHT_PATTERNS
-        if provider == "faster-whisper"
-        else QWEN3_ASR_WEIGHT_PATTERNS
-    )
-    validate_installation(
-        directory,
-        identity["repo"],
-        identity["revision"],
-        patterns,
-    )
-    if provider == "qwen3-asr":
-        if aligner_directory is None:
-            raise ValueError("Qwen3-ASR requires an aligner directory.")
-        validate_installation(
-            aligner_directory,
-            identity["aligner_repo"],
-            identity["aligner_revision"],
-            QWEN3_ASR_WEIGHT_PATTERNS,
-        )
-    return identity
-
-
-# These revisions are shared by setup and result identity. Do not replace them
-# with a floating branch: changing model bytes must produce a new config_digest.
+MODEL_FILES = (
+    "model.safetensors",
+    "config.json",
+    "generation_config.json",
+    "processor_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "special_tokens_map.json",
+    "alignment_tokenizer/tokenizer.json",
+    "alignment_tokenizer/tokenizer_config.json",
+)
 MODEL_REVISIONS = {
-    "faster-whisper": {
-        "repo": "Systran/faster-whisper-small",
-        "revision": "536b0662742c02347bc0e980a01041f333bce120",
-        "logical_id": "faster-whisper-small",
-    },
-    "qwen3-asr": {
-        "repo": "Qwen/Qwen3-ASR-0.6B",
-        "revision": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
-        "logical_id": "qwen3-asr-0.6b",
-        "aligner_repo": "Qwen/Qwen3-ForcedAligner-0.6B",
-        "aligner_revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7",
-        "aligner_logical_id": "qwen3-forcedaligner-0.6b",
-    },
+    provider: dict(repo=f"CohereLabs/{name}", revision=revision, logical_id=name)
+    for provider, (name, revision, _) in MODELS.items()
 }
+MODELS_DIR = Path(__file__).resolve().parents[1] / "models"
+
+
+def validate_model(provider: str, directory: Path) -> dict[str, str]:
+    identity = provider_model_identity(provider)
+    validate_installation(
+        directory, identity["repo"], identity["revision"], required=MODEL_FILES
+    )
+    return identity
 
 
 def provider_model_identity(provider: str) -> dict[str, Any]:

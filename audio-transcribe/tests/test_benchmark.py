@@ -22,7 +22,6 @@ from benchmark.metrics import (
 from benchmark.prepare_audio import safe_cut
 from benchmark.report import summarize
 from benchmark.runner import build_matrix
-from benchmark.worker import worker
 
 pytestmark = pytest.mark.usefixtures("installed_models")
 
@@ -63,7 +62,7 @@ def test_safe_cut_uses_target_in_silence_and_speech_end_in_speech() -> None:
 def test_default_matrix_and_explicit_lengths() -> None:
     defaults = benchmark.resolve_config(benchmark.parse_args([]))
     assert defaults == {
-        "providers": ["faster-whisper", "qwen3-asr"],
+        "providers": ["cohere", "cohere-nano"],
         "languages": ["zh", "en"],
         "minutes": [4, 16, 64],
         "modes": ["project-slicing", "provider-native"],
@@ -87,7 +86,7 @@ def test_default_matrix_and_explicit_lengths() -> None:
 
 
 def test_matrix_alternates_modes_and_keeps_repetitions() -> None:
-    matrix = build_matrix(["faster-whisper"], ["zh"], [4], repetitions=3)
+    matrix = build_matrix(["cohere"], ["zh"], [4], repetitions=3)
 
     assert [(item["repetition"], item["mode"]) for item in matrix] == [
         (1, "project-slicing"),
@@ -97,48 +96,6 @@ def test_matrix_alternates_modes_and_keeps_repetitions() -> None:
         (3, "project-slicing"),
         (3, "provider-native"),
     ]
-
-
-def test_worker_directories_do_not_reuse_prior_workspaces(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(benchmark_worker, "TMP_DIR", tmp_path)
-
-    first = benchmark_worker.fresh_worker_directory("same-run")
-    second = benchmark_worker.fresh_worker_directory("same-run")
-
-    assert first.parent == tmp_path
-    assert second.parent == tmp_path
-    assert first != second
-
-
-def test_native_whisper_uses_one_worker_and_entire_cpu_budget_for_long_audio(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from scripts.asr.execution import WhisperCpuPolicy
-    from scripts.runtime_options import TranscribeOptions
-
-    monkeypatch.setattr("scripts.asr.execution.whisper_cpu.os.cpu_count", lambda: 8)
-    sample_count = 16_000 * 8 * 60
-    expected_project = WhisperCpuPolicy(
-        TranscribeOptions(language="zh")
-    ).execution_identity(sample_count)
-
-    _adapter, _policy, project, project_configuration = (
-        benchmark_worker.provider_runtime(
-            "faster-whisper", "zh", sample_count, "project-slicing"
-        )
-    )
-    _adapter, _policy, native, native_configuration = benchmark_worker.provider_runtime(
-        "faster-whisper", "zh", sample_count, "provider-native"
-    )
-
-    assert project == expected_project
-    assert project_configuration["num_workers"] == project["num_workers"]
-    assert project_configuration["cpu_threads"] == project["cpu_threads"]
-    assert native["cpu_budget"] == project["cpu_budget"] == 6
-    assert native["num_workers"] == native_configuration["num_workers"] == 1
-    assert native["cpu_threads"] == native_configuration["cpu_threads"] == 6
 
 
 def test_gpu_identity_is_sorted_and_uses_total_capacity(
@@ -173,10 +130,10 @@ def test_worker_round_trips_unicode_paths(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(benchmark_worker, "wav_duration", lambda _path: 1.0)
-    session = benchmark_worker.WorkerSession("faster-whisper")
+    session = benchmark_worker.WorkerSession("cohere")
     try:
         missing = tmp_path / "缺失的音频🎧.wav"
-        result = session.run(build_matrix()[0], missing, tmp_path / "worker")
+        result = session.run(build_matrix()[0], missing)
         assert result["status"] == "failed"
         assert missing.name in result["error"]
     finally:
@@ -202,14 +159,13 @@ def test_worker_request_timeout_marks_protocol_failed(
     result = session._request(
         "run",
         {
-            "provider": "faster-whisper",
+            "provider": "cohere",
             "language": "en",
             "minutes": 4,
             "mode": "project-slicing",
             "repetition": 1,
         },
         tmp_path / "sample.wav",
-        tmp_path / "worker",
     )
 
     assert observed == [600.0]
@@ -225,55 +181,37 @@ def test_persistent_worker_reuses_model_by_configuration(
     used_models: list[object] = []
 
     class Adapter:
-        def prepare(self, _identity):
-            model = object()
-            prepared_models.append(model)
-            return model
+        config = {"model": "test"}
 
+        def prepare(self):
+            prepared_models.append(self)
+
+        def transcribe(self, *args):
+            used_models.append(self)
+            return {"status": "succeeded"}
+
+    monkeypatch.setattr(benchmark_worker, "Cohere", lambda _: Adapter())
     for name, frames in (("short.wav", 1), ("long.wav", 2)):
         with wave.open(str(tmp_path / name), "wb") as stream:
             stream.setparams((1, 2, 16000, frames, "NONE", "not compressed"))
             stream.writeframes(b"\0\0" * frames)
     monkeypatch.setattr(
-        "scripts.asr.chunking.decode_normalized_audio",
+        "benchmark.chunking.decode_normalized_audio",
         lambda path: pytest.fail("Configuration lookup must not decode audio"),
     )
-    monkeypatch.setattr(
-        benchmark_worker,
-        "provider_runtime",
-        lambda _provider, _language, sample_count, mode: (
-            Adapter(),
-            object(),
-            {"policy": "test"},
-            {"model": "test", "workers": sample_count, "mode": mode},
-        ),
-    )
-
-    def fake_worker(*_args, prepared_model=None, **_kwargs):
-        used_models.append(prepared_model)
-        return {
-            "status": "succeeded",
-            "text": "text",
-            "execution_identity": {"policy": "test"},
-            "provider_identity": {"provider": "faster-whisper"},
-            "provider_stage_seconds": 0.1,
-        }
-
-    monkeypatch.setattr(benchmark_worker, "worker", fake_worker)
     requests = [
         {
             "action": action,
             "run": {
-                "provider": "faster-whisper",
+                "provider": "cohere",
                 "language": language,
                 "minutes": 4,
                 "mode": mode,
                 "repetition": repetition,
             },
             "audio": str(tmp_path / audio),
-            "results_dir": str(tmp_path / f"results-{index}"),
         }
-        for index, (action, language, repetition, audio, mode) in enumerate(
+        for _index, (action, language, repetition, audio, mode) in enumerate(
             [
                 ("warmup", "zh", 0, "short.wav", "project-slicing"),
                 ("warmup", "en", 0, "short.wav", "project-slicing"),
@@ -293,98 +231,17 @@ def test_persistent_worker_reuses_model_by_configuration(
     output_stream = io.StringIO()
 
     assert (
-        benchmark_worker.persistent_worker(
-            "faster-whisper", input_stream, output_stream
-        )
-        == 0
+        benchmark_worker.persistent_worker("cohere", input_stream, output_stream) == 0
     )
 
     responses = [
         json.loads(line.removeprefix(benchmark_worker.PROTOCOL_PREFIX))
         for line in output_stream.getvalue().splitlines()
     ]
-    assert len(prepared_models) == 3
-    assert used_models == [
-        prepared_models[0],
-        prepared_models[0],
-        prepared_models[1],
-        prepared_models[1],
-        prepared_models[2],
-        prepared_models[2],
-    ]
+    assert len(prepared_models) == 1
+    assert used_models == prepared_models * 4
     assert responses[2]["already_prepared"] is True
     assert all(item["session_id"] == responses[0]["session_id"] for item in responses)
-
-
-def test_project_slicing_worker_uses_in_memory_pipeline_metrics(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    manifest_path = tmp_path / "manifest.json"
-    transcript_path = tmp_path / "transcript.json"
-    transcript_path.write_text(
-        json.dumps({"segments": [{"text": "transcribed"}]}), encoding="utf-8"
-    )
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "request": {
-                    "execution_policy": {"policy": "test"},
-                    "provider_identity": {"provider": "test"},
-                },
-                "artifacts": {"transcript": transcript_path.name},
-            }
-        ),
-        encoding="utf-8",
-    )
-    metrics = SimpleNamespace(
-        provider_stage_seconds=1.25,
-        chunk_count=2,
-        batch_count=1,
-        hard_cut_count=0,
-        max_estimated_speech_duration=3.5,
-        speech_load_msre=0.125,
-    )
-    monkeypatch.setattr(
-        "benchmark.project.run_project",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            manifest_path=manifest_path,
-            pipeline_outcome=SimpleNamespace(metrics=metrics),
-        ),
-    )
-
-    result = worker(
-        tmp_path / "audio.wav",
-        "faster-whisper",
-        "zh",
-        "project-slicing",
-        tmp_path,
-    )
-
-    assert result["text"] == "transcribed"
-    assert result["provider_stage_seconds"] == 1.25
-    assert result["chunk_count"] == 2
-    assert result["speech_load_msre"] == 0.125
-
-
-def test_project_slicing_worker_rejects_missing_pipeline_diagnostics(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(
-        "benchmark.project.run_project",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            manifest_path=tmp_path / "manifest.json",
-            pipeline_outcome=None,
-        ),
-    )
-
-    with pytest.raises(RuntimeError, match="no pipeline diagnostics"):
-        worker(
-            tmp_path / "audio.wav",
-            "faster-whisper",
-            "zh",
-            "project-slicing",
-            tmp_path,
-        )
 
 
 def test_each_provider_warms_immediately_before_its_runs(
@@ -403,33 +260,9 @@ def test_each_provider_warms_immediately_before_its_runs(
 
         def _result(self, run: dict[str, object]) -> dict[str, object]:
             calls.append((str(run["provider"]), int(run["repetition"])))
-            model = {
-                "repo": "test/repo",
-                "revision": "revision",
-                "logical_id": "model",
-            }
-            configuration = (
-                {
-                    "model": model,
-                    "device": "cpu",
-                    "compute_type": "float32",
-                    "cpu_threads": 1,
-                    "num_workers": 1,
-                }
-                if self.provider == "faster-whisper"
-                else {
-                    "model": model,
-                    "aligner": {
-                        "repo": "test/aligner",
-                        "revision": "revision",
-                        "logical_id": "aligner",
-                    },
-                    "device": "cuda:0",
-                    "dtype": "bfloat16",
-                    "batch_size": 1,
-                    "max_new_tokens": 1024,
-                }
-            )
+            from benchmark.cohere import Cohere
+
+            configuration = Cohere(self.provider).config
             return {
                 **run,
                 "status": "succeeded",
@@ -444,13 +277,13 @@ def test_each_provider_warms_immediately_before_its_runs(
                 "provider_stage_seconds": 0.5,
             }
 
-        def ensure_warmup(self, run, _sample, _directory):
+        def ensure_warmup(self, run, _sample):
             return {
                 **self._result({**run, "repetition": 0}),
                 "already_prepared": False,
             }
 
-        def run(self, run, _sample, _directory):
+        def run(self, run, _sample):
             return self._result(run)
 
         def close(self) -> None:
@@ -500,7 +333,7 @@ def test_each_provider_warms_immediately_before_its_runs(
     monkeypatch.setattr(benchmark, "DATA_DIR", tmp_path / "data")
     args = argparse.Namespace(
         report=tmp_path / "report.json",
-        provider=["faster-whisper", "qwen3-asr"],
+        provider=["cohere", "cohere-nano"],
         language=["zh"],
         minutes=[4],
         mode=["project-slicing"],
@@ -509,14 +342,14 @@ def test_each_provider_warms_immediately_before_its_runs(
 
     benchmark.run_benchmark(args)
     output = capsys.readouterr().out
-    assert "[1/2] faster-whisper" in output and "[2/2] qwen3-asr" in output
+    assert "[1/2] cohere" in output and "[2/2] cohere-nano" in output
     assert "项目切片" in output and "RTF 0.100" in output and "CER" in output
 
     assert calls == [
-        ("faster-whisper", 0),
-        ("faster-whisper", 1),
-        ("qwen3-asr", 0),
-        ("qwen3-asr", 1),
+        ("cohere", 0),
+        ("cohere", 1),
+        ("cohere-nano", 0),
+        ("cohere-nano", 1),
     ]
 
 
@@ -605,7 +438,7 @@ def test_summary_pairs_repetitions_and_uses_comparison_median() -> None:
         for mode, text in [("project-slicing", project), ("provider-native", native)]:
             run = {
                 "status": "succeeded",
-                "provider": "faster-whisper",
+                "provider": "cohere",
                 "language": "zh",
                 "minutes": 4,
                 "mode": mode,
@@ -668,7 +501,7 @@ def test_summary_pairs_repetitions_and_uses_comparison_median() -> None:
     assert "## Test device" in markdown
     assert "test cpu (8 logical cores)" in markdown
     assert "GPU 0: test gpu (8.00 GiB total)" in markdown
-    assert "Memory and GPU-memory usage are not measured or compared" in markdown
+    assert "GPU runs record PyTorch peak allocated and reserved memory" in markdown
     assert "cannot be attributed to the chunk optimizer alone" in markdown
     assert "not an absolute accuracy measure" not in markdown
     assert "100.000%" in markdown
@@ -692,7 +525,7 @@ def test_summary_rejects_success_without_reference_comparison() -> None:
         "runs": [
             {
                 "status": "succeeded",
-                "provider": "faster-whisper",
+                "provider": "cohere",
                 "language": "en",
                 "minutes": 4,
                 "mode": "provider-native",
@@ -713,17 +546,8 @@ def test_cohere_matrix_and_configuration():
     )
     assert len(build_matrix(**config)) == 24
     for provider in config["providers"]:
-        adapter, _, identity, loading = benchmark_worker.provider_runtime(
-            provider, "zh", 64000, "project-slicing"
-        )
-        assert isinstance(adapter, Cohere)
-        assert identity["language"] == "auto"
-        assert (
-            loading
-            == benchmark_worker.provider_runtime(
-                provider, "en", 128000, "provider-native"
-            )[3]
-        )
+        loading = Cohere(provider).config
+        assert loading["language"] == "auto"
         _validate_model_configuration(provider, loading)
         with pytest.raises(ValueError, match="configuration"):
             _validate_model_configuration(provider, {**loading, "batch_size": 0})
@@ -732,8 +556,8 @@ def test_cohere_matrix_and_configuration():
 def test_cohere_batches_and_offsets(monkeypatch, tmp_path):
     import numpy as np
 
+    from benchmark import chunking
     from benchmark.cohere import Cohere
-    from scripts.asr import chunking
 
     monkeypatch.setitem(
         sys.modules,

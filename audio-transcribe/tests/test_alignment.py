@@ -7,7 +7,6 @@ import pytest
 from scripts.asr.alignment import (
     AlignedTranscript,
     AlignmentContractError,
-    AlignmentEndOutOfBoundsError,
     AlignmentItem,
     CleanupReport,
     accept_provider_transcript,
@@ -436,7 +435,7 @@ def test_reconciliation_clamps_and_removes_only_out_of_bounds_owned_text() -> No
         ),
     )
     accepted, report = accept_provider_transcript(
-        candidate, duration=1, chunk_index=0, language="zh", max_end_overrun_seconds=0.1
+        candidate, duration=1, chunk_index=0, language="zh"
     )
     assert accepted == AlignedTranscript(
         "我了的书", (AlignmentItem("我了的", 0.0, 0.3), AlignmentItem("书", 0.8, 1))
@@ -450,16 +449,16 @@ def test_reconciliation_clamps_and_removes_only_out_of_bounds_owned_text() -> No
     )
 
 
-def test_positive_overrun_triggers_only_after_all_structural_checks() -> None:
+def test_structural_checks_precede_out_of_bounds_cleanup() -> None:
     items = (
         AlignmentItem("说", 0.0, 1.0),
         AlignmentItem("可", 87.88, 90.95),
     )
-    settings = dict(
-        duration=86.24, chunk_index=7, language="zh", max_end_overrun_seconds=0.1
+    settings = dict(duration=86.24, chunk_index=7, language="zh")
+    accepted, _ = accept_provider_transcript(
+        AlignedTranscript("说可", items), **settings
     )
-    with pytest.raises(AlignmentEndOutOfBoundsError, match=r"87\.88, 90\.95"):
-        accept_provider_transcript(AlignedTranscript("说可", items), **settings)
+    assert accepted.text == "说"
     with pytest.raises(AlignmentContractError, match="source text has unmatched"):
         accept_provider_transcript(AlignedTranscript("说可漏", items), **settings)
     with pytest.raises(AlignmentContractError, match="invalid provider timestamp"):

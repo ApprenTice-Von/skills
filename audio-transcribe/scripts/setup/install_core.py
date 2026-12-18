@@ -6,6 +6,7 @@ from typing import Mapping
 
 from scripts.dependency_policy import (
     BASE_IMPORTS,
+    COHERE_IMPORTS,
     PYTORCH_PROBE,
     TORCH_IMPORTS,
     parse_pytorch_probe,
@@ -37,7 +38,9 @@ def verify_core_imports(
     logger: ProcessLogger,
     env: Mapping[str, str],
 ) -> None:
-    statement = "; ".join(f"import {module}" for module in BASE_IMPORTS + TORCH_IMPORTS)
+    statement = "; ".join(
+        f"import {module}" for module in BASE_IMPORTS + TORCH_IMPORTS + COHERE_IMPORTS
+    )
     logger.run(
         [python, "-c", statement],
         "Verify core imports",

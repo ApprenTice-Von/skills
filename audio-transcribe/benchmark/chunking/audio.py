@@ -6,14 +6,13 @@ from typing import Any
 
 import numpy as np
 
-from scripts.asr.chunking.types import SAMPLE_RATE, NormalizedAudio
-from scripts.utils import path_to_posix
+from benchmark.chunking.types import SAMPLE_RATE, NormalizedAudio
 
 
 def decode_normalized_audio(audio_path: Path) -> NormalizedAudio:
-    from faster_whisper import decode_audio
+    from scripts.asr.decode import decode_audio
 
-    samples = decode_audio(path_to_posix(audio_path), sampling_rate=SAMPLE_RATE)
+    samples = decode_audio(audio_path)
     return NormalizedAudio(np.asarray(samples, dtype=np.float32), SAMPLE_RATE)
 
 
@@ -21,7 +20,12 @@ def detect_speech_samples(
     audio: NormalizedAudio,
     vad_parameters: Any,
 ) -> list[tuple[int, int]]:
-    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps  # pyright: ignore[reportMissingImports]
+    except ImportError as exc:
+        raise RuntimeError(
+            "请在当前 CPU 或 CUDA 环境额外同步 --group benchmark 以使用 Silero VAD。"
+        ) from exc
 
     options = VadOptions(
         threshold=vad_parameters.threshold,
