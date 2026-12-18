@@ -8,7 +8,7 @@ This repository contains Agent Skills for personal use. The Skills reflect perso
 
 | Name | Purpose |
 | --- | --- |
-| `audio-transcribe` | Transcribe local audio into reusable artifacts with faster-whisper or Qwen3-ASR. |
+| `audio-transcribe` | Transcribe local audio into reusable artifacts with Cohere Transcribe 2 or Nano. |
 | `bili-audiosummary` | Prepare and resume Bilibili audio-summary jobs using native subtitles or external transcription artifacts. |
 | `subtitle-creator` | Create JSON or SRT subtitles from local audio with optional text correction. |
 | `article-format-correction` | Correct the Markdown formatting of Markdown articles while preserving meaning, structure, and the author's expressive style. |

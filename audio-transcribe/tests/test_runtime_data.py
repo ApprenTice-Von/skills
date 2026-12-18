@@ -175,7 +175,7 @@ def test_check_uses_writable_data_without_writing_skill_root(tmp_path, monkeypat
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows launcher")
 @pytest.mark.parametrize("cli_override", [False, True])
-@pytest.mark.parametrize("profile", ["cpu", "qwen3-asr"])
+@pytest.mark.parametrize("profile", ["cpu", "cuda"])
 def test_setup_launcher_resolves_data_before_uv_and_cwd(
     tmp_path, cli_override, profile
 ):
@@ -237,7 +237,7 @@ def test_transcribe_cli_results_override_keeps_log_in_data(
         assert kwargs["results_dir"] == results.resolve()
         assert kwargs["log_path"].parent == data / ".cache" / "logs"
         assert logs.LoggingSession.current() is not None
-        return transcribe.TranscribeOutcome(results / "manifest.json", None)
+        return transcribe.TranscribeOutcome(results / "manifest.json")
 
     monkeypatch.setattr(transcribe, "run_transcribe", fake_run)
     assert (
@@ -296,12 +296,12 @@ def test_storage_location_does_not_change_transcript_bytes_or_identity(tmp_path)
     audio.write_bytes(b"same source audio")
 
     def engine(samples, request, execution):
-        return AlignedTranscript("hello", (AlignmentItem("hello", 0.0, 0.5, 0.9),))
+        return AlignedTranscript("hello", (AlignmentItem("hello", 0.0, 0.5, None),))
 
     first = run_transcribe(
         audio,
         language="en",
-        provider="faster-whisper",
+        provider="cohere-nano",
         results_dir=tmp_path / "first",
         decoder=lambda _path: [0.0] * 16000,
         engine=engine,
@@ -309,7 +309,7 @@ def test_storage_location_does_not_change_transcript_bytes_or_identity(tmp_path)
     second = run_transcribe(
         audio,
         language="en",
-        provider="faster-whisper",
+        provider="cohere-nano",
         results_dir=tmp_path / "second",
         decoder=lambda _path: [0.0] * 16000,
         engine=engine,

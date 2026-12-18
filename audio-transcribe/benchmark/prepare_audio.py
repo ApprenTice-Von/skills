@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from benchmark import MINUTES
-from scripts.asr.chunking import (
+from benchmark.chunking import (
     DEFAULT_VAD_PARAMETERS,
     decode_normalized_audio,
     detect_speech_samples,

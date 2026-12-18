@@ -4,21 +4,18 @@ from __future__ import annotations
 
 import math
 import os
-import sys
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from benchmark import ROOT
 from scripts.asr.cohere import COMMIT, MODELS, CohereRuntime
 from scripts.io_utils import sha256_file
-
-HOME = ROOT / "tmp/cohere-probe"
+from scripts.model_identity import MODELS_DIR, validate_model
 
 
 def project_chunks(audio: Any) -> tuple[list[Any], int, float]:
-    from scripts.asr.chunking import DEFAULT_VAD_PARAMETERS, detect_speech_samples
-    from scripts.asr.chunking.planner import PlanningParameters, plan_fixed_chunk_count
+    from benchmark.chunking import DEFAULT_VAD_PARAMETERS, detect_speech_samples
+    from benchmark.chunking.planner import PlanningParameters, plan_fixed_chunk_count
 
     start = perf_counter()
     speech = detect_speech_samples(audio, DEFAULT_VAD_PARAMETERS)
@@ -39,7 +36,8 @@ def project_chunks(audio: Any) -> tuple[list[Any], int, float]:
 class Cohere:
     def __init__(self, provider: str):
         name, revision, digest = MODELS[provider]
-        self.path = HOME / name
+        self.path = MODELS_DIR / name
+        self.provider = provider
         self.gpu = provider == "cohere"
         self.batch = 8 if self.gpu else 4
         self.config = dict(
@@ -54,21 +52,16 @@ class Cohere:
             language="auto",
         )
 
-    def prepare(self, identity: dict[str, Any]) -> Cohere:
-        if (
-            identity != self.config
-            or sha256_file(self.path / "model.safetensors") != identity["sha256"]
-        ):
-            raise ValueError("Cohere 权重或配置不匹配")
-        # 仅此 worker 优先加载隔离环境的 Transformers，复用项目 CUDA 和 VAD。
-        sys.path.insert(0, str(HOME / ".venv/Lib/site-packages"))
+    def prepare(self) -> None:
+        validate_model(self.provider, self.path)
+        if sha256_file(self.path / "model.safetensors") != self.config["sha256"]:
+            raise ValueError("Cohere 权重不匹配")
         os.environ.update(
             HF_HUB_OFFLINE="1",
             HF_HUB_DISABLE_PROGRESS_BARS="1",
             TOKENIZERS_PARALLELISM="false",
         )
         self.runtime = CohereRuntime(self.path, self.config, None)
-        return self
 
     def infer(self, parts: list[Any]) -> list[dict[str, Any]]:
         return self.runtime.infer(parts)
@@ -76,7 +69,7 @@ class Cohere:
     def transcribe(self, path: Path, mode: str) -> dict[str, Any]:
         import torch
 
-        from scripts.asr.chunking import decode_normalized_audio
+        from benchmark.chunking import decode_normalized_audio
 
         start = perf_counter()
         torch.manual_seed(0)

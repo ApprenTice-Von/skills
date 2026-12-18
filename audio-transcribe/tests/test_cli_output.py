@@ -78,7 +78,7 @@ def test_main_reports_elapsed_time_before_manifest(
     monkeypatch.setattr(
         transcribe,
         "run_transcribe",
-        lambda *_args, **_kwargs: transcribe.TranscribeOutcome(manifest, None),
+        lambda *_args, **_kwargs: transcribe.TranscribeOutcome(manifest),
     )
 
     assert transcribe.main(["audio.wav"]) == 0
@@ -116,7 +116,7 @@ def test_main_skips_no_speech_without_publishing_manifest(
     audio.write_bytes(b"fixture audio")
     data_dir = tmp_path / "runtime"
     original = transcribe.run_transcribe
-    args = [str(audio), "--data-dir", str(data_dir), "--provider", "faster-whisper"]
+    args = [str(audio), "--data-dir", str(data_dir), "--provider", "cohere"]
     message = "No recognizable speech remained after transcription."
     args.extend(["--language", "zh"])
 
@@ -143,9 +143,9 @@ def test_main_skips_no_speech_without_publishing_manifest(
 
 
 def test_transcribe_parse_args_uses_provider() -> None:
-    args = transcribe.parse_args(["audio.wav", "--provider", "qwen3-asr"])
+    args = transcribe.parse_args(["audio.wav", "--provider", "cohere-nano"])
 
-    assert args.provider == "qwen3-asr"
+    assert args.provider == "cohere-nano"
     assert not hasattr(args, "model")
 
 
@@ -160,9 +160,9 @@ def test_transcribe_parse_args_rejects_model_provider_alias() -> None:
 
 
 def test_benchmark_parse_args_uses_provider() -> None:
-    args = benchmark.parse_args(["--provider", "faster-whisper"])
+    args = benchmark.parse_args(["--provider", "cohere"])
 
-    assert args.provider == ["faster-whisper"]
+    assert args.provider == ["cohere"]
     assert not hasattr(args, "model")
 
 
@@ -184,21 +184,21 @@ def test_benchmark_config_is_canonical_and_partial_resume_inherits() -> None:
     args = benchmark.parse_args(
         [
             "--provider",
-            "qwen3-asr",
+            "cohere-nano",
             "--provider",
-            "faster-whisper",
+            "cohere",
             "--provider",
-            "qwen3-asr",
+            "cohere-nano",
             "--language",
             "en",
         ]
     )
     config = benchmark.resolve_config(args)
 
-    assert config["providers"] == ["faster-whisper", "qwen3-asr"]
+    assert config["providers"] == ["cohere", "cohere-nano"]
     assert config["languages"] == ["en"]
     resumed = argparse.Namespace(
-        provider=["qwen3-asr", "faster-whisper"],
+        provider=["cohere-nano", "cohere"],
         language=None,
         minutes=None,
         mode=None,

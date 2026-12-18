@@ -122,6 +122,10 @@ def write_workspace_result(
     provider: str,
     language: str,
 ) -> WorkspaceResult:
+    if any(item.probability is not None for item in items):
+        raise ResultValidationError(
+            "Cohere timestamp items must have null probability."
+        )
     alignment = AlignedTranscript(text, tuple(items))
     if not text.strip() or not items:
         raise ResultValidationError(
@@ -197,7 +201,7 @@ def load_workspace_result(
         or workspace["duration"] <= 0
         or workspace["duration"] != expected_duration
         or not isinstance(workspace["provider"], str)
-        or workspace["provider"] not in {"faster-whisper", "qwen3-asr"}
+        or workspace["provider"] not in {"cohere", "cohere-nano"}
         or workspace["provider"] != expected_provider
         or not isinstance(workspace["language"], str)
         or not workspace["language"]
@@ -216,17 +220,7 @@ def load_workspace_result(
                 or not isinstance(raw_item[field], (int, float))
                 for field in ("start", "end")
             )
-            or (
-                raw_item["probability"] is not None
-                and (
-                    isinstance(raw_item["probability"], bool)
-                    or not isinstance(raw_item["probability"], (int, float))
-                )
-            )
-            or (
-                workspace["provider"] == "qwen3-asr"
-                and raw_item["probability"] is not None
-            )
+            or raw_item["probability"] is not None
         ):
             raise ResultValidationError("Invalid workspace result.")
         items.append(

@@ -29,7 +29,20 @@ MODELS = {
 
 
 def pinned_transformers() -> bool:
-    return COMMIT in (distribution("transformers").read_text("direct_url.json") or "")
+    import json
+    from importlib.metadata import PackageNotFoundError
+
+    try:
+        origin = json.loads(
+            distribution("transformers").read_text("direct_url.json") or "{}"
+        )
+        return (
+            isinstance(origin, dict)
+            and origin.get("url")
+            == f"https://github.com/huggingface/transformers/archive/{COMMIT}.zip"
+        )
+    except (PackageNotFoundError, ValueError, OSError):
+        return False
 
 
 class CohereRuntime:
@@ -42,7 +55,7 @@ class CohereRuntime:
         if not pinned_transformers():
             raise RuntimeError("请检查 Cohere 环境的 Transformers 提交")
         import torch
-        from transformers.models.cohere_asr_v2.processing_cohere_asr_v2 import (  # pyright: ignore[reportMissingImports]
+        from transformers.models.cohere_asr_v2.processing_cohere_asr_v2 import (
             _is_chinese_or_japanese_script,
         )
 
@@ -103,7 +116,7 @@ class CohereRuntime:
     def transcribe(self, samples: Any) -> AlignedTranscript:
         import torch
 
-        torch.manual_seed(0)
+        torch.manual_seed(self.config["seed"])
         parts = self.split(samples)
         size = self.config["batch_size"]
         texts = []

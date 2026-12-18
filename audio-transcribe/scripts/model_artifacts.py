@@ -2,9 +2,6 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-WHISPER_WEIGHT_PATTERNS = ("model.bin",)
-QWEN3_ASR_WEIGHT_PATTERNS = ("model*.safetensors",)
-
 
 def model_has_weights(model_dir: Path, patterns: Sequence[str]) -> bool:
     if not model_dir.is_dir():

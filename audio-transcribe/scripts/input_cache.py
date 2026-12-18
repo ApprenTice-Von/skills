@@ -15,17 +15,16 @@ def audio_preparation_identity() -> dict[str, Any]:
         "sample_rate": 16000,
         "channels": "mono",
         "sample_format": "float32",
-        "dependencies": {name: version(name) for name in ("faster-whisper", "av")},
+        "dependencies": {name: version(name) for name in ("av", "numpy")},
     }
 
 
-def load_input(path: Path, identity: dict[str, Any]) -> tuple[int, str | None] | None:
+def load_input(path: Path, identity: dict[str, Any]) -> int | None:
     try:
         value = read_json(path)
         if not isinstance(value, dict) or set(value) != {
             "identity",
             "sample_count",
-            "reported_language",
             "digest",
         }:
             return None
@@ -35,18 +34,10 @@ def load_input(path: Path, identity: dict[str, Any]) -> tuple[int, str | None] |
             or canonical_sha256(payload) != value["digest"]
         ):
             return None
-        count, reported_language = value["sample_count"], value["reported_language"]
+        count = value["sample_count"]
         if type(count) is not int or count <= 0:
             return None
-        if "automatic_request" in identity:
-            if (
-                not isinstance(reported_language, str)
-                or not reported_language.isalpha()
-            ):
-                return None
-        elif reported_language is not None:
-            return None
-        return count, reported_language
+        return count
     except (OSError, ValueError, TypeError, UnicodeError, json.JSONDecodeError):
         return None
 
@@ -55,11 +46,9 @@ def save_input(
     path: Path,
     identity: dict[str, Any],
     count: int,
-    reported_language: str | None,
 ) -> None:
     payload = {
         "identity": identity,
         "sample_count": count,
-        "reported_language": reported_language,
     }
     write_json_atomic(path, {**payload, "digest": canonical_sha256(payload)})

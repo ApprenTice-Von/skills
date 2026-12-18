@@ -10,20 +10,20 @@ Windows 下的本地快照、发布和下载暂存目录使用随机名称加独
 
 ## 依赖导入兼容
 
-检查器保留各模块的独立子进程探测，并额外在同一进程按PyTorch 依赖、Qwen 依赖的顺序探测。组合失败时 Qwen 不能 ready，即使独立探测全部通过。探测失败保留正在导入的模块、异常类型、缺失模块名和原始异常链，完整 traceback 写入已建立的日志。
+检查器保留各模块的独立子进程探测，并额外在同一进程按 PyTorch 依赖、Cohere 依赖的顺序探测。组合失败时两个模型均不可用，即使独立探测全部通过。探测失败保留正在导入的模块、异常类型、缺失模块名和原始异常链，完整 traceback 写入已建立的日志。
 
 必需依赖、可选模块误触发及 CUDA build/runtime 的故障恢复边界见[连续导入兼容](ERROR-HANDLING.md#连续导入兼容)，不得通过安装无关可选模块或吞掉异常消除表面失败。
 
 ## 模型身份校验
 
-安装校验要求 `.model_identity.json` 是无重复键且仅包含字符串 repo/revision 的 JSON 对象，并与固定配置完全匹配；必需文件与权重必须存在且非空，indexed safetensors 的索引和全部分片必须合法且位于模型目录内。setup 复用、依赖检查、自动 Provider 候选检查和运行时使用相同规则。模型加载仍负责识别文件内容是否可用。
+安装校验要求 `.model_identity.json` 是无重复键且仅包含字符串 repo/revision 的 JSON 对象，并与固定配置完全匹配；权重、配置、分词器和对齐分词器必须存在且非空。setup 复用、依赖检查、自动 Provider 候选检查和运行时使用相同规则。模型加载仍负责识别文件内容是否可用。
 
-prepared model 必须携带加载时绑定的身份和配置摘要；缺失或不匹配时停止，不能用当前磁盘 marker 为未知内存模型补认身份。校验范围与安装修复见[模型安装](ERROR-HANDLING.md#模型安装)。
+生产仅在缓存和快照均不可用时加载本地模型。benchmark 每个 worker 只为一个 Provider 加载一次模型，加载前核对模型权重 SHA256，预热成功后才复用。安装修复见[模型安装](ERROR-HANDLING.md#模型安装)。
 
 ## Alignment 接受与规范化
 
-- 在任何重试或修复前校验 Provider candidate 的有限数值、`end >= start`、合法 probability 和严格字符归属。非 null probability 必须在 `[0, 1]` 内，Qwen3-ASR 的 probability 为 null。
-- 局部修复保留符合范围和顺序的原始精度，包括正时长亚毫秒 item。部分越界或重叠的 item 按块边界和前一保留 item 的结束时间裁剪，完全越界或在块尾耗尽后无法保留的 item 直接移除。越界的零时长 item 不触发局部重试。
+- 在任何重试或修复前校验 Provider candidate 的有限数值、`end >= start`、合法 probability 和严格字符归属。非 null probability 必须在 `[0, 1]` 内，Cohere 的 probability 为 null。
+- 局部修复保留符合范围和顺序的原始精度，包括正时长亚毫秒 item。部分越界或重叠的 item 按块边界和前一保留 item 的结束时间裁剪，完全越界或在块尾耗尽后无法保留的 item 直接移除。
 - 边界内的零时长 item 和重叠后没有正时长的 item 组成连续串。每串至多四项时归入相邻的正时长 item，优先选择未被分句标点隔开的相邻项，其次比较时间距离，距离相同取前项。归并保留目标时间范围，probability 取所有已知值的最小值。超过四项或没有正时长邻项的串移除。
 - 移除 item 时只移除它拥有的字符，保留其余标点和空白。归并时从清理后的源文本取连续片段，保留项间空格。只有可跳过字符残留且无 item 时，规范为文本和 item 均为空的 chunk。
 - 修复只发生在接受 Provider candidate 时。accepted item 与 workspace、公共结果中的 item 始终满足 `0 <= start < end <= duration`、`start >= previous_end` 和非空 item 文本。读取缓存或公共产物时严格校验字段，禁止用强制转换修补错误。

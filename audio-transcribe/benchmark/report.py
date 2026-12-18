@@ -7,7 +7,7 @@ import statistics
 from pathlib import Path
 from typing import Any
 
-from benchmark import COHERE, LANGUAGES, MINUTES, MODES, PROVIDERS
+from benchmark import LANGUAGES, MINUTES, MODES, PROVIDERS
 from benchmark.metrics import COMPARISON_POLICY
 from scripts.io_utils import write_bytes_atomic, write_json_atomic
 
@@ -119,46 +119,10 @@ def _validate_environment(value: Any) -> dict[str, Any]:
 
 
 def _validate_model_configuration(provider: str, value: Any) -> dict[str, Any]:
-    if provider in COHERE:
-        from benchmark.cohere import Cohere
+    from benchmark.cohere import Cohere
 
-        if value != Cohere(provider).config:
-            raise ValueError("Cohere configuration changed; use a new report path.")
-        return value
-    fields = (
-        {"model", "device", "compute_type", "cpu_threads", "num_workers"}
-        if provider == "faster-whisper"
-        else {"model", "aligner", "device", "dtype", "batch_size", "max_new_tokens"}
-    )
-    if not isinstance(value, dict) or set(value) != fields:
-        raise ValueError("Benchmark model configuration is invalid")
-    identities = [value["model"]]
-    if provider == "qwen3-asr":
-        identities.append(value["aligner"])
-    if any(
-        not isinstance(identity, dict)
-        or set(identity) != {"repo", "revision", "logical_id"}
-        or any(
-            not isinstance(identity[field], str) or not identity[field]
-            for field in identity
-        )
-        for identity in identities
-    ):
-        raise ValueError("Benchmark model identity is invalid")
-    string_fields = (
-        ("device", "compute_type")
-        if provider == "faster-whisper"
-        else ("device", "dtype")
-    )
-    integer_fields = (
-        ("cpu_threads", "num_workers")
-        if provider == "faster-whisper"
-        else ("batch_size", "max_new_tokens")
-    )
-    if any(
-        not isinstance(value[field], str) or not value[field] for field in string_fields
-    ) or any(not _positive_int(value[field]) for field in integer_fields):
-        raise ValueError("Benchmark model loading parameters are invalid")
+    if value != Cohere(provider).config:
+        raise ValueError("Cohere configuration changed; use a new report path.")
     return value
 
 
@@ -492,7 +456,7 @@ def summarize(report: dict[str, Any]) -> str:
         "",
         "Each provider uses a persistent worker process. Every model configuration is warmed with the same sample and mode immediately before its first measured run in that worker session, and the prepared model is then reused.",
         "",
-        "Memory and GPU-memory usage are not measured or compared. Device memory totals below describe hardware capacity only.",
+        "GPU runs record PyTorch peak allocated and reserved memory in JSON. Device totals below describe hardware capacity.",
         "",
         "## Test device",
         "",

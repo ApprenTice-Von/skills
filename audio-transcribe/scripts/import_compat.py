@@ -20,7 +20,7 @@ def describe_import_error(module: str, exc: Exception) -> str:
         category = "required-dependency-missing"
     else:
         category = "import-compatibility"
-    packages = {"qwen_asr": "qwen-asr", "huggingface_hub": "huggingface-hub"}
+    packages = {"huggingface_hub": "huggingface-hub"}
     package = packages.get(module.split(".")[0], module.split(".")[0])
     return (
         f"importing={module}; package={package}; category={category}; "

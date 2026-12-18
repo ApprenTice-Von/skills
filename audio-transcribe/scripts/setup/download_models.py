@@ -12,7 +12,7 @@ from scripts.process_logging import ProcessLogger, SetupError
 DOWNLOAD_SCRIPT = (
     "import sys; "
     "from huggingface_hub import snapshot_download; "
-    "snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2], local_dir=sys.argv[3])"
+    "snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2], local_dir=sys.argv[-1], allow_patterns=sys.argv[3:-1] or None)"
 )
 
 
@@ -40,7 +40,15 @@ def download_model(
     backup_dir = model_dir.with_name(f".{model_dir.name}.old")
     try:
         logger.run(
-            [python, "-c", DOWNLOAD_SCRIPT, repo_id, revision, temporary_dir],
+            [
+                python,
+                "-c",
+                DOWNLOAD_SCRIPT,
+                repo_id,
+                revision,
+                *(weight_patterns if require_all else ()),
+                temporary_dir,
+            ],
             f"Download model {repo_id}@{revision}",
             env=env,
         )

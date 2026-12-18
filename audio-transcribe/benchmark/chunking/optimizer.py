@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Iterable
 
-from scripts.asr.chunking.timeline import Timeline
+from benchmark.chunking.timeline import Timeline
 
 
 @dataclass(frozen=True)

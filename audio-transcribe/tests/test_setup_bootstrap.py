@@ -7,7 +7,7 @@ from scripts.process_logging import ProcessResult, SetupError
 from scripts.setup import bootstrap, environment, install_core, install_model
 
 
-@pytest.mark.parametrize("profile", [None, "cpu", "qwen3-asr"])
+@pytest.mark.parametrize("profile", [None, "cpu", "cuda"])
 def test_setup_syncs_only_selected_environment_and_verifies_without_models(
     tmp_path, monkeypatch, profile
 ):
@@ -42,8 +42,8 @@ def test_setup_syncs_only_selected_environment_and_verifies_without_models(
     )
     monkeypatch.setattr(
         install_model,
-        "verify_qwen3_asr_environment",
-        lambda *args: verified.append("qwen3-asr"),
+        "verify_cuda_environment",
+        lambda *args: verified.append("cuda"),
     )
     monkeypatch.setattr(
         install_core,
@@ -74,10 +74,8 @@ def test_setup_cli_forwards_environment_and_data_dir(monkeypatch, tmp_path):
     monkeypatch.setattr(
         bootstrap, "run_setup", lambda **kwargs: received.append(kwargs)
     )
-    assert (
-        bootstrap.main(["--environment", "qwen3-asr", "--data-dir", str(tmp_path)]) == 0
-    )
-    assert received == [{"environment": "qwen3-asr", "data_dir": tmp_path}]
+    assert bootstrap.main(["--environment", "cuda", "--data-dir", str(tmp_path)]) == 0
+    assert received == [{"environment": "cuda", "data_dir": tmp_path}]
 
 
 def test_unsupported_environment_is_rejected_before_writes(tmp_path):
