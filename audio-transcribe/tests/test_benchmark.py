@@ -358,7 +358,7 @@ def test_linear_memory_distance_and_language_normalization() -> None:
     assert compare_text("你 好", "你好", "zh")["difference_rate"] == 0
     assert compare_text("Hello, WORLD!", "hello world", "en")["difference_rate"] == 0
     assert compare_text("", "", "en")["difference_rate"] is None
-    comparison = compare_text("Ａ，臺灣！", "A 台湾", "zh")
+    comparison = compare_text("Ａ，臺灣！", "A 臺灣", "zh")
     assert comparison["difference_rate"] == 0
     assert comparison["project_punctuation"] == 2
     assert comparison["native_punctuation"] == 0
@@ -418,8 +418,8 @@ def test_reference_comparison_uses_reference_denominator_and_symmetric_t2s() -> 
     assert comparison["edit_distance"] == 1
     assert comparison["reference_units"] == 2
     assert comparison["error_rate"] == 0.5
-    assert compare_reference("臺灣", "台湾", "zh")["error_rate"] == 0
-    assert compare_reference("台湾", "臺灣", "zh")["error_rate"] == 0
+    assert compare_reference("臺灣", "台湾", "zh")["error_rate"] == 1
+    assert compare_reference("台湾", "臺灣", "zh")["error_rate"] == 1
     english = compare_reference("It's O’Brien", "IT'S O’Brien", "en")
     assert english["error_rate"] == 0
     assert english["reference_units"] == 2

@@ -118,7 +118,6 @@ def test_main_skips_no_speech_without_publishing_manifest(
     original = transcribe.run_transcribe
     args = [str(audio), "--data-dir", str(data_dir), "--provider", "cohere"]
     message = "No recognizable speech remained after transcription."
-    args.extend(["--language", "zh"])
 
     def engine(*_args):
         return AlignedTranscript("嗯。", (AlignmentItem("嗯", 101.36, 101.36),))

@@ -78,7 +78,6 @@ def test_invalid_installation_cannot_reuse_public_cache(installed_models, tmp_pa
         return AlignedTranscript("ok", (AlignmentItem("ok", 0, 0.5, None),))
 
     options = dict(
-        language="en",
         provider="cohere-nano",
         decoder=lambda _: [0.0] * 16000,
         engine=engine,

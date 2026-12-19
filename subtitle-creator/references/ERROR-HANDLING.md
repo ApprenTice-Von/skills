@@ -27,7 +27,7 @@
 - 项目文件缺失或声明无效：修复项目文件；uv 不可用、Python 版本或子进程错误：诊断工具和解释器，不自动删除现有 `.venv`。
 - baseline、工作副本和时间轴错误属于任务数据问题，按上表恢复，不运行 setup。
 
-检查器和 setup 复用 `contract_check.py`，根据 `pyproject.toml` 要求检查 distribution 版本和 `load_result`、`TranscriptionResult`、`ResultValidationError`、`PUBLIC_SCHEMA_VERSION=4`。缺 `packaging` 时仍报告 API 和其他检查结果。`uv pip check` 只验证已安装包之间的一致性，不能代替项目声明检查；实际绑定仍验证完整公共 bundle。
+检查器和 setup 复用 `contract_check.py`，根据 `pyproject.toml` 要求检查 distribution 版本和 `load_result`、`TranscriptionResult`、`ResultValidationError`、`PUBLIC_SCHEMA_VERSION=5`。缺 `packaging` 时仍报告 API 和其他检查结果。`uv pip check` 只验证已安装包之间的一致性，不能代替项目声明检查；实际绑定仍验证完整公共 bundle。
 
 ## 日志与文件系统
 

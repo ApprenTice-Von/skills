@@ -4,7 +4,7 @@
 
 ## 使用边界
 
-默认优先使用 Cohere Transcribe 2（CUDA），其次使用 Nano（CPU）。自动模式输出语言码 `und`，表示语言未确定。需要简体中文时请指定 `--language zh`。
+默认优先使用 Cohere Transcribe 2（CUDA），其次使用 Nano（CPU）。模型自动识别语音，保留中文简繁写法。Lingua 在本地根据转写全文判断主要语种，无法判断时标为 `und`。
 
 - 输入音频必须已存在于本地；本 Skill 不下载媒体，也不修改其他 Skill 的结果。
 - 公共结果由 `manifest.json` 和 `transcript.json` 组成，可一起复制或移动，无需携带日志、workspace 或原音频。`manifest.json` 是唯一公开入口，只读且必须通过 `audio_transcribe_contract.load_result()` 验证后读取。

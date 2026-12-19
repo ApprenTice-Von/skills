@@ -24,7 +24,7 @@ uv run --no-sync python -m benchmark.prepare_audio --pin-sha256
 
 Reference 以公版原著底本为正文来源，并用 Qwen3-ASR 的 `project-slicing` 和 `provider-native` 去重输出辅助定位，再对底本外口播、朗读/底本冲突和 16、64 分钟截点进行局部人工听校。4 分钟截点用本地 faster-whisper-small 分别转写切点两侧的短片段，与底本核对。人工听校并非对整段录音进行了全量逐字听写式校订；因此该 Reference 是固定评估基准，而不是完整录音 ground truth，Reference CER/WER 也不应表述为绝对准确率。
 
-中文 hypothesis 与 reference 对称执行 NFKC、OpenCC `t2s`，再删除 Unicode 空白和标点，以 reference 字符数为 CER 分母。英文两侧执行 NFKC、`casefold` 后提取 Unicode 单词，保留词内 `'` 和 `’`，以 reference 词数为 WER 分母。标点单独按 Unicode 标点计数。
+中文 hypothesis 与 reference 对称执行 NFKC，再删除 Unicode 空白和标点，以 reference 字符数为 CER 分母。英文两侧执行 NFKC、`casefold` 后提取 Unicode 单词，保留词内 `'` 和 `’`，以 reference 词数为 WER 分母。标点单独按 Unicode 标点计数。
 
 ## Cohere 迁移对照
 
@@ -32,7 +32,7 @@ Reference 以公版原著底本为正文来源，并用 Qwen3-ASR 的 `project-s
 
 模型与生产共用安装目录和[推理模块](../scripts/asr/cohere.py)。旧模型对照可在提交 `4529525` 复现，原 Cohere 对照对应 `0bb449d`。历史产物留作分析，切换代码或依赖后另开报告。
 
-- `cohere` 使用 CUDA BF16，每批最多 8 片。`cohere-nano` 使用 CPU FP32，每批最多 4 片。两者均设置 PyTorch 24 线程。语言参数只选择样本和评分，模型使用自动语言。原始正文保存在 JSON，OpenCC 只参与评分。
+- `cohere` 使用 CUDA BF16，每批最多 8 片。`cohere-nano` 使用 CPU FP32，每批最多 4 片。两者均设置 PyTorch 24 线程。语言参数只选择样本和评分，模型使用自动语言。原始正文保存在 JSON，简繁差异计入中文错误率。
 - `project-slicing` 用 benchmark 专用 Silero VAD 和固定片数规划器，片数为实际秒数除以 32 向上取整，片长限制 15–35 秒。`provider-native` 使用锁定版本特征提取器的原生能量切点，最长 35 秒。两种模式按顺序分批生成和对齐，使用真实采样位置计算跨片时间，不经过生产 artifact 发布。比较范围是两种切片方案，不能直接当成生产端到端耗时。
 - JSON 分列解码、VAD、切片和推理耗时，记录切点、每片首尾词时间、对齐异常及未对齐词数。异常计入诊断，不自动丢弃正文。GPU 还记录模型加载后的可用显存与本轮 PyTorch 峰值已分配、预留显存（MiB）。预留值不包括驱动和其他进程。显存不足时保留失败记录，不降批量或换模型。
 

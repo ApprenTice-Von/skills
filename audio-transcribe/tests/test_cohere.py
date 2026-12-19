@@ -20,17 +20,16 @@ def test_decode_preserves_samples(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("language", "word", "expected"),
-    [(None, "你好", "你好你好"), ("en", "hello", "hello hello")],
+    ("compact", "word", "expected"),
+    [(True, "你好", "你好你好"), (False, "hello", "hello hello")],
 )
-def test_native_batch_offsets_and_silence(monkeypatch, language, word, expected):
+def test_native_batch_offsets_and_silence(monkeypatch, compact, word, expected):
     monkeypatch.setitem(
         sys.modules, "torch", SimpleNamespace(manual_seed=lambda _: None)
     )
     model = object.__new__(CohereRuntime)
     model.config = {"batch_size": 2, "seed": 0}
-    model.language = language
-    model._compact_script = lambda _: True
+    model._compact_script = lambda _: compact
     model.split = lambda _: [range(16001), range(16002), range(16000)]
     row = dict(
         text=word,

@@ -8,7 +8,7 @@ BASE_IMPORTS = (
     "av",
     "ffmpeg_binaries",
     "numpy",
-    "opencc",
+    "lingua",
 )
 
 TORCH_IMPORTS = (

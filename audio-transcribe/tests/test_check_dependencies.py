@@ -114,7 +114,7 @@ def test_report_has_provider_statuses_and_stable_shape(
         {"id", "status", "expected", "actual", "message", "fix"} <= set(item)
         for item in report["checks"]
     )
-    assert "opencc" in BASE_IMPORTS
+    assert "lingua" in BASE_IMPORTS
     assert set(TORCH_IMPORTS) == {"torch", "torchaudio"}
     assert "transformers" in COHERE_IMPORTS
     checked_imports = {
@@ -157,7 +157,7 @@ def test_cohere_cuda_repair_distinguishes_build_driver_and_probe_failure(
 
 def test_missing_core_import_blocks_all_providers() -> None:
     import_status = {module: True for module in BASE_IMPORTS + TORCH_IMPORTS}
-    import_status["opencc"] = False
+    import_status["lingua"] = False
 
     providers = check_dependencies.provider_readiness(
         import_status,
