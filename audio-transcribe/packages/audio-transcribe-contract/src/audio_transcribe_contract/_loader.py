@@ -71,7 +71,6 @@ def _load_result_from_manifest(
         audio_id=manifest["audio"]["id"],
         config_digest=request["config_digest"],
         provider=request["provider"],
-        language=request["language"],
         duration=duration,
     )
     transcript = _validate_transcript(transcript_payload, duration)

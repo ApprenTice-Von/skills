@@ -183,7 +183,6 @@ def _validate_manifest(
     str,
     str,
     str,
-    str,
     float,
 ]:
     if not _is_public_schema(payload.get("schema_version")):
@@ -212,11 +211,8 @@ def _validate_manifest(
     audio_id = _sha256(audio.get("id"), "audio.id")
     config_digest = _sha256(request.get("config_digest"), "request.config_digest")
     provider = request.get("provider")
-    language = request.get("language")
     if not isinstance(provider, str) or not provider:
         raise ResultValidationError("request.provider must be a non-empty string.")
-    if not isinstance(language, str) or not language:
-        raise ResultValidationError("request.language must be a non-empty string.")
     canonical_request = {
         key: value for key, value in request.items() if key != "config_digest"
     }
@@ -231,7 +227,6 @@ def _validate_manifest(
         audio_id,
         config_digest,
         provider,
-        language,
         duration,
     )
 
@@ -243,7 +238,6 @@ def _validate_common_artifact(
     audio_id: str,
     config_digest: str,
     provider: str,
-    language: str,
     duration: float,
 ) -> None:
     if not _is_public_schema(payload.get("schema_version")):
@@ -255,8 +249,9 @@ def _validate_common_artifact(
         raise ResultValidationError(f"{name} result identity does not match manifest.")
     if payload.get("provider") != provider:
         raise ResultValidationError(f"{name} provider does not match manifest.")
-    if payload.get("language") != language:
-        raise ResultValidationError(f"{name} language does not match manifest.")
+    language = payload.get("language")
+    if not isinstance(language, str) or not language.strip():
+        raise ResultValidationError(f"{name}.language must be a non-empty string.")
     artifact_duration = _finite_nonnegative(payload.get("duration"), f"{name}.duration")
     if artifact_duration != duration:
         raise ResultValidationError(f"{name} duration does not match manifest.")
