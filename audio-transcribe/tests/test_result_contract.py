@@ -178,7 +178,7 @@ def test_transcript_objects_are_recursively_strict(
 
 
 @pytest.mark.parametrize("target", ["manifest", "transcript"])
-@pytest.mark.parametrize("version", [1, 3])
+@pytest.mark.parametrize("version", [1, 3, 4])
 def test_unsupported_public_schema_is_rejected_even_with_valid_digests(
     workspace_tmp_path: Path, target: str, version: int
 ) -> None:
@@ -219,7 +219,7 @@ def test_public_typed_dict_key_boundaries() -> None:
     assert request.__required_keys__ == {
         "config_digest",
         "provider",
-        "language",
+        "language_detection",
         "alignment_policy",
         "provider_identity",
         "execution_policy",
@@ -420,6 +420,7 @@ PROVENANCE_FIELDS = (
     "planning_parameters",
     "alignment_policy",
     "text_normalization",
+    "language_detection",
 )
 
 
@@ -552,7 +553,7 @@ def test_artifact_symlink_cannot_escape_result(workspace_tmp_path: Path) -> None
         ("transcript", lambda value: value.__setitem__("schema_version", True)),
         ("transcript", lambda value: value.__setitem__("audio_id", "b" * 64)),
         ("transcript", lambda value: value.__setitem__("provider", "qwen3-asr")),
-        ("transcript", lambda value: value.__setitem__("language", "en")),
+        ("transcript", lambda value: value.__setitem__("language", " ")),
         ("transcript", lambda value: value.__setitem__("duration", 2.0)),
         ("transcript", lambda value: value.__setitem__("config_digest", "b" * 64)),
         ("transcript", lambda value: value.__setitem__("duration", True)),

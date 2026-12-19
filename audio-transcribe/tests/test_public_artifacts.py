@@ -52,7 +52,7 @@ def _publication_inputs(
     *,
     provider: str = "cohere-nano",
 ) -> tuple[dict[str, object], dict[str, object]]:
-    canonical_request = resolved_request(provider, "en")
+    canonical_request = resolved_request(provider)
     audio_id = "a" * 64
     config_digest = canonical_sha256(canonical_request)
     write_workspace_result(
@@ -63,7 +63,6 @@ def _publication_inputs(
         items=[AlignmentItem("ok", 0.0, 0.5, None)],
         duration=1.0,
         provider=provider,
-        language="en",
     )
     (result_dir / "transcribe.log").write_text("test\n", encoding="utf-8")
     return (
@@ -301,7 +300,6 @@ def test_content_identity_reuses_result_after_input_rename(
 
     first_manifest = run_transcribe(
         first,
-        language="zh",
         provider="cohere-nano",
         results_dir=results,
         decoder=lambda _path: _samples(),
@@ -310,7 +308,6 @@ def test_content_identity_reuses_result_after_input_rename(
     first.rename(second)
     second_manifest = run_transcribe(
         second,
-        language="zh",
         provider="cohere-nano",
         results_dir=results,
         decoder=lambda _path: _samples(),
@@ -323,7 +320,6 @@ def test_content_identity_reuses_result_after_input_rename(
     assert manifest["request"]["provider"] == "cohere-nano"
     assert manifest["request"]["text_normalization"] == {
         "unicode_normalization": "NFKC",
-        "zh_conversion": "OpenCC t2s",
     }
     assert manifest["request"]["alignment_policy"] == {
         "timestamp_resolution_ms": 0,
@@ -363,7 +359,6 @@ def test_production_reuses_bundle_without_private_state(
     audio.write_bytes(b"audio")
     calls: list[int] = []
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "decoder": lambda _path: _samples(),
         "engine": _engine_calls(calls),
@@ -399,7 +394,6 @@ def test_first_success_log_is_complete_and_cache_calls_do_not_modify_it(
         )
 
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "results_dir": results,
         "decoder": lambda _path: _samples(),
@@ -429,7 +423,6 @@ def test_failed_attempt_log_is_replaced_by_first_success(
         raise RuntimeError("expected failure")
 
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "results_dir": results,
         "decoder": lambda _path: _samples(),
@@ -452,7 +445,6 @@ def test_malformed_manifest_is_republished_from_workspace(
     audio.write_bytes(b"audio")
     calls: list[int] = []
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "results_dir": workspace_tmp_path / "results",
         "decoder": lambda _path: _samples(),
@@ -476,7 +468,6 @@ def test_missing_cache_falls_back_to_inference(
     audio.write_bytes(b"audio")
     calls: list[int] = []
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "results_dir": workspace_tmp_path / "results",
         "decoder": lambda _path: _samples(),
@@ -561,7 +552,6 @@ def test_valid_manifest_for_other_identity_is_not_republished(
     audio_path = workspace_tmp_path / "audio.bin"
     audio_path.write_bytes(b"audio")
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "results_dir": workspace_tmp_path / "results",
         "decoder": lambda _path: _samples(),
@@ -573,8 +563,7 @@ def test_valid_manifest_for_other_identity_is_not_republished(
         manifest["audio"]["id"] = "f" * 64
     else:
         request = manifest["request"]
-        request["language"] = "en"
-        request["provider_identity"]["language"] = "en"
+        request["language_detection"]["accuracy"] = "low"
         request["config_digest"] = canonical_sha256(
             {key: value for key, value in request.items() if key != "config_digest"}
         )
@@ -604,7 +593,6 @@ def test_sample_precision_segment_end_recovers_identically(
         items=[AlignmentItem("末", 6.08, duration, None)],
         duration=duration,
         provider="cohere-nano",
-        language="zh",
     )
     (result_dir / "transcribe.log").write_text("test\n", encoding="utf-8")
 
@@ -640,7 +628,7 @@ def test_sample_precision_segment_end_recovers_identically(
     assert read_json(manifest_path)["artifact_sha256"] == manifest["artifact_sha256"]
 
 
-def test_specified_language_does_not_run_vad_for_engine(
+def test_automatic_transcription_does_not_run_vad_for_engine(
     workspace_tmp_path: Path,
 ) -> None:
     audio = workspace_tmp_path / "audio.bin"
@@ -648,7 +636,6 @@ def test_specified_language_does_not_run_vad_for_engine(
 
     run_transcribe(
         audio,
-        language="zh",
         provider="cohere-nano",
         results_dir=workspace_tmp_path / "results",
         decoder=lambda _path: _samples(),
@@ -663,7 +650,6 @@ def test_invalid_workspace_without_manifest_is_rebuilt(
     audio.write_bytes(b"audio")
     calls: list[int] = []
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "results_dir": workspace_tmp_path / "results",
         "decoder": lambda _path: _samples(),
@@ -689,7 +675,6 @@ def test_missing_public_artifact_is_rebuilt_without_inference(
     audio.write_bytes(b"audio")
     calls: list[int] = []
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "results_dir": workspace_tmp_path / "results",
         "decoder": lambda _path: _samples(),
@@ -759,7 +744,7 @@ def test_workspace_without_current_fields_is_rejected(
         lambda workspace: workspace.__setitem__("provider", 1),
         lambda workspace: workspace.__setitem__("provider", "cohere"),
         lambda workspace: workspace.__setitem__("language", []),
-        lambda workspace: workspace.__setitem__("language", "zh"),
+        lambda workspace: workspace.__setitem__("language", "invalid"),
         lambda workspace: workspace["items"][0].__setitem__("extra", True),
         lambda workspace: workspace["items"][0].__setitem__("start", "0.0"),
         lambda workspace: workspace["items"][0].__setitem__("end", 0.0),
@@ -844,7 +829,6 @@ def test_recovery_republishes_workspace_that_changes_published_digest(
     audio = workspace_tmp_path / "audio.bin"
     audio.write_bytes(b"audio")
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "results_dir": workspace_tmp_path / "results",
         "decoder": lambda _path: _samples(),
@@ -905,7 +889,6 @@ def test_empty_result_never_publishes_complete_manifest(
     with pytest.raises(NoSpeechDetectedError, match="No recognizable speech"):
         run_transcribe(
             audio,
-            language="en",
             provider="cohere-nano",
             results_dir=results,
             decoder=lambda _path: _samples(),
@@ -923,7 +906,6 @@ def test_fake_engine_uses_provider_acceptance_boundary(
 
     manifest_path = run_transcribe(
         audio,
-        language="en",
         provider="cohere-nano",
         results_dir=workspace_tmp_path / "results",
         decoder=lambda _path: _samples(),
@@ -953,18 +935,17 @@ def test_workspace_normalizes_public_text_and_items(workspace_tmp_path: Path) ->
         items=[AlignmentItem("Ａ臺灣。", 0.0, 0.5, None)],
         duration=1.0,
         provider="cohere-nano",
-        language="zh",
     )
 
     workspace = read_json(workspace_path)
     assert workspace["audio_id"] == "a" * 64
     assert workspace["config_digest"] == "b" * 64
     assert "schema_version" not in workspace
-    assert workspace["text"] == "A台湾。"
-    assert workspace["items"][0]["text"] == "A台湾。"
+    assert workspace["text"] == "A臺灣。"
+    assert workspace["items"][0]["text"] == "A臺灣。"
 
 
-def test_workspace_projects_phrase_normalization_onto_items(
+def test_workspace_preserves_traditional_characters_across_items(
     workspace_tmp_path: Path,
 ) -> None:
     workspace_path = workspace_tmp_path / "result.json"
@@ -980,12 +961,11 @@ def test_workspace_projects_phrase_normalization_onto_items(
         ],
         duration=1.0,
         provider="cohere-nano",
-        language="zh",
     )
 
     assert read_json(workspace_path)["items"] == [
-        {"text": "仿", "start": 0.0, "end": 0.2, "probability": None},
-        {"text": "佛", "start": 0.2, "end": 0.5, "probability": None},
+        {"text": "彷", "start": 0.0, "end": 0.2, "probability": None},
+        {"text": "彿", "start": 0.2, "end": 0.5, "probability": None},
     ]
 
 
@@ -1002,7 +982,6 @@ def test_workspace_merges_items_for_length_changing_normalization(
         items=[AlignmentItem("㍿", 0.1, 0.6, None)],
         duration=1.0,
         provider="cohere-nano",
-        language="en",
     )
 
     workspace = read_json(workspace_path)
@@ -1012,7 +991,7 @@ def test_workspace_merges_items_for_length_changing_normalization(
     ]
 
 
-def test_non_zh_workspace_only_applies_nfkc(workspace_tmp_path: Path) -> None:
+def test_workspace_detects_chinese_after_nfkc(workspace_tmp_path: Path) -> None:
     workspace_path = workspace_tmp_path / "result.json"
 
     write_workspace_result(
@@ -1023,10 +1002,10 @@ def test_non_zh_workspace_only_applies_nfkc(workspace_tmp_path: Path) -> None:
         items=[AlignmentItem("Ａ臺灣", 0.0, 0.5, None)],
         duration=1.0,
         provider="cohere-nano",
-        language="yue",
     )
 
     assert read_json(workspace_path)["text"] == "A臺灣"
+    assert read_json(workspace_path)["language"] == "zh"
 
 
 def test_cache_hit_and_workspace_recovery_avoid_duplicate_manifest_and_workspace_reads(
@@ -1041,7 +1020,6 @@ def test_cache_hit_and_workspace_recovery_avoid_duplicate_manifest_and_workspace
     audio = workspace_tmp_path / "audio.bin"
     audio.write_bytes(b"audio")
     kwargs = {
-        "language": "zh",
         "provider": "cohere-nano",
         "results_dir": workspace_tmp_path / "results",
         "decoder": lambda _path: _samples(),

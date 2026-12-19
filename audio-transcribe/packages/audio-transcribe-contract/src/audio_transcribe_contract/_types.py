@@ -6,7 +6,7 @@ type JsonValue = (
     None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
 )
 type _JsonNumber = int | float
-PUBLIC_SCHEMA_VERSION = 4
+PUBLIC_SCHEMA_VERSION = 5
 
 
 class _Audio(TypedDict):
@@ -20,7 +20,7 @@ class _Audio(TypedDict):
 class _Request(TypedDict):
     config_digest: str
     provider: str
-    language: str
+    language_detection: dict[str, JsonValue]
     alignment_policy: dict[str, JsonValue]
     provider_identity: dict[str, JsonValue]
     execution_policy: dict[str, JsonValue]
@@ -38,7 +38,7 @@ class _ArtifactDigests(TypedDict):
 
 
 class ResultManifest(TypedDict):
-    schema_version: Literal[4]
+    schema_version: Literal[5]
     status: Literal["complete"]
     audio: _Audio
     request: _Request
@@ -47,7 +47,7 @@ class ResultManifest(TypedDict):
 
 
 class _PublicArtifact(TypedDict):
-    schema_version: Literal[4]
+    schema_version: Literal[5]
     audio_id: str
     config_digest: str
     provider: str

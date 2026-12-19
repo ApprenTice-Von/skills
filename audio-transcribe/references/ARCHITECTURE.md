@@ -7,7 +7,7 @@
 ```text
 本地音频 -> SHA-256 与 ready Provider -> 解析缓存
   -> resolved request 与 config_digest -> 完整公共结果复用或 workspace 恢复
-  -> 按需整段推理 -> alignment 接受与文字规范化 -> 句子分段
+  -> 按需整段推理 -> alignment 接受与文字规范化 -> 全文语种检测 -> 句子分段
   -> 候选 bundle 验证 -> 正文发布 -> manifest 最后发布
 ```
 
@@ -22,6 +22,7 @@
 | `scripts/asr/errors.py` | 无可识别语音的共享异常 |
 | `scripts/asr/cohere.py` | 模型加载、原生切片、生成和词级对齐 |
 | `scripts/asr/alignment.py` | alignment 接受、字符归属、时间戳修复、偏移与验证 |
+| `scripts/language_detection.py` | Lingua 候选语种、检测策略和全文语种判断 |
 | `scripts/artifacts.py` | 候选 bundle、自验证、锁与 manifest-last 发布 |
 | `scripts/model_identity.py`、`model_artifacts.py`、`setup/` | 本地模型身份和环境安装校验 |
 | `packages/audio-transcribe-contract/` | 独立于模型运行时的公共类型及只读 loader |
@@ -32,23 +33,25 @@
 - `config_digest` 是 canonical resolved request 的 SHA-256，包含实际模型 revision、执行策略、原生处理配置、alignment 和文字规范化字段，不是一次调用编号。
 - `audio_id + config_digest` 定位公共结果。正文 SHA-256 标识该次发布的完整文件字节；同身份的损坏修复可以重新发布不同正文。
 
-默认 PyAV 解码为 16 kHz 单声道 PCM，`input.json` 只缓存采样数并绑定音频和解码依赖。命中仍核对模型安装和公共结果。省略语言时，Provider 身份记录 `auto`，公共语言码使用 `und`（未确定）。明确指定的代码原样参与身份。两者不复用同一转写。
+默认 PyAV 解码为 16 kHz 单声道 PCM，`input.json` 只缓存采样数并绑定音频和解码依赖。命中仍核对模型安装和公共结果。Cohere 自动识别语音。请求的 `language_detection` 记录检测器、版本、候选语种及精度模式并参与配置摘要，检测结果只写入转写正文和私有快照。
 
-生产调用 Cohere 的原生能量切片，逐批生成并对齐，按每片实际采样数累计全局时间偏移。显式中文、日文或自动模式中以中日文字为主的正文直接拼接，其余使用空格。对齐失败或存在未对齐词时停止发布。项目 VAD 和切片规划仅供 [benchmark](../benchmark/README.md) 对照使用。
+生产调用 Cohere 的原生能量切片，逐批生成并对齐，按每片实际采样数累计全局时间偏移。以中日文字为主的正文直接拼接，其余使用空格。对齐失败或存在未对齐词时停止发布。项目 VAD 和切片规划仅供 [benchmark](../benchmark/README.md) 对照使用。
 
 ## Alignment 与规范化
 
-整段推理结果按音频总时长校验并修复时间戳，规则见[接受与规范化约束](DEVELOPMENT.md#alignment-接受与规范化)。修复策略参与配置摘要。公开文字统一 NFKC，仅 `zh` 再执行 OpenCC `t2s`。规范化通过字符归属反向投影至 items，不使用全局文本替换。句子分段从合法 alignment 生成，保留时间精度；SRT 毫秒取整属于字幕消费者。
+整段推理结果按音频总时长校验并修复时间戳，规则见[接受与规范化约束](DEVELOPMENT.md#alignment-接受与规范化)。修复策略参与配置摘要。公开文字统一 NFKC，保留简繁写法。规范化通过字符归属反向投影至 items，不使用全局文本替换。句子分段从合法 alignment 生成，保留时间精度；SRT 毫秒取整属于字幕消费者。
+
+Lingua 在 Cohere 支持的 14 种语言中对规范化全文检测一次。`transcript.language` 使用小写 ISO 639-1 代码，无法判断时为 `und`。混合语音只记录全文主要语种，不影响转写和时间戳。
 
 ## 私有 workspace
 
-`results/<audio_id>/<provider>-<language>-<config_digest>/workspace/result.json` 保存规范化文字和全局 items，损坏或结构不兼容时重新推理。
+`results/<audio_id>/<provider>-<config_digest>/workspace/result.json` 保存语种、规范化文字和全局 items，损坏或结构不兼容时重新推理。
 
 ## 公共 contract 与发布
 
-`audio-transcribe-contract` 0.4.1 接受公共 schema 4。两个公共文件可保持字节和相对路径一起移动，不依赖模型、原音频或 workspace。旧 schema 不自动迁移、不删除；需要新格式时重新运行生产入口。
+`audio-transcribe-contract` 0.5.0 接受公共 schema 5。两个公共文件可保持字节和相对路径一起移动，不依赖模型、原音频或 workspace。旧 schema 不自动迁移、不删除；需要新格式时重新运行生产入口。
 
-manifest 包含音频身份、resolved request、正文相对路径及 SHA-256；正文包含一致的身份、Provider、语言、duration、`segments` 与 `items`。消费者必需字段严格验证；六类来源配置为有限 JSON 对象并参与 canonical digest，loader 不解释生产端模型、batch、worker 或切片策略。生产端负责实际配置合法性。
+manifest 包含音频身份、resolved request、正文相对路径及 SHA-256；正文包含一致的身份、Provider、语言、duration、`segments` 与 `items`。消费者必需字段严格验证；七类来源配置为有限 JSON 对象并参与 canonical digest，loader 不解释生产端模型、batch、worker 或切片策略。生产端负责实际配置合法性。
 
 `load_result()` 完整校验形状、摘要、路径包含关系、时间轴和跨文件身份，返回内存 snapshot。`load_manifest()` 只校验元数据与路径，不能认证正文。修改返回对象不写回磁盘。
 

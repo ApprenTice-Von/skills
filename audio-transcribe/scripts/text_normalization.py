@@ -1,17 +1,7 @@
-from __future__ import annotations
-
 import unicodedata
 
-from opencc import OpenCC
-
-TEXT_NORMALIZATION_POLICY = {
-    "unicode_normalization": "NFKC",
-    "zh_conversion": "OpenCC t2s",
-}
-
-_T2S = OpenCC("t2s")
+TEXT_NORMALIZATION_POLICY = {"unicode_normalization": "NFKC"}
 
 
-def normalize_transcript_text(text: str, language: str) -> str:
-    normalized = unicodedata.normalize("NFKC", text)
-    return _T2S.convert(normalized) if language == "zh" else normalized
+def normalize_transcript_text(text: str) -> str:
+    return unicodedata.normalize("NFKC", text)

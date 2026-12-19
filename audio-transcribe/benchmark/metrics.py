@@ -14,15 +14,15 @@ from scripts.text_normalization import (
 COMPARISON_POLICY = {
     "wall_time": "worker round trip including WAV header lookup and transcription, without a configuration decode",
     "text_normalization": TEXT_NORMALIZATION_POLICY,
-    "zh_units": "remove Unicode whitespace and punctuation after NFKC and OpenCC t2s",
+    "zh_units": "remove Unicode whitespace and punctuation after NFKC",
     "en_units": "Unicode words after NFKC and casefold; preserve internal ' and ’",
-    "punctuation": "count Unicode punctuation after language normalization",
+    "punctuation": "count Unicode punctuation after NFKC",
     "mode_pairing": "pair project-slicing and provider-native by repetition; provider-native is the denominator",
 }
 
 
 def normalize_text(text: str, language: str) -> list[str]:
-    text = normalize_transcript_text(text, language)
+    text = normalize_transcript_text(text)
     if language == "zh":
         return [
             char
@@ -32,10 +32,10 @@ def normalize_text(text: str, language: str) -> list[str]:
     return re.findall(r"[^\W_]+(?:['’][^\W_]+)*", text.casefold(), re.UNICODE)
 
 
-def punctuation_count(text: str, language: str) -> int:
+def punctuation_count(text: str) -> int:
     return sum(
         unicodedata.category(char).startswith("P")
-        for char in normalize_transcript_text(text, language)
+        for char in normalize_transcript_text(text)
     )
 
 
@@ -94,8 +94,8 @@ def compare_text(project: str, native: str, language: str) -> dict[str, Any]:
         "native_units": len(native_units),
         "project_sha256": unit_digest(project_units),
         "native_sha256": unit_digest(native_units),
-        "project_punctuation": punctuation_count(project, language),
-        "native_punctuation": punctuation_count(native, language),
+        "project_punctuation": punctuation_count(project),
+        "native_punctuation": punctuation_count(native),
         "edit_distance": distance,
         "difference_rate": None if not native_units else distance / len(native_units),
     }
@@ -113,8 +113,8 @@ def compare_reference(hypothesis: str, reference: str, language: str) -> dict[st
         "reference_units": len(reference_units),
         "hypothesis_sha256": unit_digest(hypothesis_units),
         "reference_sha256": unit_digest(reference_units),
-        "hypothesis_punctuation": punctuation_count(hypothesis, language),
-        "reference_punctuation": punctuation_count(reference, language),
+        "hypothesis_punctuation": punctuation_count(hypothesis),
+        "reference_punctuation": punctuation_count(reference),
         "edit_distance": distance,
         "error_rate": distance / len(reference_units),
     }

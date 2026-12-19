@@ -1,13 +1,10 @@
 from typing import Any
 
 
-def resolved_request(
-    provider: str = "faster-whisper", language: str = "zh"
-) -> dict[str, Any]:
+def resolved_request(provider: str = "faster-whisper") -> dict[str, Any]:
     model = {"repo": "test/model", "revision": "a" * 40, "logical_id": "test-model"}
     identity: dict[str, Any] = {
         "provider": provider,
-        "language": language,
         "model": model,
         "device": "cpu",
         "compute_type": "float32",
@@ -31,12 +28,10 @@ def resolved_request(
         )
         identity = {
             "provider": provider,
-            "language": language,
             "model": model,
             "device": "cuda:0",
             "compute_type": "bfloat16",
             "max_new_tokens": 4096,
-            "model_language": "Chinese" if language == "zh" else "English",
             "return_time_stamps": True,
         }
         execution = {
@@ -56,7 +51,6 @@ def resolved_request(
         }
     return {
         "provider": provider,
-        "language": language,
         "provider_identity": identity,
         "execution_policy": execution,
         "alignment_policy": {
@@ -80,8 +74,8 @@ def resolved_request(
             "max_chunk_samples": 2880000,
             "boundary_strategy": "minimum-hard-cuts-minimax-backtrack",
         },
+        "language_detection": {"engine": "lingua"},
         "text_normalization": {
             "unicode_normalization": "NFKC",
-            "zh_conversion": "OpenCC t2s",
         },
     }

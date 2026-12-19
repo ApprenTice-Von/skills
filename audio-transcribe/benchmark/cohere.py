@@ -61,7 +61,7 @@ class Cohere:
             HF_HUB_DISABLE_PROGRESS_BARS="1",
             TOKENIZERS_PARALLELISM="false",
         )
-        self.runtime = CohereRuntime(self.path, self.config, None)
+        self.runtime = CohereRuntime(self.path, self.config)
 
     def infer(self, parts: list[Any]) -> list[dict[str, Any]]:
         return self.runtime.infer(parts)

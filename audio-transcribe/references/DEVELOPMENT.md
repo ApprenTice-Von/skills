@@ -34,7 +34,7 @@ Windows 下的本地快照、发布和下载暂存目录使用随机名称加独
 
 ## 恢复与发布诊断
 
-workspace snapshot 已包含规范化文本，公共转换不再次运行 OpenCC。整段转写最多记录一次聚合修复警告，包含各类处理计数和被处理时间戳的原始范围，不包含正文。恢复不重放历史警告。
+workspace snapshot 已包含规范化文本与语种，恢复发布时直接复用。整段转写最多记录一次聚合修复警告，包含各类处理计数和被处理时间戳的原始范围，不包含正文。恢复不重放历史警告。
 
 成功安装公共 manifest 后才记录发布诊断：相同 digest 的精确恢复为 INFO；不同 digest 的重新发布为 WARNING，包含 `audio_id`、`config_digest` 和旧/新 digest；无有效原 manifest 的发布为 INFO。诊断不包含转写文本，失败不记录发布成功，不增加公共审计字段。发布与回滚协议见[公共 contract 与发布](ARCHITECTURE.md#公共-contract-与发布)。
 

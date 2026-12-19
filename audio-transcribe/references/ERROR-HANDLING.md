@@ -30,7 +30,7 @@
 ## Setup 与依赖
 
 - 使用 Python 3.12 和 `uv`，先运行只读检查器。已有环境配置授权时，对适用依赖失败执行一次对应 setup 并复查；模型缺失或安装校验失败时只安装所需模型并复查，不重复同步环境。复查仍失败则报告并停止自动修复。不得据此删除或替换现有 `.venv`。
-- 合同包 0.4.1 从 GitHub tag `audio-transcribe-contract-v0.4.1` 的 `audio-transcribe/packages/audio-transcribe-contract` 子目录安装，锁文件固定解析到的提交。拉取失败时检查 Git、GitHub 网络访问和 setup 日志，不改回本地路径或复制合同实现。
+- 合同包 0.5.0 从 GitHub tag `audio-transcribe-contract-v0.5.0` 的 `audio-transcribe/packages/audio-transcribe-contract` 子目录安装，锁文件固定解析到的提交。拉取失败时检查 Git、GitHub 网络访问和 setup 日志，不改回本地路径或复制合同实现。
 - 从此 Skill 目录运行 `.\scripts\setup\setup_windows.bat --environment cpu|cuda`。默认 `cpu` 同步 CPU extra（CPU PyTorch wheel）并验证 `torch.version.cuda is None`；`cuda` 同步同名互斥 extra（CUDA 12.6 wheel），复用模型安装器的连续导入与 CUDA 检查，不下载模型。Python bootstrap 接受相同 `--environment`。`cpu` 与 `cuda` extra 互斥，切换或开发同步时只指定目标 extra，禁止同时启用或使用 `--all-extras`。
 - 必需依赖缺失、已安装包不一致或所请求完整版 使用 CPU build，适用对应环境同步；可选模块误触发或其他导入兼容异常保留原始原因，不盲目重装。CUDA build 已正确但 GPU runtime 不可用时诊断 GPU/driver，不进入依赖重装。项目文件缺失、Python 版本错误、子进程启动失败、权限或日志/报告写入失败分别诊断，不作为缺包处理。
 - 依赖安装完成后，使用 `uv run --no-sync python` 运行转写命令和 setup 子命令。
@@ -71,7 +71,7 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 ## Provider 选择
 
 - 优先选择就绪的 `cohere`，其次选择 `cohere-nano`。显式指定的模型不可用时停止。
-- 支持的语言代码见 `scripts.transcribe --help`。自动模式不返回语种标签，不能将 `und` 用作显式输入。
+- Lingua 无法判断语种时保留正文并标记 `und`。检测器加载或执行失败时停止发布，检查依赖和日志。
 - 如果没有 Provider ready，停止转写；已有环境配置授权时按环境策略修复并复查，仍未 ready 则报告失败。
 - Provider 一旦解析完成，发生加载、推理、alignment 或 artifact 失败后，不得静默切换 Provider。
 
@@ -102,7 +102,7 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 
 ## Cache 恢复
 
-恢复只由生产命令执行，consumer loader 不修复文件。输入音频仍需存在；命令计算 `audio_id` 和当前 resolved request 的 `config_digest`，定位本地结果目录及其固定 `workspace/result.json`。manifest 不记录或控制私有路径。自动 Provider、语言或其他配置变化会定位到不同结果，不能仅凭相同音频复用另一配置。
+恢复只由生产命令执行，consumer loader 不修复文件。输入音频仍需存在；命令计算 `audio_id` 和当前 resolved request 的 `config_digest`，定位本地结果目录及其固定 `workspace/result.json`。manifest 不记录或控制私有路径。Provider、语种检测策略或其他配置变化会定位到不同结果，不能仅凭相同音频复用另一配置。
 
 有效且匹配当前请求的 bundle 直接命中 cache，无需日志或 workspace。有效 manifest 若与当前音频或 resolved request 不匹配，停止执行并保留文件。
 

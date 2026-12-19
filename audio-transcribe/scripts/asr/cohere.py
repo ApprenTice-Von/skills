@@ -46,10 +46,9 @@ def pinned_transformers() -> bool:
 
 
 class CohereRuntime:
-    def __init__(self, path: Path, config: dict[str, Any], language: str | None):
+    def __init__(self, path: Path, config: dict[str, Any]):
         self.path = path
         self.config = config
-        self.language = language
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
         os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
         if not pinned_transformers():
@@ -81,7 +80,7 @@ class CohereRuntime:
 
         p = self.processor
         with torch.inference_mode():
-            x = p.apply_transcription_request(parts, language=self.language)
+            x = p.apply_transcription_request(parts, language=None)
             if len(x.pop("audio_chunk_index")) != len(parts):
                 raise ValueError("Cohere 输入被重复切片")
             mask = x["attention_mask"]
@@ -92,9 +91,7 @@ class CohereRuntime:
             txt = p.decode(y.sequences, skip_special_tokens=True)
             logits = y.alignment_logits
             cpu_logits = type(logits)(**{k: v.cpu() for k, v in logits.items()})
-            return p.align_word_timestamps(
-                txt, cpu_logits, mask, language=self.language
-            )
+            return p.align_word_timestamps(txt, cpu_logits, mask, language=None)
 
     def split(self, samples: Any) -> list[Any]:
         import torch
@@ -139,9 +136,7 @@ class CohereRuntime:
                     )
                 offset += len(part)
 
-        compact = self.language in {"zh", "ja"} or (
-            self.language is None and self._compact_script("".join(texts))
-        )
+        compact = self._compact_script("".join(texts))
         return AlignedTranscript(
             ("" if compact else " ").join(filter(None, texts)), tuple(items)
         )

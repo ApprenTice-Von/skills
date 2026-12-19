@@ -31,6 +31,7 @@ from scripts.asr.decode import SAMPLE_RATE, decode_audio
 from scripts.asr.errors import NoSpeechDetectedError as NoSpeechDetectedError
 from scripts.input_cache import audio_preparation_identity, load_input, save_input
 from scripts.io_utils import canonical_sha256, sha256_file
+from scripts.language_detection import detection_policy
 from scripts.model_identity import MODEL_REVISIONS, MODELS_DIR, validate_model
 from scripts.process_logging import (
     LoggingSession,
@@ -43,22 +44,6 @@ from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 from scripts.text_normalization import TEXT_NORMALIZATION_POLICY
 
 SUPPORTED_PROVIDERS = tuple(MODELS)
-LANGUAGES = (
-    "ar",
-    "de",
-    "el",
-    "en",
-    "es",
-    "fr",
-    "it",
-    "ja",
-    "ko",
-    "nl",
-    "pl",
-    "pt",
-    "vi",
-    "zh",
-)
 EXIT_CODE_NO_SPEECH = 2
 logger = get_logger(__name__)
 
@@ -95,7 +80,6 @@ def select_provider(requested: str | None) -> str:
 def run_transcribe(
     audio_path: Path,
     *,
-    language: str | None = None,
     provider: str | None = None,
     cpu_threads: int | None = None,
     results_dir: Path | None = None,
@@ -112,12 +96,7 @@ def run_transcribe(
     # require loading the whole source file into a second memory buffer.
     audio_id = sha256_file(audio_path)
     size = audio_path.stat().st_size
-    if language is not None:
-        language = language.strip().lower()
-        if language not in LANGUAGES:
-            raise ValueError("Unsupported language. Choose " + ", ".join(LANGUAGES))
     provider = select_provider(provider)
-    resolved_language = language or "und"
     if not pinned_transformers():
         raise RuntimeError("Transformers revision mismatch. Run setup.")
     if cpu_threads is not None and (type(cpu_threads) is not int or cpu_threads < 1):
@@ -134,10 +113,9 @@ def run_transcribe(
     preparation = audio_preparation_identity()
     canonical_request: dict[str, Any] = {
         "provider": provider,
-        "language": resolved_language,
+        "language_detection": detection_policy(),
         "provider_identity": {
             "model": model,
-            "language": language or "auto",
             "transformers_commit": COMMIT,
             "dependencies": {
                 name: version(name)
@@ -146,7 +124,6 @@ def run_transcribe(
                     "torchaudio",
                     "tokenizers",
                     "transformers",
-                    "OpenCC",
                 )
             },
             "audio_preparation": preparation,
@@ -175,9 +152,7 @@ def run_transcribe(
             save_input(input_path, input_identity, sample_count)
     config_digest = canonical_sha256(canonical_request)
     request = {"config_digest": config_digest, **canonical_request}
-    result_dir = (
-        results_dir / audio_id / (f"{provider}-{resolved_language}-{config_digest}")
-    )
+    result_dir = results_dir / audio_id / (f"{provider}-{config_digest}")
     manifest_path = result_dir / "manifest.json"
     audio = {
         "id": audio_id,
@@ -224,7 +199,6 @@ def run_transcribe(
                         expected_audio_id=audio_id,
                         expected_config_digest=config_digest,
                         expected_provider=provider,
-                        expected_language=resolved_language,
                         expected_duration=audio["duration"],
                     )
                 except ResultValidationError:
@@ -242,16 +216,13 @@ def run_transcribe(
                 if engine is None:
                     path = MODELS_DIR / model["logical_id"]
                     validate_model(provider, path)
-                    candidate = CohereRuntime(path, execution, language).transcribe(
-                        samples
-                    )
+                    candidate = CohereRuntime(path, execution).transcribe(samples)
                 else:
                     candidate = engine(samples, canonical_request, execution)
                 result, report = accept_provider_transcript(
                     candidate,
                     duration=audio["duration"],
                     chunk_index="whole_audio",
-                    language=resolved_language,
                 )
                 log_cleanup_report(logger, provider, "whole_audio", report)
                 if not result.text.strip() or not result.items:
@@ -266,7 +237,6 @@ def run_transcribe(
                     items=list(result.items),
                     duration=audio["duration"],
                     provider=provider,
-                    language=resolved_language,
                 )
             manifest = publish_result(
                 result_dir,
@@ -283,7 +253,6 @@ def run_transcribe(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Transcribe a local audio file.")
     parser.add_argument("audio_path", type=Path)
-    parser.add_argument("--language", choices=LANGUAGES, type=str.lower)
     parser.add_argument("--provider", choices=SUPPORTED_PROVIDERS)
     parser.add_argument("--cpu-threads", type=int)
     add_data_dir_argument(parser)
@@ -313,7 +282,6 @@ def main(argv: list[str] | None = None) -> int:
         with session, filtered_log_messages():
             outcome = run_transcribe(
                 args.audio_path,
-                language=args.language,
                 provider=args.provider,
                 cpu_threads=args.cpu_threads,
                 results_dir=(args.results_dir or paths.results_dir).resolve(),

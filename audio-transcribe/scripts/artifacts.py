@@ -32,6 +32,7 @@ from scripts.io_utils import (
     write_bytes_atomic,
     write_json_atomic,
 )
+from scripts.language_detection import LANGUAGES, detect_language
 from scripts.process_logging import get_logger
 from scripts.text_normalization import normalize_transcript_text
 
@@ -120,7 +121,6 @@ def write_workspace_result(
     items: list[AlignmentItem],
     duration: float,
     provider: str,
-    language: str,
 ) -> WorkspaceResult:
     if any(item.probability is not None for item in items):
         raise ResultValidationError(
@@ -133,10 +133,10 @@ def write_workspace_result(
         )
     alignment = project_normalized_text(
         alignment,
-        normalize_transcript_text(text, language),
-        language=language,
+        normalize_transcript_text(text),
     )
-    validate_alignment(alignment, duration, language=language)
+    validate_alignment(alignment, duration)
+    language = detect_language(alignment.text)
     write_json_atomic(
         workspace_path,
         {
@@ -166,7 +166,6 @@ def load_workspace_result(
     expected_audio_id: Any,
     expected_config_digest: Any,
     expected_provider: Any,
-    expected_language: Any,
     expected_duration: Any,
 ) -> tuple[AlignedTranscript, float, str, str]:
     try:
@@ -204,8 +203,7 @@ def load_workspace_result(
         or workspace["provider"] not in {"cohere", "cohere-nano"}
         or workspace["provider"] != expected_provider
         or not isinstance(workspace["language"], str)
-        or not workspace["language"]
-        or workspace["language"] != expected_language
+        or workspace["language"] not in (*LANGUAGES, "und")
     ):
         raise ResultValidationError("Invalid workspace result.")
     items: list[AlignmentItem] = []
@@ -254,7 +252,6 @@ def _public_payload(
     audio_id: str,
     config_digest: str,
     provider: Any,
-    language: Any,
     duration: Any,
     workspace_result: WorkspaceResult | None = None,
 ) -> dict[str, Any]:
@@ -264,7 +261,6 @@ def _public_payload(
             expected_audio_id=audio_id,
             expected_config_digest=config_digest,
             expected_provider=provider,
-            expected_language=language,
             expected_duration=duration,
         )
     else:
@@ -339,7 +335,6 @@ def publish_result(
         audio_id=audio["id"],
         config_digest=request["config_digest"],
         provider=request.get("provider"),
-        language=request.get("language"),
         duration=audio.get("duration"),
         workspace_result=workspace_result,
     )

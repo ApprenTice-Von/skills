@@ -300,7 +300,6 @@ def test_storage_location_does_not_change_transcript_bytes_or_identity(tmp_path)
 
     first = run_transcribe(
         audio,
-        language="en",
         provider="cohere-nano",
         results_dir=tmp_path / "first",
         decoder=lambda _path: [0.0] * 16000,
@@ -308,7 +307,6 @@ def test_storage_location_does_not_change_transcript_bytes_or_identity(tmp_path)
     ).manifest_path
     second = run_transcribe(
         audio,
-        language="en",
         provider="cohere-nano",
         results_dir=tmp_path / "second",
         decoder=lambda _path: [0.0] * 16000,

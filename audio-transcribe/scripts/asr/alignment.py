@@ -351,7 +351,7 @@ def accept_provider_transcript(
     *,
     duration: float,
     chunk_index: int | str,
-    language: str,
+    language: str = "unknown",
 ) -> tuple[AlignedTranscript, CleanupReport]:
     """校验 candidate，修复时间轴和字符归属。"""
     if not _is_finite_number(duration) or duration < 0:
