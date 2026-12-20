@@ -64,3 +64,12 @@ def test_revision_guard_rejects_unrelated_source(monkeypatch):
         package = SimpleNamespace(read_text=lambda _, url=url: json.dumps({"url": url}))
         monkeypatch.setattr(cohere, "distribution", lambda _, package=package: package)
         assert cohere.pinned_transformers() is expected
+
+
+@pytest.mark.parametrize("key", ["batch_size", "cpu_threads"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+def test_invalid_execution_policy(key, value):
+    from scripts.asr.cohere import execution_policy
+
+    with pytest.raises(ValueError, match=key):
+        execution_policy("cohere", **{key: value})

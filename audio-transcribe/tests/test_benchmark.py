@@ -208,7 +208,12 @@ def test_persistent_worker_reuses_model_by_configuration(
             used_models.append(self)
             return {"status": "succeeded"}
 
-    monkeypatch.setattr(benchmark_worker, "Cohere", lambda _: Adapter())
+    def make_adapter(provider, **options):
+        assert provider == "cohere"
+        assert options == {"batch_size": 3, "cpu_threads": 5}
+        return Adapter()
+
+    monkeypatch.setattr(benchmark_worker, "Cohere", make_adapter)
     for name, frames in (("short.wav", 1), ("long.wav", 2)):
         with wave.open(str(tmp_path / name), "wb") as stream:
             stream.setparams((1, 2, 16000, frames, "NONE", "not compressed"))
@@ -222,6 +227,8 @@ def test_persistent_worker_reuses_model_by_configuration(
             "action": action,
             "run": {
                 "provider": "cohere",
+                "batch_size": 3,
+                "cpu_threads": 5,
                 "language": language,
                 "minutes": 4,
                 "repetition": repetition,
@@ -238,6 +245,7 @@ def test_persistent_worker_reuses_model_by_configuration(
             ]
         )
     ]
+    requests.append({**requests[-1], "run": {**requests[-1]["run"], "batch_size": 7}})
     input_stream = io.StringIO(
         "".join(json.dumps(item) + "\n" for item in requests)
         + json.dumps({"action": "shutdown"})
@@ -256,6 +264,8 @@ def test_persistent_worker_reuses_model_by_configuration(
     assert len(prepared_models) == 1
     assert used_models == prepared_models * 3
     assert responses[2]["already_prepared"] is True
+    assert responses[-1]["status"] == "failed"
+    assert "parameters changed" in responses[-1]["error"]
     assert all(item["session_id"] == responses[0]["session_id"] for item in responses)
 
 
@@ -282,6 +292,7 @@ def test_each_provider_warms_immediately_before_its_runs(
                 **run,
                 "status": "succeeded",
                 "text": "",
+                "transcript_acceptance": "accepted",
                 "execution_identity": {"policy": "test"},
                 "provider_identity": {"provider": run["provider"]},
                 "model_configuration": configuration,
@@ -542,7 +553,9 @@ def test_summary_rejects_success_without_reference_comparison() -> None:
         summarize(report)
 
 
-def test_cohere_matrix_and_configuration():
+@pytest.mark.parametrize("cores", [2, 6, 32])
+def test_cohere_matrix_and_configuration(monkeypatch, cores):
+    monkeypatch.setattr("os.cpu_count", lambda: cores)
     from benchmark.cohere import Cohere
     from benchmark.report import _validate_model_configuration
 
@@ -552,8 +565,16 @@ def test_cohere_matrix_and_configuration():
     assert len(build_matrix(**config)) == 12
     for provider in config["providers"]:
         loading = Cohere(provider).config
+        assert loading["cpu_threads"] == min(cores, 4 if provider == "cohere" else 24)
+        assert loading["batch_size"] == (16 if provider == "cohere" else 8)
+        assert loading["seed"] == 0
         assert loading["language"] == "auto"
         _validate_model_configuration(provider, loading)
+        options = dict(batch_size=3, cpu_threads=5)
+        custom = Cohere(provider, **options).config
+        _validate_model_configuration(provider, custom, **options)
+        with pytest.raises(ValueError, match="configuration"):
+            _validate_model_configuration(provider, custom)
         with pytest.raises(ValueError, match="configuration"):
             _validate_model_configuration(provider, {**loading, "batch_size": 0})
 
@@ -571,8 +592,13 @@ def test_cohere_batches_and_offsets(monkeypatch, tmp_path):
     audio = np.zeros(64001, dtype=np.float32)
     monkeypatch.setattr("benchmark.cohere.decode_audio", lambda _: audio)
     parts = np.array_split(audio, 5)
-    model = Cohere("cohere-nano")
-    model.runtime = SimpleNamespace(split=lambda samples: parts)
+    model = Cohere("cohere-nano", batch_size=4)
+    from scripts.asr.cohere import CohereRuntime
+
+    model.runtime = object.__new__(CohereRuntime)
+    model.runtime.config = model.config
+    model.runtime.split = lambda samples: parts
+    model.runtime._compact_script = lambda text: False
     sizes = []
 
     def infer(batch):
@@ -582,17 +608,58 @@ def test_cohere_batches_and_offsets(monkeypatch, tmp_path):
                 text="one",
                 alignment_error=None,
                 unaligned_words=[],
-                chunks=[dict(timestamp=[0.1, 0.3])],
+                chunks=[dict(text="one", timestamp=[0.1, 0.3])],
             )
             for _ in batch
         ]
 
-    monkeypatch.setattr(model, "infer", infer)
+    monkeypatch.setattr(model.runtime, "infer", infer)
     result = model.transcribe(tmp_path / "sample.wav")
     assert sizes == [4, 1]
+    assert result["batch_count"] == 2
+    assert result["transcript_acceptance"] == "accepted"
     assert result["text"] == "one one one one one"
     assert result["invalid_timestamps"] == 0
     assert result["chunk_end_samples"][-1] == len(audio)
     assert result["chunk_speech_bounds_seconds"][1][0] == pytest.approx(
         len(parts[0]) / 16000 + 0.1
+    )
+
+    model.runtime._compact_script = lambda text: True
+    row = dict(
+        text="你好",
+        alignment_error=None,
+        unaligned_words=[],
+        chunks=[dict(text="你好", timestamp=(0.1, 0.3))],
+    )
+    empty = dict(text="", alignment_error=None, unaligned_words=[], chunks=[])
+    model.runtime.split = lambda samples: [
+        audio[:16000],
+        audio[16000:32000],
+        audio[32000:],
+    ]
+    model.runtime.infer = lambda batch: [row, empty, row]
+    result = model.transcribe(tmp_path / "sample.wav")
+    assert result["text"] == model.runtime.transcribe(audio).text == "你好你好"
+    assert result["chunk_speech_bounds_seconds"][1] == [None, None]
+    assert result["transcript_acceptance"] == "accepted"
+
+    for failure in (
+        dict(alignment_error=True),
+        dict(unaligned_words=["你"]),
+        dict(chunks=[]),
+    ):
+        model.runtime.infer = lambda batch, failure=failure: [
+            dict(row, **failure),
+            empty,
+            row,
+        ]
+        result = model.transcribe(tmp_path / "sample.wav")
+        assert result["status"] == "succeeded"
+        assert result["text"] == "你好你好"
+        assert result["transcript_acceptance"] == "alignment_error"
+    model.runtime.infer = lambda batch: [empty] * len(batch)
+    assert (
+        model.transcribe(tmp_path / "sample.wav")["transcript_acceptance"]
+        == "no_speech"
     )

@@ -24,10 +24,16 @@ from scripts.artifacts import (
 from scripts.asr.alignment import (
     ALIGNMENT_POLICY,
     AlignedTranscript,
-    accept_provider_transcript,
-    log_cleanup_report,
+    accept_transcription,
 )
-from scripts.asr.cohere import COMMIT, MODELS, CohereRuntime, pinned_transformers
+from scripts.asr.cohere import (
+    COMMIT,
+    MODELS,
+    CohereRuntime,
+    add_execution_arguments,
+    execution_policy,
+    pinned_transformers,
+)
 from scripts.asr.decode import SAMPLE_RATE, decode_audio
 from scripts.asr.errors import NoSpeechDetectedError as NoSpeechDetectedError
 from scripts.dependency_policy import (
@@ -80,19 +86,14 @@ def select_provider(requested: str | None) -> str:
 
 
 def _canonical_request(
-    provider: str, cpu_threads: int | None, preparation: dict[str, Any]
+    provider: str,
+    cpu_threads: int | None,
+    preparation: dict[str, Any],
+    *,
+    batch_size: int | None,
 ) -> dict[str, Any]:
-    if cpu_threads is not None and (type(cpu_threads) is not int or cpu_threads < 1):
-        raise ValueError("cpu_threads must be a positive integer.")
-    gpu = provider == "cohere"
+    execution = execution_policy(provider, cpu_threads, batch_size=batch_size)
     model = MODEL_REVISIONS[provider]
-    execution = {
-        "device": "cuda" if gpu else "cpu",
-        "dtype": "bfloat16" if gpu else "float32",
-        "batch_size": 8 if gpu else 4,
-        "cpu_threads": cpu_threads or min(24, os.cpu_count() or 1),
-        "seed": 0,
-    }
     return {
         "provider": provider,
         "language_detection": detection_policy(),
@@ -138,16 +139,7 @@ def _transcribe_to_workspace(
         candidate = CohereRuntime(path, execution).transcribe(samples)
     else:
         candidate = engine(samples, request, execution)
-    result, report = accept_provider_transcript(
-        candidate,
-        duration=audio["duration"],
-        chunk_index="whole_audio",
-    )
-    log_cleanup_report(logger, provider, "whole_audio", report)
-    if not result.text.strip() or not result.items:
-        raise NoSpeechDetectedError(
-            "No recognizable speech remained after transcription."
-        )
+    result = accept_transcription(candidate, audio["duration"], provider, logger)
     return write_workspace_result(
         workspace_path,
         audio_id=audio["id"],
@@ -163,6 +155,7 @@ def run_transcribe(
     audio_path: Path,
     *,
     provider: str | None = None,
+    batch_size: int | None = None,
     cpu_threads: int | None = None,
     results_dir: Path | None = None,
     log_path: Path | None = None,
@@ -183,7 +176,9 @@ def run_transcribe(
     if not pinned_transformers():
         raise RuntimeError("Transformers revision mismatch. Run setup.")
     preparation = audio_preparation_identity()
-    canonical_request = _canonical_request(provider, cpu_threads, preparation)
+    canonical_request = _canonical_request(
+        provider, cpu_threads, preparation, batch_size=batch_size
+    )
     input_identity = {"audio_id": audio_id, "size": size, "decoder": preparation}
     input_path = results_dir / audio_id / "input.json"
     cacheable = decoder is decode_audio
@@ -283,7 +278,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Transcribe a local audio file.")
     parser.add_argument("audio_path", type=Path)
     parser.add_argument("--provider", choices=SUPPORTED_PROVIDERS)
-    parser.add_argument("--cpu-threads", type=int)
+    add_execution_arguments(parser)
     add_data_dir_argument(parser)
     parser.add_argument("--results-dir", type=Path)
     return parser.parse_args(argv)
@@ -312,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
             outcome = run_transcribe(
                 args.audio_path,
                 provider=args.provider,
+                batch_size=args.batch_size,
                 cpu_threads=args.cpu_threads,
                 results_dir=(args.results_dir or paths.results_dir).resolve(),
                 log_path=startup_path,

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import os
+from dataclasses import dataclass, field
 from importlib.metadata import distribution
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 from scripts.asr.alignment import (
@@ -44,6 +47,47 @@ def pinned_transformers() -> bool:
         )
     except (PackageNotFoundError, ValueError, OSError):
         return False
+
+
+def add_execution_arguments(parser: argparse.ArgumentParser) -> None:
+    def positive(value: str) -> int:
+        number = int(value)
+        if number < 1:
+            raise argparse.ArgumentTypeError("expected a positive integer")
+        return number
+
+    parser.add_argument(
+        "--batch-size", type=positive, help="Maximum audio chunks per inference batch"
+    )
+    parser.add_argument(
+        "--cpu-threads", type=positive, help="PyTorch CPU intra-op threads"
+    )
+
+
+def execution_policy(
+    provider: str, cpu_threads: int | None = None, *, batch_size: int | None = None
+) -> dict[str, Any]:
+    for name, value in (("cpu_threads", cpu_threads), ("batch_size", batch_size)):
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"{name} must be a positive integer.")
+    gpu = provider == "cohere"
+    return {
+        "device": "cuda" if gpu else "cpu",
+        "dtype": "bfloat16" if gpu else "float32",
+        "batch_size": batch_size or (16 if gpu else 8),
+        "cpu_threads": cpu_threads or min(4 if gpu else 24, os.cpu_count() or 1),
+        "seed": 0,
+    }
+
+
+@dataclass
+class TranscriptionTrace:
+    split_at: float = 0.0
+    batch_count: int = 0
+    chunk_end_samples: list[int] = field(default_factory=list)
+    chunk_end_items: list[int] = field(default_factory=list)
+    alignment_errors: int = 0
+    unaligned_words: int = 0
 
 
 class CohereRuntime:
@@ -113,19 +157,29 @@ class CohereRuntime:
             raise ValueError("Cohere 原生切片未覆盖全部采样")
         return parts
 
-    def transcribe(self, samples: Any) -> AlignedTranscript:
+    def transcribe(
+        self, samples: Any, *, diagnostic_trace: TranscriptionTrace | None = None
+    ) -> AlignedTranscript:
         import torch
 
         torch.manual_seed(self.config["seed"])
         parts = self.split(samples)
+        trace = diagnostic_trace
+        if trace is not None:
+            trace.split_at = perf_counter()
         size = self.config["batch_size"]
         texts = []
         items = []
         offset = 0
         for start in range(0, len(parts), size):
+            if trace is not None:
+                trace.batch_count += 1
             batch = parts[start : start + size]
             for part, row in zip(batch, self.infer(batch), strict=True):
-                if row["alignment_error"] or row["unaligned_words"]:
+                if trace is not None:
+                    trace.alignment_errors += int(bool(row["alignment_error"]))
+                    trace.unaligned_words += len(row["unaligned_words"])
+                elif row["alignment_error"] or row["unaligned_words"]:
                     raise AlignmentContractError(
                         f"Cohere 第 {len(texts) + 1} 片有未对齐文字"
                     )
@@ -140,6 +194,9 @@ class CohereRuntime:
                         )
                     )
                 offset += len(part)
+                if trace is not None:
+                    trace.chunk_end_samples.append(offset)
+                    trace.chunk_end_items.append(len(items))
 
         compact = self._compact_script("".join(texts))
         return AlignedTranscript(

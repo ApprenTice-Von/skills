@@ -2,36 +2,46 @@
 
 from __future__ import annotations
 
-import math
 import os
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from scripts.asr.cohere import COMMIT, MODELS, CohereRuntime
+from scripts.asr.alignment import AlignmentContractError, accept_transcription
+from scripts.asr.cohere import (
+    COMMIT,
+    MODELS,
+    CohereRuntime,
+    TranscriptionTrace,
+    execution_policy,
+)
 from scripts.asr.decode import SAMPLE_RATE, decode_audio
+from scripts.asr.errors import NoSpeechDetectedError
 from scripts.io_utils import sha256_file
 from scripts.model_identity import MODELS_DIR, validate_model
 
 
 class Cohere:
-    def __init__(self, provider: str):
+    def __init__(
+        self,
+        provider: str,
+        *,
+        batch_size: int | None = None,
+        cpu_threads: int | None = None,
+    ):
         name, revision, digest = MODELS[provider]
         self.path = MODELS_DIR / name
         self.provider = provider
-        self.gpu = provider == "cohere"
-        self.batch = 8 if self.gpu else 4
         self.config = dict(
             model=name,
             revision=revision,
             sha256=digest,
             transformers_commit=COMMIT,
-            device="cuda" if self.gpu else "cpu",
-            dtype="bfloat16" if self.gpu else "float32",
-            batch_size=self.batch,
-            cpu_threads=24,
+            **execution_policy(provider, cpu_threads, batch_size=batch_size),
             language="auto",
         )
+
+        self.gpu = self.config["device"] == "cuda"
 
     def prepare(self) -> None:
         validate_model(self.provider, self.path)
@@ -44,14 +54,10 @@ class Cohere:
         )
         self.runtime = CohereRuntime(self.path, self.config)
 
-    def infer(self, parts: list[Any]) -> list[dict[str, Any]]:
-        return self.runtime.infer(parts)
-
     def transcribe(self, path: Path) -> dict[str, Any]:
         import torch
 
         start = perf_counter()
-        torch.manual_seed(0)
         free_mib = None
         if self.gpu:
             torch.cuda.empty_cache()
@@ -59,52 +65,51 @@ class Cohere:
             torch.cuda.reset_peak_memory_stats()
         audio = decode_audio(path)
         decoded = perf_counter()
-        parts = self.runtime.split(audio)
-        if sum(map(len, parts)) != len(audio):
-            raise ValueError("切片总长度不符")
-        ready = perf_counter()
-        offset = 0
+        trace = TranscriptionTrace()
+        candidate = self.runtime.transcribe(audio, diagnostic_trace=trace)
+        end = perf_counter()
         last = 0.0
         boundaries = []
-        texts = []
-        cuts = []
-        errors = unaligned = invalid = words = 0
-        for i in range(0, len(parts), self.batch):
-            batch = parts[i : i + self.batch]
-            for part, row in zip(batch, self.infer(batch), strict=True):
-                texts.append(row["text"])
-                errors += int(bool(row["alignment_error"]))
-                unaligned += len(row["unaligned_words"])
-                first = None
-                for word in row["chunks"]:
-                    a, b = word["timestamp"]
-                    a += offset / SAMPLE_RATE
-                    b += offset / SAMPLE_RATE
-                    if first is None:
-                        first = a
-                    invalid += int(
-                        not last <= a < b <= (offset + len(part)) / SAMPLE_RATE + 0.01
-                    )
-                    last = b
-                    words += 1
-                boundaries.append([first, last if first is not None else None])
-                offset += len(part)
-                cuts.append(offset)
-        end = perf_counter()
+        invalid = begin = 0
+        for cut, stop in zip(
+            trace.chunk_end_samples, trace.chunk_end_items, strict=True
+        ):
+            words = candidate.items[begin:stop]
+            for word in words:
+                invalid += int(
+                    not last <= word.start < word.end <= cut / SAMPLE_RATE + 0.01
+                )
+                last = word.end
+            boundaries.append(
+                [words[0].start, words[-1].end] if words else [None, None]
+            )
+            begin = stop
+        if trace.alignment_errors or trace.unaligned_words:
+            acceptance = "alignment_error"
+        else:
+            try:
+                accept_transcription(candidate, len(audio) / SAMPLE_RATE, self.provider)
+            except AlignmentContractError:
+                acceptance = "alignment_error"
+            except NoSpeechDetectedError:
+                acceptance = "no_speech"
+            else:
+                acceptance = "accepted"
         return dict(
             status="succeeded",
-            worker_seconds=end - start,
-            provider_stage_seconds=end - ready,
+            worker_seconds=perf_counter() - start,
+            provider_stage_seconds=end - trace.split_at,
             decode_seconds=decoded - start,
-            split_seconds=ready - decoded,
-            chunk_count=len(parts),
-            batch_count=math.ceil(len(parts) / self.batch),
-            chunk_end_samples=cuts,
+            split_seconds=trace.split_at - decoded,
+            chunk_count=len(trace.chunk_end_samples),
+            batch_count=trace.batch_count,
+            chunk_end_samples=trace.chunk_end_samples,
             chunk_speech_bounds_seconds=boundaries,
-            alignment_errors=errors,
-            unaligned_words=unaligned,
+            transcript_acceptance=acceptance,
+            alignment_errors=trace.alignment_errors,
+            unaligned_words=trace.unaligned_words,
             invalid_timestamps=invalid,
-            timed_words=words,
+            timed_words=len(candidate.items),
             cuda_free_before_mib=free_mib,
             cuda_peak_reserved_mib=torch.cuda.max_memory_reserved() // 1048576
             if self.gpu
@@ -112,7 +117,7 @@ class Cohere:
             cuda_peak_allocated_mib=torch.cuda.max_memory_allocated() // 1048576
             if self.gpu
             else None,
-            text=" ".join(texts),
+            text=candidate.text,
             execution_identity=self.config,
             provider_identity={
                 "model": self.config["model"],

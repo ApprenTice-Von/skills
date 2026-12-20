@@ -7,7 +7,7 @@ import statistics
 from pathlib import Path
 from typing import Any
 
-from benchmark import LANGUAGES, MINUTES, PROVIDERS
+from benchmark import EXECUTION_KEYS, LANGUAGES, MINUTES, PROVIDERS, execution_overrides
 from benchmark.metrics import COMPARISON_POLICY
 from scripts.io_utils import write_bytes_atomic, write_json_atomic
 
@@ -106,16 +106,22 @@ def _validate_environment(value: Any) -> dict[str, Any]:
     return value
 
 
-def _validate_model_configuration(provider: str, value: Any) -> dict[str, Any]:
+def _validate_model_configuration(
+    provider: str, value: Any, **overrides: int
+) -> dict[str, Any]:
     from benchmark.cohere import Cohere
 
-    if value != Cohere(provider).config:
+    if (
+        not isinstance(value, dict)
+        or any(not _positive_int(value.get(k)) for k in EXECUTION_KEYS)
+        or value != Cohere(provider, **overrides).config
+    ):
         raise ValueError("Cohere configuration changed; use a new report path.")
     return value
 
 
 def validate_config(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != {
+    if not isinstance(value, dict) or set(value).difference(EXECUTION_KEYS) != {
         "providers",
         "languages",
         "minutes",
@@ -137,6 +143,8 @@ def validate_config(value: Any) -> dict[str, Any]:
             raise ValueError(
                 f"Benchmark report config.{field} is not canonical; use a new report path."
             )
+    if not all(_positive_int(v) for v in execution_overrides(value).values()):
+        raise ValueError("Invalid benchmark execution parameters")
     if not _positive_int(value["repetitions"]):
         raise ValueError(
             "Benchmark report config.repetitions is invalid; use a new report path."
@@ -216,6 +224,8 @@ def _validate_entry(item: Any, config: dict[str, Any], *, warmup: bool) -> None:
     repetitions = range(1) if warmup else range(1, config["repetitions"] + 1)
     if (
         not isinstance(item, dict)
+        or any(not _positive_int(v) for v in execution_overrides(item).values())
+        or execution_overrides(item) != execution_overrides(config)
         or item.get("provider") not in config["providers"]
         or item.get("language") not in config["languages"]
         or type(item.get("minutes")) is not int
@@ -244,7 +254,19 @@ def _validate_entry(item: Any, config: dict[str, Any], *, warmup: bool) -> None:
             item.get("provider_identity"), dict
         ):
             raise ValueError(f"Successful benchmark {kind} is missing audit identity")
-        _validate_model_configuration(item["provider"], item.get("model_configuration"))
+        if item.get("transcript_acceptance") not in (
+            "accepted",
+            "alignment_error",
+            "no_speech",
+        ):
+            raise ValueError(
+                f"Successful benchmark {kind} has invalid transcript acceptance"
+            )
+        _validate_model_configuration(
+            item["provider"],
+            item.get("model_configuration"),
+            **execution_overrides(config),
+        )
 
 
 def _session_key(item: dict[str, Any]) -> tuple[str, str, str]:
@@ -396,9 +418,14 @@ def summarize(report: dict[str, Any]) -> str:
         rows = [item for item in successful if item["provider"] == provider]
         if not rows:
             continue
+        lines += [f"## {provider}", ""]
+        settings = rows[0].get("model_configuration")
+        if settings:
+            lines += [
+                f"Batch size {settings['batch_size']} · CPU threads {settings['cpu_threads']}",
+                "",
+            ]
         lines += [
-            f"## {provider}",
-            "",
             "| Language | Minutes | Runs | Wall time | RTF | Provider stage | Reference CER/WER | Punctuation (hypothesis/reference) |",
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]

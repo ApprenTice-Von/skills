@@ -51,3 +51,34 @@ def test_language_is_detected_once_and_reused(tmp_path, monkeypatch):
 )
 def test_detect_language(text, expected):
     assert detect_language(text) == expected
+
+
+@pytest.mark.usefixtures("installed_models")
+def test_execution_overrides_partition_results(tmp_path):
+    path = tmp_path / "source.wav"
+    path.write_bytes(b"test")
+    calls = []
+
+    def engine(data, request, execution):
+        calls.append((execution["batch_size"], execution["cpu_threads"]))
+        return AlignedTranscript("hello", (AlignmentItem("hello", 0, 0.5),))
+
+    paths = []
+    for batch, threads in [(2, 3), (3, 3), (3, 5), (2, 3)]:
+        result = transcribe.run_transcribe(
+            path,
+            provider="cohere-nano",
+            batch_size=batch,
+            cpu_threads=threads,
+            decoder=lambda _: range(16000),
+            engine=engine,
+            results_dir=tmp_path / "results",
+        )
+        paths.append(result.manifest_path)
+        policy = load_result(result.manifest_path).manifest["request"][
+            "execution_policy"
+        ]
+        assert (policy["batch_size"], policy["cpu_threads"]) == (batch, threads)
+    assert len(set(paths)) == 3
+    assert paths[0] == paths[-1]
+    assert calls == [(2, 3), (3, 3), (3, 5)]
