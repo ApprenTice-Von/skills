@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from scripts.model_artifacts import model_has_weights
 from scripts.model_identity import MODEL_REVISIONS
 from scripts.process_logging import SetupError
 from scripts.setup import install_model
@@ -18,6 +17,8 @@ def test_dependency_profiles_and_sources_are_explicit_and_mutually_exclusive() -
     config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     project = config["project"]
     extras = project["optional-dependencies"]
+    assert "ffmpeg-binaries-compat" not in project["dependencies"]
+    assert "ffmpeg-binaries-compat" in config["dependency-groups"]["benchmark"]
 
     for dependency in ("torch", "torchaudio"):
         assert dependency not in project["dependencies"]
@@ -57,6 +58,7 @@ def test_default_setup_requires_cpu_pytorch_build(cuda_build, raises) -> None:
                 "version": "2.7.1",
                 "cuda_build": cuda_build,
                 "cuda_available": False,
+                "bf16_supported": False,
             }
             return type("Result", (), {"output": json.dumps(payload)})()
 
@@ -72,6 +74,7 @@ def test_default_setup_requires_cpu_pytorch_build(cuda_build, raises) -> None:
     [
         (None, False, "CUDA-enabled PyTorch build"),
         ("12.6", False, "available CUDA GPU"),
+        ("12.6", True, "BF16"),
     ],
 )
 def test_cohere_environment_rejects_unready_cuda_before_model_download(
@@ -87,6 +90,7 @@ def test_cohere_environment_rejects_unready_cuda_before_model_download(
                     "version": "2.7.1",
                     "cuda_build": cuda_build,
                     "cuda_available": cuda_available,
+                    "bf16_supported": False,
                 }
                 return type("Result", (), {"output": json.dumps(payload)})()
             return type("Result", (), {"output": ""})()
@@ -107,6 +111,7 @@ def test_cohere_environment_accepts_cuda_build_with_available_gpu() -> None:
                         "version": "2.7.1+cu126",
                         "cuda_build": "12.6",
                         "cuda_available": True,
+                        "bf16_supported": True,
                     }
                 )
             return type("Result", (), {"output": output})()
@@ -140,7 +145,7 @@ def test_existing_weights_are_reused_only_with_matching_revision_marker(
         "repo_id": "owner/model",
         "revision": "a" * 40,
         "model_dir": model_dir,
-        "weight_patterns": ("model.bin",),
+        "required_files": ("model.bin",),
         "logger": logger,
         "env": {},
     }
@@ -226,69 +231,6 @@ def test_download_uses_accessible_staging_and_cleans_failed_attempt(
     assert (model_dir / "model.bin").read_bytes() == b"weights"
     assert (model_dir / ".model_identity.json").read_bytes() == old_marker
     assert list(model_dir.parent.iterdir()) == [model_dir]
-
-
-def test_sharded_model_requires_index_and_all_shards(workspace_tmp_path: Path) -> None:
-    model_dir = workspace_tmp_path / "model"
-    model_dir.mkdir()
-    (model_dir / "model-00001-of-00002.safetensors").write_bytes(b"one")
-    assert not model_has_weights(model_dir, ("model*.safetensors",))
-    (model_dir / "model.safetensors.index.json").write_text(
-        '{"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}',
-        encoding="utf-8",
-    )
-    assert not model_has_weights(model_dir, ("model*.safetensors",))
-    (model_dir / "model-00002-of-00002.safetensors").write_bytes(b"two")
-    assert model_has_weights(model_dir, ("model*.safetensors",))
-
-
-def test_malformed_shard_index_is_treated_as_incomplete(
-    workspace_tmp_path: Path,
-) -> None:
-    model_dir = workspace_tmp_path / "model"
-    model_dir.mkdir()
-    (model_dir / "model-00001-of-00001.safetensors").write_bytes(b"one")
-
-    for weight_map in (
-        {"a": None},
-        {"a": 1},
-        {},
-    ):
-        (model_dir / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": weight_map}), encoding="utf-8"
-        )
-        assert not model_has_weights(model_dir, ("model*.safetensors",))
-
-
-def test_shard_index_cannot_escape_model_directory(
-    workspace_tmp_path: Path,
-) -> None:
-    model_dir = workspace_tmp_path / "model"
-    model_dir.mkdir()
-    (model_dir / "model-00001-of-00001.safetensors").write_bytes(b"one")
-    (workspace_tmp_path / "outside.safetensors").write_bytes(b"outside")
-    index_path = model_dir / "model.safetensors.index.json"
-
-    for shard_name in (
-        "../outside.safetensors",
-        str(workspace_tmp_path / "outside.safetensors"),
-        "",
-    ):
-        index_path.write_text(
-            json.dumps({"weight_map": {"a": shard_name}}),
-            encoding="utf-8",
-        )
-        assert not model_has_weights(model_dir, ("model*.safetensors",))
-
-
-def test_single_safetensors_model_does_not_require_shard_index(
-    workspace_tmp_path: Path,
-) -> None:
-    model_dir = workspace_tmp_path / "model"
-    model_dir.mkdir()
-    (model_dir / "model.safetensors").write_bytes(b"weights")
-
-    assert model_has_weights(model_dir, ("model*.safetensors",))
 
 
 def test_cohere_import_failure_preserves_cause_without_claiming_missing_packages():

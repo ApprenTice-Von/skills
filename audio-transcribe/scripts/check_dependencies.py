@@ -19,6 +19,7 @@ from scripts.dependency_policy import (
     PYTORCH_PROBE,
     TORCH_IMPORTS,
     parse_pytorch_probe,
+    supports_cohere,
 )
 from scripts.import_compat import probe_statement
 from scripts.model_identity import (
@@ -126,9 +127,9 @@ def pytorch_checks(
     probe_ok: bool,
     probe: dict[str, str | bool | None],
     error: str,
-) -> tuple[list[dict[str, str]], bool, bool]:
+) -> tuple[list[dict[str, str]], bool]:
     cuda_build = probe_ok and probe.get("cuda_build") is not None
-    cuda_available = probe_ok and probe.get("cuda_available") is True
+    cuda_ready = probe_ok and supports_cohere(probe)
     if probe_ok:
         build = probe["cuda_build"] or "cpu"
         pytorch_actual = f"torch={probe['version']}; build={build}"
@@ -145,7 +146,7 @@ def pytorch_checks(
         cuda_fix = "Inspect the PyTorch probe failure before choosing a repair."
     elif not cuda_build:
         cuda_fix = CUDA_SYNC_COMMAND
-    elif not cuda_available:
+    elif not cuda_ready:
         cuda_fix = "Verify the NVIDIA driver, BF16 support and GPU runtime; do not reinstall dependencies."
     else:
         cuda_fix = ""
@@ -161,33 +162,31 @@ def pytorch_checks(
             ),
             item(
                 "provider:cohere:cuda",
-                "pass" if cuda_build and cuda_available else "warn",
+                "pass" if cuda_ready else "warn",
                 "CUDA PyTorch build and available BF16 GPU runtime",
                 f"build={'cuda' if cuda_build else 'cpu-or-missing'}; "
-                f"runtime={cuda_available}",
+                f"runtime={probe.get('cuda_available')}; bf16={probe.get('bf16_supported')}",
                 "CUDA build and GPU runtime are available."
-                if cuda_build and cuda_available
+                if cuda_ready
                 else (
-                    "Cohere requires both a CUDA PyTorch build and an available GPU."
+                    "Cohere requires both a CUDA PyTorch build and an available BF16 GPU."
                 ),
                 cuda_fix,
             ),
         ],
-        cuda_build,
-        cuda_available,
+        cuda_ready,
     )
 
 
 def model_check(
     check_id: str,
     directory: Path,
-    patterns: tuple[str, ...],
     identity: dict[str, str],
-    required: tuple[str, ...] = (),
+    required: tuple[str, ...],
 ) -> dict[str, str]:
     try:
         validate_installation(
-            directory, identity["repo"], identity["revision"], patterns, required
+            directory, identity["repo"], identity["revision"], required
         )
         status, actual = "pass", f"{directory}; marker=match; files=ready"
     except RuntimeError as exc:
@@ -207,19 +206,13 @@ def model_check(
 def provider_readiness(
     import_status: dict[str, bool],
     *,
-    ffmpeg_ok: bool,
     nano_model_ready: bool,
     cohere_imports: bool,
-    cuda_build: bool,
-    cuda_available: bool,
+    cuda_ready: bool,
     cohere_model_ready: bool,
 ) -> dict[str, dict[str, str]]:
-    ready = (
-        ffmpeg_ok
-        and cohere_imports
-        and all(
-            import_status.get(module, False) for module in BASE_IMPORTS + TORCH_IMPORTS
-        )
+    ready = cohere_imports and all(
+        import_status.get(module, False) for module in BASE_IMPORTS + TORCH_IMPORTS
     )
     return {
         "cohere-nano": {
@@ -227,65 +220,10 @@ def provider_readiness(
         },
         "cohere": {
             "status": "ready"
-            if ready and cuda_build and cuda_available and cohere_model_ready
+            if ready and cuda_ready and cohere_model_ready
             else "not_ready"
         },
     }
-
-
-def ffmpeg_checks(sync_fix: str) -> list[dict[str, str]]:
-    try:
-        import ffmpeg_binaries as ffmpeg
-
-        ffmpeg.init()
-        location = Path(str(ffmpeg.FFMPEG_PATH))
-        directory = location.parent if location.is_file() else location
-    except Exception as exc:
-        return [
-            item(
-                "ffmpeg-binaries",
-                "fail",
-                "packaged ffmpeg and ffprobe",
-                "unavailable",
-                str(exc),
-                sync_fix,
-            )
-        ]
-    results = [
-        item(
-            "ffmpeg-binaries",
-            "pass",
-            "packaged ffmpeg and ffprobe",
-            str(directory),
-            "Packaged binary directory resolved.",
-        )
-    ]
-    for name in ("ffmpeg", "ffprobe"):
-        path = directory / f"{name}.exe"
-        if not path.is_file():
-            results.append(
-                item(
-                    name,
-                    "fail",
-                    "packaged executable",
-                    str(path),
-                    "Executable is missing.",
-                    sync_fix,
-                )
-            )
-            continue
-        code, out, err = run_command([str(path), "-version"])
-        results.append(
-            item(
-                name,
-                "pass" if code == 0 else "fail",
-                "-version exits 0",
-                str(path),
-                (out or err)[:300],
-                sync_fix if code else "",
-            )
-        )
-    return results
 
 
 def run_check(root: Path | None = None) -> dict[str, Any]:
@@ -408,13 +346,11 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
                     sync_fix,
                 )
             )
-    checks.extend(ffmpeg_checks(sync_fix))
     installed = {}
     for name, identity in MODEL_REVISIONS.items():
         check = model_check(
             f"provider:{name}:model",
             MODELS_DIR / identity["logical_id"],
-            (),
             identity,
             MODEL_FILES,
         )
@@ -434,22 +370,13 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
             sync_fix,
         )
     )
-    pytorch_check_items, cuda_build, cuda_available = pytorch_checks(
-        pytorch_ok, pytorch, pytorch_error
-    )
+    pytorch_check_items, cuda_ready = pytorch_checks(pytorch_ok, pytorch, pytorch_error)
     checks.extend(pytorch_check_items)
-    ffmpeg_ok = all(
-        check["status"] == "pass"
-        for check in checks
-        if check["id"] in {"ffmpeg", "ffprobe", "ffmpeg-binaries"}
-    )
     providers = provider_readiness(
         import_status,
-        ffmpeg_ok=ffmpeg_ok,
         nano_model_ready=installed["cohere-nano"],
         cohere_imports=combined_ok and pytorch_ok,
-        cuda_build=cuda_build,
-        cuda_available=cuda_available,
+        cuda_ready=cuda_ready,
         cohere_model_ready=installed["cohere"],
     )
     core_ids = {
@@ -459,9 +386,6 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
         "uv",
         "python",
         "uv-pip-check",
-        "ffmpeg-binaries",
-        "ffmpeg",
-        "ffprobe",
         "pytorch:build",
     } | {f"import:{name}" for name in BASE_IMPORTS + TORCH_IMPORTS}
     core_failed = any(

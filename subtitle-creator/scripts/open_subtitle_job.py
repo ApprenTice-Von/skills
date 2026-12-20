@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
+from scripts.subtitle_rendering import subtitle_matches_normalized
 
 from .process_logging import (
     LoggingSession,
@@ -22,7 +23,6 @@ from .subtitle_job import (
     atomic_write_json,
     load_job,
     sha256_file,
-    subtitle_matches_normalized,
     validate_job,
 )
 

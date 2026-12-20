@@ -13,7 +13,7 @@
 
 ## 安装与运行数据
 
-使用 Windows、Python 3.12、`uv` 和 Git。合同包通过 GitHub 固定 tag 安装，首次安装需要访问 GitHub，各 Skill 可独立安装，不依赖相邻目录关系。通用依赖源按官方 PyPI、清华、阿里的顺序配置（`first-index` 策略）；CPU 与 CUDA 环境的安装和切换见 [Setup 与依赖](references/ERROR-HANDLING.md#setup-与依赖)。
+本地音频由 PyAV 解码，无需单独安装 ffmpeg。使用 Windows、Python 3.12、`uv` 和 Git。合同包通过 GitHub 固定 tag 安装，首次安装需要访问 GitHub，各 Skill 可独立安装，不依赖相邻目录关系。通用依赖源按官方 PyPI、清华、阿里的顺序配置（`first-index` 策略）；CPU 与 CUDA 环境的安装和切换见 [Setup 与依赖](references/ERROR-HANDLING.md#setup-与依赖)。
 
 运行日志、报告、缓存和结果可保存在指定的可写数据目录，默认使用 Skill 根目录。切换位置不会自动迁移历史任务或模型；配置方法见 [SKILL.md](SKILL.md)，写入错误与恢复影响见[错误处理](references/ERROR-HANDLING.md#运行目录与写入失败)。
 

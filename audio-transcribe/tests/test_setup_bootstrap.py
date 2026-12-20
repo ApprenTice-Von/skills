@@ -1,5 +1,4 @@
 import logging
-from pathlib import Path
 
 import pytest
 
@@ -45,17 +44,6 @@ def test_setup_syncs_only_selected_environment_and_verifies_without_models(
         "verify_cuda_environment",
         lambda *args: verified.append("cuda"),
     )
-    monkeypatch.setattr(
-        install_core,
-        "resolve_packaged_ffmpeg",
-        lambda *args: (Path("ffmpeg"), Path("ffprobe")),
-    )
-    monkeypatch.setattr(
-        install_core,
-        "verify_ffmpeg_executables",
-        lambda *args: verified.append("ffmpeg"),
-    )
-
     selected = profile or "cpu"
     kwargs = {} if profile is None else {"environment": profile}
     returned = bootstrap.run_setup(tmp_path, **kwargs)
@@ -63,7 +51,7 @@ def test_setup_syncs_only_selected_environment_and_verifies_without_models(
     assert commands == [
         ["uv", "sync", "--python", "3.12", "--no-dev", "--extra", selected]
     ]
-    assert verified == ["core", selected, "ffmpeg"]
+    assert verified == ["core", selected]
     assert returned == loggers[0].log_path
     assert loggers[0].closed
     assert not (tmp_path / "models").exists()

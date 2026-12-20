@@ -1,14 +1,19 @@
 """本地音频按 16 kHz 单声道解码，与基线保持相同的 PCM 精度。"""
 
-from pathlib import Path
+from __future__ import annotations
 
-import numpy as np
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
 
 SAMPLE_RATE = 16_000
 
 
 def decode_audio(path: Path) -> np.ndarray:
     import av
+    import numpy as np
 
     resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
     pcm = bytearray()

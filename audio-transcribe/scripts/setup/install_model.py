@@ -10,6 +10,7 @@ from scripts.dependency_policy import (
     PYTORCH_PROBE,
     TORCH_IMPORTS,
     parse_pytorch_probe,
+    supports_cohere,
 )
 from scripts.import_compat import probe_statement
 from scripts.model_identity import MODEL_FILES, MODEL_REVISIONS
@@ -54,7 +55,7 @@ def verify_cuda_environment(python: Path, logger: ProcessLogger) -> None:
             "Cohere requires a CUDA-enabled PyTorch build. Run "
             r"uv sync --python 3.12 --no-dev --extra cuda."
         )
-    if not probe["cuda_available"]:
+    if not supports_cohere(probe):
         raise SetupError(
             "Cohere requires an available CUDA GPU with BF16 support and compatible driver; "
             f"the installed PyTorch build targets CUDA {probe['cuda_build']}."
@@ -99,7 +100,6 @@ def run_model_setup(
             MODEL_FILES,
             logger,
             os.environ,
-            require_all=True,
         )
 
         print(f"{model} model setup completed.")

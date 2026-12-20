@@ -11,11 +11,8 @@ from benchmark.chunking import (
     MAX_CHUNK_SAMPLES,
     SAMPLE_RATE,
     NormalizedAudio,
-    PlanningParameters,
-    candidate_chunk_counts,
     decode_normalized_audio,
     detect_speech_samples,
-    plan_chunks,
     plan_fixed_chunk_count,
 )
 from benchmark.chunking.optimizer import optimize_chunk_boundaries
@@ -88,7 +85,7 @@ def test_detect_speech_samples_reads_faster_whisper_timestamps(monkeypatch) -> N
 
 
 def test_layout_slices_are_zero_copy_and_cover_every_sample() -> None:
-    audio = NormalizedAudio(np.arange(1_920_001, dtype=np.float32))
+    audio = NormalizedAudio(np.arange(60 * SAMPLE_RATE + 1, dtype=np.float32))
     chunks = plan_fixed_chunk_count(audio.sample_count, 2, [])
     slices = [audio.slice(chunk) for chunk in chunks]
 
@@ -105,50 +102,9 @@ def test_layout_slices_are_zero_copy_and_cover_every_sample() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("seconds", "expected"),
-    [(25, [1]), (60, [2]), (100, [3]), (119, [3]), (120, [4]), (180, [4])],
-)
-def test_full_policy_is_driven_by_group_size(seconds: int, expected: list[int]) -> None:
-    assert (
-        candidate_chunk_counts(
-            seconds * SAMPLE_RATE,
-            group_size=4,
-            count_strategy="full",
-        )
-        == expected
-    )
-
-
-def test_fixed_chunk_count_has_provider_independent_boundaries() -> None:
-    sample_count = 357 * SAMPLE_RATE
-    speech = [
-        (10 * SAMPLE_RATE, 90 * SAMPLE_RATE),
-        (130 * SAMPLE_RATE, 340 * SAMPLE_RATE),
-    ]
-
-    whisper = plan_chunks(
-        sample_count,
-        speech,
-        group_size=4,
-        count_strategy="divisible",
-        fixed_chunk_count=8,
-    )
-    qwen = plan_chunks(
-        sample_count,
-        speech,
-        group_size=4,
-        count_strategy="full",
-        fixed_chunk_count=8,
-    )
-
-    assert whisper == qwen
-
-
 def test_planner_rejects_non_contiguous_or_oversized_layouts() -> None:
-    parameters = PlanningParameters()
     with pytest.raises(ValueError):
-        plan_fixed_chunk_count(MAX_CHUNK_SAMPLES + 1, 1, [], parameters)
+        plan_fixed_chunk_count(MAX_CHUNK_SAMPLES + 1, 1, [])
 
 
 @pytest.mark.parametrize(

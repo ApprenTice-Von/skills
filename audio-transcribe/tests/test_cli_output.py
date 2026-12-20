@@ -131,7 +131,7 @@ def test_main_skips_no_speech_without_publishing_manifest(
         )
 
     monkeypatch.setattr(transcribe, "run_transcribe", run)
-    assert transcribe.main(args) == transcribe.EXIT_CODE_NO_SPEECH == 2
+    assert transcribe.main(args) == transcribe.EXIT_CODE_NO_SPEECH == 3
     captured = capsys.readouterr()
     assert captured.out == ""
     diagnostic, log = captured.err.splitlines()
@@ -204,3 +204,10 @@ def test_benchmark_config_is_canonical_and_partial_resume_inherits() -> None:
         repetitions=None,
     )
     assert benchmark.resolve_config(resumed, config) == config
+
+
+def test_argument_error_distinct_from_no_speech():
+    with pytest.raises(SystemExit) as error:
+        transcribe.main(["dummy.wav", "--language", "zh"])
+    assert error.value.code == 2
+    assert error.value.code != transcribe.EXIT_CODE_NO_SPEECH

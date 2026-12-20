@@ -20,8 +20,8 @@
 | `scripts/transcribe.py` | 音频身份、请求解析、完整结果复用及恢复编排 |
 | `scripts/input_cache.py` | 可再生的解码长度缓存 |
 | `scripts/asr/errors.py` | 无可识别语音的共享异常 |
-| `scripts/asr/cohere.py` | 模型加载、原生切片、生成和词级对齐 |
-| `scripts/asr/alignment.py` | alignment 接受、字符归属、时间戳修复、偏移与验证 |
+| `scripts/asr/cohere.py` | 模型加载、原生切片、生成、词级对齐及跨片时间偏移 |
+| `scripts/asr/alignment.py` | alignment 接受、字符归属、时间戳修复与验证 |
 | `scripts/language_detection.py` | Lingua 候选语种、检测策略和全文语种判断 |
 | `scripts/artifacts.py` | 候选 bundle、自验证、锁与 manifest-last 发布 |
 | `scripts/model_identity.py`、`model_artifacts.py`、`setup/` | 本地模型身份和环境安装校验 |
@@ -39,7 +39,7 @@
 
 ## Alignment 与规范化
 
-整段推理结果按音频总时长校验并修复时间戳，规则见[接受与规范化约束](DEVELOPMENT.md#alignment-接受与规范化)。修复策略参与配置摘要。公开文字统一 NFKC，保留简繁写法。规范化通过字符归属反向投影至 items，不使用全局文本替换。句子分段从合法 alignment 生成，保留时间精度；SRT 毫秒取整属于字幕消费者。
+整段推理结果按音频总时长校验并修复时间戳，规则见[接受与规范化约束](DEVELOPMENT.md#alignment-接受与规范化)。修复策略参与配置摘要。公开文字统一 NFKC，保留简繁写法。规范化通过字符归属反向投影至 items。正文未变化时跳过全文差异匹配，仍校验字符归属并重建 items。句子分段从合法 alignment 生成，保留时间精度；SRT 毫秒取整属于字幕消费者。
 
 Lingua 在 Cohere 支持的 14 种语言中对规范化全文检测一次。`transcript.language` 使用小写 ISO 639-1 代码，无法判断时为 `und`。混合语音只记录全文主要语种，不影响转写和时间戳。
 

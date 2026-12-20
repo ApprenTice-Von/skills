@@ -19,12 +19,13 @@ Bilibili URL
 | 模块 | 职责 |
 | --- | --- |
 | `run_pipeline.py` | 首次资源准备、字幕选择、已有任务恢复 |
-| `fetch_audio.py` | Bilibili 元数据、字幕、音频与 fetch manifest |
+| `fetch_audio.py` | Bilibili 元数据、字幕、音频与 fetch manifest，复用选中字幕的解析结果 |
 | `prepare_audio.py` | 按需准备并登记任务音频；独立入口不替换当前输入或总结 |
-| `continue_summary.py` | 公共转写验证、音频身份匹配、输入替换、重新总结、语言切换和派生产物恢复 |
+| `transcription_input.py` | 调用公共 loader 验证转写结果并提取音频身份、语言、时长和分段 |
+| `continue_summary.py` | 音频身份匹配、输入替换、总结语言选择、旧总结归档和派生产物恢复 |
 | `subtitle_transcript.py`、`transcript_output.py` | 字幕转换、分段验证与 Markdown 渲染 |
 | `complete_summary.py`、`validate_summary.py` | source 和总结形式校验、完成状态发布 |
-| `summary_prompt.py` | 总结语言选择与 prompt 构建，不依赖任务编排 |
+| `summary_prompt.py` | 总结语言规范化与 prompt 构建，不依赖任务编排 |
 | `summary_job.py` | 本地 job 校验、受限路径、锁和原子写入 |
 | `remove_summary_job.py` | 显式删除当前结果根目录内的单个任务 |
 | `assets/` | 总结内容指引，不定义固定输出格式或必需章节 |

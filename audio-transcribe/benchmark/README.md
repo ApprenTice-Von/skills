@@ -6,6 +6,8 @@
 
 ## 数据来源与准备
 
+先按[环境说明](#cohere-迁移对照)同步 benchmark 依赖组，再准备数据。
+
 数据源记录在 [sources.json](sources.json)：LibriVox 的中文《呐喊》和英文 *The Great Gatsby*，均标记为 Public Domain Mark 1.0。首次正式准备必须显式下载并固定摘要：
 
 ```powershell
@@ -28,7 +30,7 @@ Reference 以公版原著底本为正文来源，并用 Qwen3-ASR 的 `project-s
 
 ## Cohere 迁移对照
 
-开发环境使用 `uv sync --extra cuda --group benchmark`，另按[安装说明](../references/ERROR-HANDLING.md#模型安装)准备两个模型。仅验证 Nano 时也可用 `cpu` extra。数据制备和项目切片依赖 benchmark 组提供的 Silero VAD。常规转写不需要这个组。
+开发环境使用 `uv sync --extra cuda --group benchmark`，另按[安装说明](../references/ERROR-HANDLING.md#模型安装)准备两个模型。仅验证 Nano 时也可用 `cpu` extra。benchmark 组为数据制备提供打包的 ffmpeg，并通过 faster-whisper 提供数据制备与项目切片所需的 Silero VAD。常规转写不需要这个组。
 
 模型与生产共用安装目录和[推理模块](../scripts/asr/cohere.py)。旧模型对照可在提交 `4529525` 复现，原 Cohere 对照对应 `0bb449d`。历史产物留作分析，切换代码或依赖后另开报告。
 

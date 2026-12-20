@@ -55,17 +55,18 @@ def test_build_canonical_url_preserves_first_page() -> None:
     )
 
 
-def test_select_valid_srt_files_filters_invalid_subtitles(
+def test_select_valid_srt_entries_filters_invalid_subtitles(
     sample_srt_path: Path,
     invalid_srt_path: Path,
 ) -> None:
-    valid_files = fetch_audio.select_valid_srt_files(
+    entries = fetch_audio.select_valid_srt_entries(
         [invalid_srt_path, sample_srt_path],
         ["zh-Hans"],
         "Cached",
     )
 
-    assert valid_files == [sample_srt_path]
+    assert [path for path, _ in entries] == [sample_srt_path]
+    assert entries[0][1]
 
 
 def test_make_base_options_requires_packaged_ffmpeg(mocker) -> None:

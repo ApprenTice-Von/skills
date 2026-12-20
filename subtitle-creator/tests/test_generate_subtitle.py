@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from scripts import generate_subtitle, subtitle_job
+from scripts import generate_subtitle, subtitle_job, subtitle_rendering
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 RESULTS_DIR = SKILL_DIR / "results"
@@ -151,7 +151,7 @@ def test_generate_always_rewrites_unchanged_srt_without_audio(
     renders = []
     original_write = generate_subtitle._atomic_write
     original_read = subtitle_job.read_json_object
-    original_render = subtitle_job.rendered_subtitle_segments
+    original_render = subtitle_rendering.rendered_subtitle_segments
 
     def record_write(path, content):
         writes.append(path)
@@ -167,7 +167,7 @@ def test_generate_always_rewrites_unchanged_srt_without_audio(
 
     monkeypatch.setattr(generate_subtitle, "_atomic_write", record_write)
     monkeypatch.setattr(subtitle_job, "read_json_object", record_read)
-    monkeypatch.setattr(subtitle_job, "rendered_subtitle_segments", record_render)
+    monkeypatch.setattr(subtitle_rendering, "rendered_subtitle_segments", record_render)
     reused = run_generate(job_path.resolve())
     assert writes == [subtitle_path]
     assert reads.count(baseline_path) == 1

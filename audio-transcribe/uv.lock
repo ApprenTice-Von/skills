@@ -50,7 +50,6 @@ source = { virtual = "." }
 dependencies = [
     { name = "audio-transcribe-contract" },
     { name = "av" },
-    { name = "ffmpeg-binaries-compat" },
     { name = "huggingface-hub" },
     { name = "librosa" },
     { name = "lingua-language-detector" },
@@ -74,6 +73,7 @@ cuda = [
 [package.dev-dependencies]
 benchmark = [
     { name = "faster-whisper" },
+    { name = "ffmpeg-binaries-compat" },
 ]
 dev = [
     { name = "pyright" },
@@ -86,7 +86,6 @@ dev = [
 requires-dist = [
     { name = "audio-transcribe-contract", git = "https://github.com/Apprentice-Geo/skills.git?subdirectory=audio-transcribe%2Fpackages%2Faudio-transcribe-contract&tag=audio-transcribe-contract-v0.5.0" },
     { name = "av", specifier = ">=18.0.0" },
-    { name = "ffmpeg-binaries-compat" },
     { name = "huggingface-hub" },
     { name = "librosa" },
     { name = "lingua-language-detector", specifier = "==2.2.0" },
@@ -101,7 +100,10 @@ requires-dist = [
 provides-extras = ["cpu", "cuda"]
 
 [package.metadata.requires-dev]
-benchmark = [{ name = "faster-whisper", specifier = "==1.2.1" }]
+benchmark = [
+    { name = "faster-whisper", specifier = "==1.2.1" },
+    { name = "ffmpeg-binaries-compat" },
+]
 dev = [
     { name = "pyright", specifier = ">=1.1.411" },
     { name = "pytest", specifier = ">=8.0,<10" },

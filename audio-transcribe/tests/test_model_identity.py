@@ -90,3 +90,18 @@ def test_invalid_installation_cannot_reuse_public_cache(installed_models, tmp_pa
         transcribe.run_transcribe(audio, **options)
     assert calls == [True]
     assert result.manifest_path.read_bytes() == before
+
+
+def test_auto_selection_excludes_cuda_without_bf16(installed_models, monkeypatch):
+    monkeypatch.setattr(
+        transcribe,
+        "pytorch_capabilities",
+        lambda: {
+            "cuda_build": "12.6",
+            "cuda_available": True,
+            "bf16_supported": False,
+        },
+    )
+    assert transcribe.select_provider(None) == "cohere-nano"
+    with pytest.raises(RuntimeError, match="BF16"):
+        transcribe.select_provider("cohere")

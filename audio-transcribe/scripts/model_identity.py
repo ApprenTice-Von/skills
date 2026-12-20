@@ -7,7 +7,6 @@ from typing import Any
 from scripts.asr.cohere import MODELS
 from scripts.model_artifacts import (
     model_has_required_files,
-    model_has_weights,
 )
 
 IDENTITY_MARKER = ".model_identity.json"
@@ -37,17 +36,14 @@ def validate_installation(
     directory: Path,
     repo: str,
     revision: str,
-    patterns: tuple[str, ...] = (),
-    required: tuple[str, ...] = (),
+    required: tuple[str, ...],
 ) -> dict[str, str]:
     expected = f"{repo}@{revision}"
     if not installed_revision_matches(directory, repo, revision):
         raise RuntimeError(
             f"Model identity marker missing, invalid or mismatched: {directory}; expected {expected}. Reinstall the model."
         )
-    if not model_has_required_files(directory, required) or (
-        patterns and not model_has_weights(directory, patterns)
-    ):
+    if not model_has_required_files(directory, required):
         raise RuntimeError(
             f"Model files missing, empty or incomplete: {directory}; expected {expected}. Reinstall the model."
         )
