@@ -1,4 +1,4 @@
-"""Cohere 切片对照实验，仅供 benchmark 的独立 worker 使用。"""
+"""使用 Cohere 原生切片的转写评测。"""
 
 from __future__ import annotations
 
@@ -9,31 +9,9 @@ from time import perf_counter
 from typing import Any
 
 from scripts.asr.cohere import COMMIT, MODELS, CohereRuntime
-from scripts.asr.decode import SAMPLE_RATE
+from scripts.asr.decode import SAMPLE_RATE, decode_audio
 from scripts.io_utils import sha256_file
 from scripts.model_identity import MODELS_DIR, validate_model
-
-
-def project_chunks(audio: Any) -> tuple[list[Any], int, float]:
-    from benchmark.chunking import (
-        DEFAULT_VAD_PARAMETERS,
-        detect_speech_samples,
-        plan_fixed_chunk_count,
-    )
-
-    start = perf_counter()
-    speech = detect_speech_samples(audio, DEFAULT_VAD_PARAMETERS)
-    vad = perf_counter() - start
-    layouts = plan_fixed_chunk_count(
-        audio.sample_count,
-        math.ceil(audio.sample_count / (32 * SAMPLE_RATE)),
-        speech,
-    )
-    return (
-        [audio.slice(c) for c in layouts],
-        sum(c.end_boundary == "hard" for c in layouts),
-        vad,
-    )
 
 
 class Cohere:
@@ -69,10 +47,8 @@ class Cohere:
     def infer(self, parts: list[Any]) -> list[dict[str, Any]]:
         return self.runtime.infer(parts)
 
-    def transcribe(self, path: Path, mode: str) -> dict[str, Any]:
+    def transcribe(self, path: Path) -> dict[str, Any]:
         import torch
-
-        from benchmark.chunking import decode_normalized_audio
 
         start = perf_counter()
         torch.manual_seed(0)
@@ -81,16 +57,10 @@ class Cohere:
             torch.cuda.empty_cache()
             free_mib = torch.cuda.mem_get_info()[0] // 1048576
             torch.cuda.reset_peak_memory_stats()
-        audio = decode_normalized_audio(path)
+        audio = decode_audio(path)
         decoded = perf_counter()
-        vad = 0.0
-        hard = None
-        if mode == "project-slicing":
-            parts, hard, vad = project_chunks(audio)
-        else:
-            # 复用固定版本的原生切点，用真实采样数累计偏移，避免逐片 10ms 舍入误差。
-            parts = self.runtime.split(audio.samples)
-        if sum(map(len, parts)) != audio.sample_count:
+        parts = self.runtime.split(audio)
+        if sum(map(len, parts)) != len(audio):
             raise ValueError("切片总长度不符")
         ready = perf_counter()
         offset = 0
@@ -126,11 +96,9 @@ class Cohere:
             worker_seconds=end - start,
             provider_stage_seconds=end - ready,
             decode_seconds=decoded - start,
-            vad_seconds=vad,
-            split_seconds=ready - decoded - vad,
+            split_seconds=ready - decoded,
             chunk_count=len(parts),
             batch_count=math.ceil(len(parts) / self.batch),
-            hard_cut_count=hard,
             chunk_end_samples=cuts,
             chunk_speech_bounds_seconds=boundaries,
             alignment_errors=errors,
@@ -145,7 +113,7 @@ class Cohere:
             if self.gpu
             else None,
             text=" ".join(texts),
-            execution_identity={**self.config, "mode": mode},
+            execution_identity=self.config,
             provider_identity={
                 "model": self.config["model"],
                 "revision": self.config["revision"],

@@ -200,7 +200,6 @@ def test_benchmark_config_is_canonical_and_partial_resume_inherits() -> None:
         provider=["cohere-nano", "cohere"],
         language=None,
         minutes=None,
-        mode=None,
         repetitions=None,
     )
     assert benchmark.resolve_config(resumed, config) == config

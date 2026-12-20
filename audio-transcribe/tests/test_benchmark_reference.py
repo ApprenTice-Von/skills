@@ -297,7 +297,6 @@ def _args(
         provider=["cohere"],
         language=[language],
         minutes=[minutes],
-        mode=["project-slicing"],
         repetitions=1,
     )
 
@@ -308,7 +307,6 @@ def _resume_args(report: Path) -> argparse.Namespace:
         provider=None,
         language=None,
         minutes=None,
-        mode=None,
         repetitions=None,
     )
 
@@ -675,7 +673,7 @@ def test_worker_result_does_not_consume_attempt_before_report_commit(
     assert [item["attempt"] for item in resumed["runs"]] == [1]
 
 
-def test_report_rejects_config_outsiders_and_missing_pair_comparison(
+def test_report_rejects_config_outsiders_and_obsolete_mode_fields(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manifest_path, data, _samples_path, _value = _reference_tree(
@@ -685,7 +683,6 @@ def test_report_rejects_config_outsiders_and_missing_pair_comparison(
     monkeypatch.setattr(benchmark, "DATA_DIR", data)
     _patch_runtime(monkeypatch, [])
     args = _args(tmp_path / "report.json", language="en", minutes=4)
-    args.mode = ["project-slicing", "provider-native"]
     benchmark.run_benchmark(args)
     pristine = json.loads(args.report.read_text(encoding="utf-8"))
 
@@ -695,10 +692,8 @@ def test_report_rejects_config_outsiders_and_missing_pair_comparison(
         lambda report: report["warmups"][0].pop("session_id"),
         lambda report: report["environment"]["hardware"].pop("cpu_model"),
         lambda report: report["runs"][0].update({"peak_rss_bytes": 1}),
-        lambda report: report["runs"][0].pop("output_comparison"),
-        lambda report: report["runs"][0]["output_comparison"].update(
-            {"project_sha256": "f" * 64}
-        ),
+        lambda report: report["config"].update({"modes": ["provider-native"]}),
+        lambda report: report["runs"][0].update({"output_comparison": {}}),
     ]
     for mutation in mutations:
         changed = deepcopy(pristine)
@@ -801,7 +796,7 @@ def test_report_rejects_identity_and_invalid_comparison_shape(
             lambda report: report["warmups"][0].update(
                 {
                     "repetition": False,
-                    "run_id": "cohere-en-4-project-slicing-False",
+                    "run_id": "cohere-en-4-False",
                 }
             ),
             "warmup identity",

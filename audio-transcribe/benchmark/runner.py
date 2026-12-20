@@ -17,7 +17,6 @@ from benchmark import (
     DEFAULT_REPETITIONS,
     LANGUAGES,
     MINUTES,
-    MODES,
     PROVIDERS,
     REFERENCE_MANIFEST,
     ROOT,
@@ -25,7 +24,6 @@ from benchmark import (
 from benchmark.metrics import (
     COMPARISON_POLICY,
     compare_reference,
-    compare_text,
     normalize_text,
     unit_digest,
 )
@@ -51,29 +49,23 @@ def build_matrix(
     providers: Iterable[str] = DEFAULT_PROVIDERS,
     languages: Iterable[str] = LANGUAGES,
     minutes: Iterable[int] = MINUTES,
-    modes: Iterable[str] = MODES,
     repetitions: int = DEFAULT_REPETITIONS,
 ) -> list[dict[str, Any]]:
     runs: list[dict[str, Any]] = []
     selected_minutes = tuple(minutes)
     if any(minute not in MINUTES for minute in selected_minutes):
         raise ValueError("Invalid benchmark minutes")
-    selected_modes = tuple(modes)
     for provider in providers:
         for language in languages:
             for minute in selected_minutes:
                 for repetition in range(1, repetitions + 1):
-                    order = MODES if repetition % 2 else tuple(reversed(MODES))
-                    runs.extend(
+                    runs.append(
                         {
                             "provider": provider,
                             "language": language,
                             "minutes": minute,
-                            "mode": mode,
                             "repetition": repetition,
                         }
-                        for mode in order
-                        if mode in selected_modes
                     )
     return runs
 
@@ -200,7 +192,6 @@ def resolve_config(
         ("provider", "providers", PROVIDERS),
         ("language", "languages", LANGUAGES),
         ("minutes", "minutes", MINUTES),
-        ("mode", "modes", MODES),
     ):
         supplied = getattr(args, argument, None)
         if supplied is None:
@@ -302,11 +293,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         session.close()
                     session = WorkerSession(provider)
                 position += 1
-                mode_label = (
-                    "项目切片" if run["mode"] == "project-slicing" else "原生切片"
-                )
                 print(
-                    f"[{position}/{total}] {provider}  {run['language']} {run['minutes']} 分钟  {mode_label}",
+                    f"[{position}/{total}] {provider}  {run['language']} {run['minutes']} 分钟",
                     end="  ",
                     flush=True,
                 )
@@ -338,29 +326,6 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     succeeded.add(identifier)
                 report["runs"].append(result)
-                counterpart = next(
-                    (
-                        item
-                        for item in report["runs"]
-                        if item.get("status") == "succeeded"
-                        and item["provider"] == run["provider"]
-                        and item["language"] == run["language"]
-                        and item["minutes"] == run["minutes"]
-                        and item["repetition"] == run["repetition"]
-                        and item["mode"] != run["mode"]
-                    ),
-                    None,
-                )
-                if result.get("status") == "succeeded" and counterpart is not None:
-                    project = (
-                        result if result["mode"] == "project-slicing" else counterpart
-                    )
-                    native = (
-                        result if result["mode"] == "provider-native" else counterpart
-                    )
-                    project["output_comparison"] = compare_text(
-                        project["text"], native["text"], run["language"]
-                    )
                 write_report(report_path, report)
                 if result["status"] == "succeeded":
                     score = result["reference_comparison"]
@@ -384,12 +349,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Compare project slicing with provider-native transcription."
+        description="Benchmark Cohere transcription against fixed references."
     )
     parser.add_argument("--provider", action="append", choices=PROVIDERS)
     parser.add_argument("--language", action="append", choices=LANGUAGES)
     parser.add_argument("--minutes", action="append", type=int, choices=MINUTES)
-    parser.add_argument("--mode", action="append", choices=MODES)
     parser.add_argument("--repetitions", type=int)
     parser.add_argument(
         "--report",

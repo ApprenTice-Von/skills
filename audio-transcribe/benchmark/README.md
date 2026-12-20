@@ -2,11 +2,11 @@
 
 本文主要面向维护者、开发者和执行 benchmark 任务的 Agent，普通转写用户无需阅读。它是 benchmark 方法、数据、reference、运行、恢复、报告和维护规则的唯一详细说明；当前可观察行为由 `benchmark/` 实现和对应测试共同验证。
 
-默认 benchmark 比较项目切片 `project-slicing` 与把完整音频直接交给 Provider 的 `provider-native` 路径。它不修改公开 manifest 合同，也不把内部 workspace 暴露给其他 Skill。生产 Skill 不下载媒体；benchmark 数据准备是隔离的开发流程，可以按下述明确命令下载固定测试素材。
+benchmark 使用 Cohere 原生切片，评测本地模型的转写速度和参考错误率。测试素材仅在独立的数据准备流程中下载。
 
 ## 数据来源与准备
 
-先按[环境说明](#cohere-迁移对照)同步 benchmark 依赖组，再准备数据。
+先按[环境说明](#模型与环境)同步 benchmark 依赖组，再准备数据。
 
 数据源记录在 [sources.json](sources.json)：LibriVox 的中文《呐喊》和英文 *The Great Gatsby*，均标记为 Public Domain Mark 1.0。首次正式准备必须显式下载并固定摘要：
 
@@ -28,19 +28,19 @@ Reference 以公版原著底本为正文来源，并用 Qwen3-ASR 的 `project-s
 
 NFKC 仅用于评测，不改写转写结果。中文 hypothesis 与 reference 对称执行 NFKC，再删除 Unicode 空白和标点，以 reference 字符数为 CER 分母。英文两侧执行 NFKC、`casefold` 后提取 Unicode 单词，保留词内 `'` 和 `’`，以 reference 词数为 WER 分母。标点单独按 Unicode 标点计数。
 
-## Cohere 迁移对照
+## 模型与环境
 
-开发环境使用 `uv sync --extra cuda --group benchmark`，另按[安装说明](../references/ERROR-HANDLING.md#模型安装)准备两个模型。仅验证 Nano 时也可用 `cpu` extra。benchmark 组为数据制备提供打包的 ffmpeg，并通过 faster-whisper 提供数据制备与项目切片所需的 Silero VAD。常规转写不需要这个组。
+开发环境使用 `uv sync --extra cuda --group benchmark`，另按[安装说明](../references/ERROR-HANDLING.md#模型安装)准备两个模型。仅验证 Nano 时也可用 `cpu` extra。benchmark 组为数据制备提供打包的 ffmpeg，并通过 faster-whisper 提供数据制备所需的 Silero VAD。常规转写不需要这个组。
 
 模型与生产共用安装目录和[推理模块](../scripts/asr/cohere.py)。旧模型对照可在提交 `4529525` 复现，原 Cohere 对照对应 `0bb449d`。历史产物留作分析，切换代码或依赖后另开报告。
 
 - `cohere` 使用 CUDA BF16，每批最多 8 片。`cohere-nano` 使用 CPU FP32，每批最多 4 片。两者均设置 PyTorch 24 线程。语言参数只选择样本和评分，模型使用自动语言。原始正文保存在 JSON，简繁差异计入中文错误率。
-- `project-slicing` 用 benchmark 专用 Silero VAD 和固定片数规划器，片数为实际秒数除以 32 向上取整，片长限制 15–35 秒。`provider-native` 使用锁定版本特征提取器的原生能量切点，最长 35 秒。两种模式按顺序分批生成和对齐，使用真实采样位置计算跨片时间，不经过生产 artifact 发布。比较范围是两种切片方案，不能直接当成生产端到端耗时。
-- JSON 分列解码、VAD、切片和推理耗时，记录切点、每片首尾词时间、对齐异常及未对齐词数。异常计入诊断，不自动丢弃正文。GPU 还记录模型加载后的可用显存与本轮 PyTorch 峰值已分配、预留显存（MiB）。预留值不包括驱动和其他进程。显存不足时保留失败记录，不降批量或换模型。
+- 两个模型均使用原生能量切片，最长 35 秒，分批生成和对齐，按实际采样位置计算跨片时间。测试不包含生产 artifact 发布。
+- JSON 分列解码、切片和推理耗时，记录切点、每片首尾词时间、对齐异常及未对齐词数。异常计入诊断，不自动丢弃正文。GPU 还记录模型加载后的可用显存与本轮 PyTorch 峰值已分配、预留显存（MiB）。预留值不包括驱动和其他进程。显存不足时保留失败记录，不降批量或换模型。
 
 ## 运行与恢复
 
-真实 benchmark 会加载本地模型、执行预热并处理长音频，可能长时间占用 CPU、GPU、内存和磁盘。默认完整矩阵为 2 种语言 × 2 个生产 Provider × 3 档长度（4、16、64 分钟）× 2 种 mode × 1 次，即 24 个正式 run，另有各模型配置的预热：
+真实 benchmark 会加载本地模型、执行预热并处理长音频，可能长时间占用 CPU、GPU、内存和磁盘。默认完整矩阵为 2 种语言 × 2 个生产 Provider × 3 档长度（4、16、64 分钟）× 1 次，即 12 个正式 run，另有各模型配置的预热：
 
 ```powershell
 uv run --no-sync python -m benchmark
@@ -56,39 +56,36 @@ uv run --no-sync python -m benchmark
 | `--provider` | `cohere` 或 `cohere-nano`；每次一个值，可重复提供 | 选择参与 benchmark 的 Provider；新报告省略时包含两个 Provider，续跑省略时继承已有报告。 |
 | `--language` | `zh` 或 `en`；每次一个值，可重复提供 | 选择参与 benchmark 的语言；新报告省略时包含全部语言，续跑省略时继承已有报告。 |
 | `--minutes` | `4`、`16` 或 `64`；每次一个整数，可重复提供 | 选择参与 benchmark 的音频长度；新报告省略时选择全部三档，续跑省略时继承已有报告。 |
-| `--mode` | `project-slicing` 或 `provider-native`；每次一个值，可重复提供 | 选择参与 benchmark 的执行模式；新报告省略时包含全部模式，续跑省略时继承已有报告。 |
-| `--repetitions` | 大于等于 `1` 的整数 | 设置每个 Provider、语言、长度和 mode 组合的重复次数；新报告省略时为 `1`，续跑省略时继承已有报告。 |
+| `--repetitions` | 大于等于 `1` 的整数 | 设置每个 Provider、语言和时长组合的重复次数；新报告省略时为 `1`，续跑省略时继承已有报告。 |
 | `--report` | JSON 文件路径，例如 `benchmark/reports/experiment.json` | 指定报告及恢复点；省略时为 `benchmark/reports/<当天日期>.json`，Markdown 摘要写入同路径、同文件名的 `.md` 文件。指向已有报告时进入续跑。 |
 
-终端逐项显示序号、模型、语言、时长和切片方式，完成时显示耗时、RTF、参考错误率和可用的显存统计。
+终端逐项显示序号、模型、语言、时长，完成时显示耗时、RTF、参考错误率和可用的显存统计。
 
-新报告会冻结完整的 Provider、语言、时长、mode 和 repetition config；续跑时，未显式提供的矩阵参数继承报告值，显式参数规范化后必须与完整 config 一致。扩展或缩小矩阵必须使用新报告路径。
+新报告会冻结完整的 Provider、语言、时长和 repetition config；续跑时，未显式提供的矩阵参数继承报告值，显式参数规范化后必须与完整 config 一致。扩展或缩小矩阵必须使用新报告路径。
 
 全部组合成功时退出码为 `0`。仍缺少成功结果时，命令列出未完成的 run ID 并返回 `1`，使用原命令续跑。
 
 当前格式 JSON 会原子保存恢复点，Markdown 摘要也通过原子替换发布：成功 run 按 identity 跳过，失败 attempt 保留并在下次执行时追加重试。报告中的 `comparison_policy` 必须与当前指标策略完全一致，否则必须使用新报告路径。旧格式不迁移、不重评分，也不为已有成功 run 重新计算指标；缺少当前硬件身份、session 或 warmup 信息的旧报告必须使用新路径。
 
-每个仍有待执行项的 Provider 启动一个持久 worker 子进程。正式 run 所需的每种模型加载配置首次出现时，worker 使用该 run 相同的音频和 mode 完成一次不计入统计的预热，然后在同一 session 中复用 prepared model。语言和切片方式不影响模型加载。worker 意外退出时当前 run 失败，后续 run 在新 session 中重新预热。续跑也总是创建新 session 并重新预热待执行配置；若没有待执行项，则不启动 worker。
+每个仍有待执行项的 Provider 启动一个持久 worker 子进程。正式 run 所需的每种模型加载配置首次出现时，worker 使用该 run 相同的音频完成一次不计入统计的预热，然后在同一 session 中复用 prepared model。语言和时长不影响模型加载。worker 意外退出时当前 run 失败，后续 run 在新 session 中重新预热。续跑也总是创建新 session 并重新预热待执行配置；若没有待执行项，则不启动 worker。
 
 worker 启动必须在 30 秒内返回协议握手。warmup 和正式 run 的响应超时为 300 秒与音频时长 5 倍中的较大值；超时的当前操作记为失败并终止复用该 worker，后续 run 在新 session 中重新预热。
 
 顶层 `environment` 将 CPU 型号、逻辑核心数、物理内存总量以及按设备序号排序的 GPU 型号和总显存记录为硬件身份。续跑前会重新采集并严格比较这些字段；不同或缺失时，在 worker 启动前拒绝并要求使用新报告路径。不支持跨设备续跑。系统、Python、commit、依赖和代码声明的模型 revision 是只展示的审计信息，不参与自动续跑判断；代码、依赖或模型变化后仍应主动使用新报告路径。
 
-模型加载前核对安装身份和权重 SHA256。顶层 `environment.audit.model_revisions` 是代码声明快照，实际加载配置见成功 run 的 `model_configuration`。每个 worker 只处理一个模型，预热成功后跨语言、时长和模式复用。
+模型加载前核对安装身份和权重 SHA256。顶层 `environment.audit.model_revisions` 是代码声明快照，实际加载配置见成功 run 的 `model_configuration`。每个 worker 只处理一个模型，预热成功后跨语言和时长复用。
 
-## 模式与报告
+## 计时与报告
 
 正式 wall time 从发送请求前计到收到 worker 响应，包含读取 WAV 头、解析配置和实际转写，不含模型预热和报告评分。配置解析只读取 WAV 帧数。曾在配置解析时额外解码整段音频的旧报告不能用于续跑。
 
-默认每组只有一次观测，表中中位数即该次实测值。速度接近或波动可疑时，另用新报告路径筛选对应组合并增加重复次数。两个 mode 比较的是两套端到端策略。wall time、RTF、相对速度和文本差异同时包含两条路径的多项差别。
+默认每段音频由两个模型各测一次，分别列在各自的表格中。Markdown 的 Runs 列记录该模型、语言、时长组合的成功次数。只有一次成功时直接显示实测值；多次成功时标注 median，耗时、RTF、参考错误率和标点数分别取中位数。需要评估波动时，用新报告路径筛选对应组合并增加重复次数。
 
 JSON 保留冻结 config、原始 run、失败、预热、session、环境、模型 revision、wall/Provider stage 和 RTF。报告级 `reference_set` 固定 manifest、音频和规范化 reference 摘要；每个正式 run 记录 `audio_sha256`，每个成功 run 记录以 reference 为分母的 `reference_comparison`。报告与 reference manifest 都只支持当前结构，不包含内部 schema 版本。“测试设备”中的物理内存和 GPU 总显存仅表示硬件容量。
 
-现有模式间比较仍按相同 repetition 配对，只有配对成功的 `project-slicing` run 记录 `output_comparison`：中文为 CER、英文为 WER，`provider-native` 是分母。它只表示两种执行模式的输出差异，与 Reference CER/WER 含义不同。Markdown 对每个 mode 显示 Reference CER/WER 中位数和 `hypothesis/reference` 标点中位数，仅在 `project-slicing` 行显示 `Mode difference`；缺失或失败 counterpart 不参与模式差异。
-
 ## 开发与维护
 
-- 修改 runner、worker、预热、执行模式、指标或报告摘要时，运行 `uv run --no-sync python -m pytest tests/test_benchmark.py tests/test_cli_output.py`。
+- 修改 runner、worker、预热、指标或报告摘要时，运行 `uv run --no-sync python -m pytest tests/test_benchmark.py tests/test_cli_output.py`。
 - 修改固定 reference、样本身份、报告恢复或验证边界时，运行 `uv run --no-sync python -m pytest tests/test_benchmark_reference.py`；若同时改变 CLI、runner、worker、指标或报告摘要，再运行上一项中的对应测试。
 - 变更跨越 benchmark 与生产 pipeline 或公开合同时，在聚焦测试通过后运行完整 `uv run --no-sync python -m pytest`，并同步检查相应的长期架构或错误处理文档。
 - `benchmark/data/`、`benchmark/tmp/` 和 `benchmark/reports/` 是被忽略的本地或生成内容，不应提交。提交到 `benchmark/references/` 的固定 reference 和 manifest 属于 benchmark 数据合同，不得由运行期自动修复或改写。

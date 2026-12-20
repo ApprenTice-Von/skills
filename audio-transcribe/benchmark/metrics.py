@@ -13,7 +13,6 @@ COMPARISON_POLICY = {
     "zh_units": "remove Unicode whitespace and punctuation after NFKC",
     "en_units": "Unicode words after NFKC and casefold; preserve internal ' and ’",
     "punctuation": "count Unicode punctuation after NFKC",
-    "mode_pairing": "pair project-slicing and provider-native by repetition; provider-native is the denominator",
 }
 
 
@@ -76,25 +75,6 @@ def edit_distance(left: Sequence[Hashable], right: Sequence[Hashable]) -> int:
         mv = ph & xv
 
     return score
-
-
-def compare_text(project: str, native: str, language: str) -> dict[str, Any]:
-    project_units, native_units = (
-        normalize_text(project, language),
-        normalize_text(native, language),
-    )
-    distance = edit_distance(project_units, native_units)
-    return {
-        "metric": "cer" if language == "zh" else "wer",
-        "project_units": len(project_units),
-        "native_units": len(native_units),
-        "project_sha256": unit_digest(project_units),
-        "native_sha256": unit_digest(native_units),
-        "project_punctuation": punctuation_count(project),
-        "native_punctuation": punctuation_count(native),
-        "edit_distance": distance,
-        "difference_rate": None if not native_units else distance / len(native_units),
-    }
 
 
 def compare_reference(hypothesis: str, reference: str, language: str) -> dict[str, Any]:
