@@ -190,14 +190,14 @@ def persistent_worker(
             elif action == "warmup":
                 print("预热中…", end="  ", file=sys.stderr, flush=True)
                 model.prepare()
-                result = model.transcribe(audio, run["mode"])
+                result = model.transcribe(audio)
                 warmed = True
                 result["already_prepared"] = False
                 print("预热完成  ", end="", file=sys.stderr, flush=True)
             elif action == "run":
                 if not warmed:
                     raise RuntimeError("Benchmark model configuration was not warmed")
-                result = model.transcribe(audio, run["mode"])
+                result = model.transcribe(audio)
             else:
                 raise ValueError("Unknown benchmark worker action")
             result["model_configuration"] = model.config

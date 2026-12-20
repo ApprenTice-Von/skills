@@ -16,7 +16,6 @@ from benchmark import worker as benchmark_worker
 from benchmark.metrics import (
     COMPARISON_POLICY,
     compare_reference,
-    compare_text,
     edit_distance,
     normalize_text,
     punctuation_count,
@@ -57,6 +56,18 @@ def test_benchmark_module_help(module: str) -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_detect_speech_samples_reads_faster_whisper_timestamps(monkeypatch) -> None:
+    from benchmark.prepare_audio import detect_speech_samples
+
+    vad = SimpleNamespace(
+        VadOptions=SimpleNamespace,
+        get_speech_timestamps=lambda *_args, **_kwargs: [{"start": 10, "end": 20}],
+    )
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", vad)
+    monkeypatch.setattr("benchmark.prepare_audio.decode_audio", lambda _: [0] * 32)
+    assert detect_speech_samples(Path("sample.wav")) == [(10, 20)]
+
+
 def test_safe_cut_uses_target_in_silence_and_speech_end_in_speech() -> None:
     intervals = [(100, 200), (300, 400)]
 
@@ -73,11 +84,18 @@ def test_default_matrix_and_explicit_lengths() -> None:
         "providers": ["cohere", "cohere-nano"],
         "languages": ["zh", "en"],
         "minutes": [4, 16, 64],
-        "modes": ["project-slicing", "provider-native"],
         "repetitions": 1,
     }
     assert build_matrix(**defaults) == build_matrix()
-    assert len(build_matrix()) == 24
+    matrix = build_matrix()
+    assert len(matrix) == 12
+    for lang in ("zh", "en"):
+        for minute in (4, 16, 64):
+            assert [
+                r["provider"]
+                for r in matrix
+                if r["language"] == lang and r["minutes"] == minute
+            ] == ["cohere", "cohere-nano"]
     for unsupported in ("8", "32", "5"):
         with pytest.raises(SystemExit):
             benchmark.parse_args(["--minutes", unsupported])
@@ -93,17 +111,10 @@ def test_default_matrix_and_explicit_lengths() -> None:
     assert benchmark.resolve_config(benchmark.parse_args([]), custom) == custom
 
 
-def test_matrix_alternates_modes_and_keeps_repetitions() -> None:
+def test_matrix_keeps_repetitions() -> None:
     matrix = build_matrix(["cohere"], ["zh"], [4], repetitions=3)
 
-    assert [(item["repetition"], item["mode"]) for item in matrix] == [
-        (1, "project-slicing"),
-        (1, "provider-native"),
-        (2, "provider-native"),
-        (2, "project-slicing"),
-        (3, "project-slicing"),
-        (3, "provider-native"),
-    ]
+    assert [item["repetition"] for item in matrix] == [1, 2, 3]
 
 
 def test_gpu_identity_is_sorted_and_uses_total_capacity(
@@ -170,7 +181,6 @@ def test_worker_request_timeout_marks_protocol_failed(
             "provider": "cohere",
             "language": "en",
             "minutes": 4,
-            "mode": "project-slicing",
             "repetition": 1,
         },
         tmp_path / "sample.wav",
@@ -204,7 +214,7 @@ def test_persistent_worker_reuses_model_by_configuration(
             stream.setparams((1, 2, 16000, frames, "NONE", "not compressed"))
             stream.writeframes(b"\0\0" * frames)
     monkeypatch.setattr(
-        "benchmark.chunking.decode_normalized_audio",
+        "benchmark.cohere.decode_audio",
         lambda path: pytest.fail("Configuration lookup must not decode audio"),
     )
     requests = [
@@ -214,20 +224,17 @@ def test_persistent_worker_reuses_model_by_configuration(
                 "provider": "cohere",
                 "language": language,
                 "minutes": 4,
-                "mode": mode,
                 "repetition": repetition,
             },
             "audio": str(tmp_path / audio),
         }
-        for _index, (action, language, repetition, audio, mode) in enumerate(
+        for _index, (action, language, repetition, audio) in enumerate(
             [
-                ("warmup", "zh", 0, "short.wav", "project-slicing"),
-                ("warmup", "en", 0, "short.wav", "project-slicing"),
-                ("run", "en", 1, "short.wav", "project-slicing"),
-                ("warmup", "en", 0, "short.wav", "provider-native"),
-                ("run", "en", 1, "short.wav", "provider-native"),
-                ("warmup", "en", 0, "long.wav", "project-slicing"),
-                ("run", "en", 1, "long.wav", "project-slicing"),
+                ("warmup", "zh", 0, "short.wav"),
+                ("warmup", "en", 0, "short.wav"),
+                ("run", "en", 1, "short.wav"),
+                ("warmup", "en", 0, "long.wav"),
+                ("run", "en", 1, "long.wav"),
             ]
         )
     ]
@@ -247,7 +254,7 @@ def test_persistent_worker_reuses_model_by_configuration(
         for line in output_stream.getvalue().splitlines()
     ]
     assert len(prepared_models) == 1
-    assert used_models == prepared_models * 4
+    assert used_models == prepared_models * 3
     assert responses[2]["already_prepared"] is True
     assert all(item["session_id"] == responses[0]["session_id"] for item in responses)
 
@@ -344,14 +351,13 @@ def test_each_provider_warms_immediately_before_its_runs(
         provider=["cohere", "cohere-nano"],
         language=["zh"],
         minutes=[4],
-        mode=["project-slicing"],
         repetitions=1,
     )
 
     benchmark.run_benchmark(args)
     output = capsys.readouterr().out
     assert "[1/2] cohere" in output and "[2/2] cohere-nano" in output
-    assert "项目切片" in output and "RTF 0.100" in output and "CER" in output
+    assert "RTF 0.100" in output and "CER" in output
 
     assert calls == [
         ("cohere", 0),
@@ -363,13 +369,12 @@ def test_each_provider_warms_immediately_before_its_runs(
 
 def test_linear_memory_distance_and_language_normalization() -> None:
     assert edit_distance(list("kitten"), list("sitting")) == 3
-    assert compare_text("你 好", "你好", "zh")["difference_rate"] == 0
-    assert compare_text("Hello, WORLD!", "hello world", "en")["difference_rate"] == 0
-    assert compare_text("", "", "en")["difference_rate"] is None
-    comparison = compare_text("Ａ，臺灣！", "A 臺灣", "zh")
-    assert comparison["difference_rate"] == 0
-    assert comparison["project_punctuation"] == 2
-    assert comparison["native_punctuation"] == 0
+    assert compare_reference("你 好", "你好", "zh")["error_rate"] == 0
+    assert compare_reference("Hello, WORLD!", "hello world", "en")["error_rate"] == 0
+    comparison = compare_reference("Ａ，臺灣！", "A 臺灣", "zh")
+    assert comparison["error_rate"] == 0
+    assert comparison["hypothesis_punctuation"] == 2
+    assert comparison["reference_punctuation"] == 0
 
 
 def test_edit_distance_matches_naive_dp_across_edge_and_long_sequences() -> None:
@@ -435,31 +440,23 @@ def test_reference_comparison_uses_reference_denominator_and_symmetric_t2s() -> 
         compare_reference("anything", "...", "en")
 
 
-def test_summary_pairs_repetitions_and_uses_comparison_median() -> None:
+@pytest.mark.parametrize("count", [1, 3])
+def test_summary_reports_success_count_and_median_for_repeats(count: int) -> None:
     runs = []
-    for repetition, project, native in [
-        (1, "甲", "甲"),
-        (2, "乙", "甲"),
-        (3, "丙。", "甲!"),
-    ]:
-        comparison = compare_text(project, native, "zh")
-        for mode, text in [("project-slicing", project), ("provider-native", native)]:
-            run = {
-                "status": "succeeded",
-                "provider": "cohere",
-                "language": "zh",
-                "minutes": 4,
-                "mode": mode,
-                "repetition": repetition,
-                "text": text,
-                "wall_seconds": 1.0,
-                "rtf": 0.1,
-                "provider_stage_seconds": 0.5,
-                "reference_comparison": compare_reference(text, "甲", "zh"),
-            }
-            if mode == "project-slicing":
-                run["output_comparison"] = comparison
-            runs.append(run)
+    for repetition, text in enumerate(["甲", "乙", "丙。"][:count], 1):
+        run = {
+            "status": "succeeded",
+            "provider": "cohere",
+            "language": "zh",
+            "minutes": 4,
+            "repetition": repetition,
+            "text": text,
+            "wall_seconds": float(repetition),
+            "rtf": 0.1,
+            "provider_stage_seconds": 0.5,
+            "reference_comparison": compare_reference(text, "甲", "zh"),
+        }
+        runs.append(run)
 
     markdown = summarize(
         {
@@ -502,19 +499,20 @@ def test_summary_pairs_repetitions_and_uses_comparison_median() -> None:
         }
     )
 
-    assert "| zh | 4 | project-slicing" in markdown
+    if count == 1:
+        assert "median" not in markdown.lower()
+        assert "| zh | 4 | 1 | 1.000s |" in markdown
+        assert "0.000%" in markdown
+    else:
+        assert "| zh | 4 | 3 (median) | 2.000s |" in markdown
+        assert "100.000%" in markdown
     assert "Reference CER/WER" in markdown
-    assert "Mode difference" in markdown
+    assert "Mode difference" not in markdown
     assert "Punctuation (hypothesis/reference)" in markdown
     assert "## Test device" in markdown
     assert "test cpu (8 logical cores)" in markdown
     assert "GPU 0: test gpu (8.00 GiB total)" in markdown
     assert "GPU runs record PyTorch peak allocated and reserved memory" in markdown
-    assert "cannot be attributed to the chunk optimizer alone" in markdown
-    assert "not an absolute accuracy measure" not in markdown
-    assert "100.000%" in markdown
-    assert "| zh | 4 | provider-native" in markdown
-    assert markdown.count("100.000%") == 2
 
 
 def test_summary_rejects_success_without_reference_comparison() -> None:
@@ -536,7 +534,6 @@ def test_summary_rejects_success_without_reference_comparison() -> None:
                 "provider": "cohere",
                 "language": "en",
                 "minutes": 4,
-                "mode": "provider-native",
             }
         ],
     }
@@ -552,7 +549,7 @@ def test_cohere_matrix_and_configuration():
     config = benchmark.resolve_config(
         benchmark.parse_args(["--provider", "cohere", "--provider", "cohere-nano"])
     )
-    assert len(build_matrix(**config)) == 24
+    assert len(build_matrix(**config)) == 12
     for provider in config["providers"]:
         loading = Cohere(provider).config
         assert loading["language"] == "auto"
@@ -564,7 +561,6 @@ def test_cohere_matrix_and_configuration():
 def test_cohere_batches_and_offsets(monkeypatch, tmp_path):
     import numpy as np
 
-    from benchmark import chunking
     from benchmark.cohere import Cohere
 
     monkeypatch.setitem(
@@ -572,11 +568,11 @@ def test_cohere_batches_and_offsets(monkeypatch, tmp_path):
         "torch",
         SimpleNamespace(manual_seed=lambda _: None, __version__="test"),
     )
-    audio = chunking.NormalizedAudio(np.zeros(64001, dtype=np.float32))
-    monkeypatch.setattr(chunking, "decode_normalized_audio", lambda _: audio)
-    parts = np.array_split(audio.samples, 5)
-    monkeypatch.setattr("benchmark.cohere.project_chunks", lambda _: (parts, 0, 0.0))
+    audio = np.zeros(64001, dtype=np.float32)
+    monkeypatch.setattr("benchmark.cohere.decode_audio", lambda _: audio)
+    parts = np.array_split(audio, 5)
     model = Cohere("cohere-nano")
+    model.runtime = SimpleNamespace(split=lambda samples: parts)
     sizes = []
 
     def infer(batch):
@@ -592,11 +588,11 @@ def test_cohere_batches_and_offsets(monkeypatch, tmp_path):
         ]
 
     monkeypatch.setattr(model, "infer", infer)
-    result = model.transcribe(tmp_path / "sample.wav", "project-slicing")
+    result = model.transcribe(tmp_path / "sample.wav")
     assert sizes == [4, 1]
     assert result["text"] == "one one one one one"
     assert result["invalid_timestamps"] == 0
-    assert result["chunk_end_samples"][-1] == audio.sample_count
+    assert result["chunk_end_samples"][-1] == len(audio)
     assert result["chunk_speech_bounds_seconds"][1][0] == pytest.approx(
         len(parts[0]) / 16000 + 0.1
     )

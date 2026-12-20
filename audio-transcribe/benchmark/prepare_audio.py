@@ -10,16 +10,32 @@ from pathlib import Path
 from typing import Any
 
 from benchmark import MINUTES
-from benchmark.chunking import (
-    DEFAULT_VAD_PARAMETERS,
-    decode_normalized_audio,
-    detect_speech_samples,
-)
+from scripts.asr.decode import SAMPLE_RATE, decode_audio
 from scripts.io_utils import read_json, sha256_file, write_json_atomic
 
 ROOT = Path(__file__).resolve().parent
 SOURCES = ROOT / "sources.json"
 DATA = ROOT / "data"
+
+
+def detect_speech_samples(path: Path) -> list[tuple[int, int]]:
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps  # pyright: ignore[reportMissingImports]
+    except ImportError as exc:
+        raise RuntimeError("请同步 --group benchmark 以使用 Silero VAD。") from exc
+
+    options = VadOptions(
+        threshold=0.35,
+        neg_threshold=0.25,
+        min_speech_duration_ms=0,
+        min_silence_duration_ms=300,
+        max_speech_duration_s=float("inf"),
+        speech_pad_ms=0,
+    )
+    timestamps = get_speech_timestamps(
+        decode_audio(path), options, sampling_rate=SAMPLE_RATE
+    )
+    return [(int(item["start"]), int(item["end"])) for item in timestamps]
 
 
 def safe_cut(target: int, intervals: list[tuple[int, int]], limit: int) -> int:
@@ -103,8 +119,7 @@ def convert(raw: Path, language: str, lookahead_seconds: int) -> dict[str, Any]:
         ],
         check=True,
     )
-    audio = decode_normalized_audio(analysis)
-    intervals = detect_speech_samples(audio, DEFAULT_VAD_PARAMETERS)
+    intervals = detect_speech_samples(analysis)
     cuts: list[dict[str, Any]] = []
     try:
         with wave.open(str(analysis), "rb") as source:

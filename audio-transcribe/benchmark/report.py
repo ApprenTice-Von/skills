@@ -7,7 +7,7 @@ import statistics
 from pathlib import Path
 from typing import Any
 
-from benchmark import LANGUAGES, MINUTES, MODES, PROVIDERS
+from benchmark import LANGUAGES, MINUTES, PROVIDERS
 from benchmark.metrics import COMPARISON_POLICY
 from scripts.io_utils import write_bytes_atomic, write_json_atomic
 
@@ -22,17 +22,6 @@ _REFERENCE_COMPARISON_FIELDS = {
     "edit_distance",
     "error_rate",
 }
-_OUTPUT_COMPARISON_FIELDS = {
-    "metric",
-    "project_units",
-    "native_units",
-    "project_sha256",
-    "native_sha256",
-    "project_punctuation",
-    "native_punctuation",
-    "edit_distance",
-    "difference_rate",
-}
 
 
 def configuration_key(configuration: dict[str, Any]) -> str:
@@ -43,8 +32,7 @@ def configuration_key(configuration: dict[str, Any]) -> str:
 
 def run_id(run: dict[str, Any]) -> str:
     return "-".join(
-        str(run[key])
-        for key in ("provider", "language", "minutes", "mode", "repetition")
+        str(run[key]) for key in ("provider", "language", "minutes", "repetition")
     )
 
 
@@ -131,7 +119,6 @@ def validate_config(value: Any) -> dict[str, Any]:
         "providers",
         "languages",
         "minutes",
-        "modes",
         "repetitions",
     }:
         raise ValueError("Benchmark report config is invalid; use a new report path.")
@@ -139,7 +126,6 @@ def validate_config(value: Any) -> dict[str, Any]:
         ("providers", PROVIDERS),
         ("languages", LANGUAGES),
         ("minutes", MINUTES),
-        ("modes", MODES),
     ):
         selected = value[field]
         if (
@@ -194,32 +180,17 @@ def frozen_sample_keys(reference_set: Any) -> set[tuple[str, int]]:
     return set(keys)
 
 
-def _validate_comparison(
-    value: Any, language: str, *, reference: bool
-) -> dict[str, Any]:
-    fields = _REFERENCE_COMPARISON_FIELDS if reference else _OUTPUT_COMPARISON_FIELDS
-    if not isinstance(value, dict) or set(value) != fields:
-        name = "reference comparison" if reference else "output comparison"
-        raise ValueError(f"Successful benchmark run has an invalid {name}")
+def _validate_comparison(value: Any, language: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != _REFERENCE_COMPARISON_FIELDS:
+        raise ValueError("Successful benchmark run has an invalid reference comparison")
     if value["metric"] != ("cer" if language == "zh" else "wer"):
         raise ValueError("Benchmark comparison metric does not match the language")
-    prefix = "reference" if reference else "native"
     count_fields = (
-        (
-            "hypothesis_units",
-            "reference_units",
-            "hypothesis_punctuation",
-            "reference_punctuation",
-            "edit_distance",
-        )
-        if reference
-        else (
-            "project_units",
-            "native_units",
-            "project_punctuation",
-            "native_punctuation",
-            "edit_distance",
-        )
+        "hypothesis_units",
+        "reference_units",
+        "hypothesis_punctuation",
+        "reference_punctuation",
+        "edit_distance",
     )
     if any(
         not isinstance(value[field], int)
@@ -228,25 +199,13 @@ def _validate_comparison(
         for field in count_fields
     ):
         raise ValueError("Benchmark comparison counts must be non-negative integers")
-    denominator = value[f"{prefix}_units"]
-    rate_field = "error_rate" if reference else "difference_rate"
-    rate = value[rate_field]
-    expected = (
-        None
-        if not denominator and not reference
-        else value["edit_distance"] / denominator
-    )
-    if reference and not denominator:
+    denominator = value["reference_units"]
+    if not denominator:
         raise ValueError("Reference comparison has an empty reference")
-    if rate != expected or (rate is not None and isinstance(rate, bool)):
-        raise ValueError(
-            f"Benchmark comparison {rate_field.replace('_', ' ')} is invalid"
-        )
-    digest_fields = (
-        ("hypothesis_sha256", "reference_sha256")
-        if reference
-        else ("project_sha256", "native_sha256")
-    )
+    rate = value["error_rate"]
+    if isinstance(rate, bool) or rate != value["edit_distance"] / denominator:
+        raise ValueError("Benchmark comparison error rate is invalid")
+    digest_fields = ("hypothesis_sha256", "reference_sha256")
     if any(not _valid_digest(value[field]) for field in digest_fields):
         raise ValueError("Benchmark comparison contains an invalid digest")
     return value
@@ -261,7 +220,8 @@ def _validate_entry(item: Any, config: dict[str, Any], *, warmup: bool) -> None:
         or item.get("language") not in config["languages"]
         or type(item.get("minutes")) is not int
         or item["minutes"] not in config["minutes"]
-        or item.get("mode") not in config["modes"]
+        or "mode" in item
+        or "output_comparison" in item
         or type(item.get("repetition")) is not int
         or item["repetition"] not in repetitions
         or item.get("status") not in ("succeeded", "failed")
@@ -277,7 +237,7 @@ def _validate_entry(item: Any, config: dict[str, Any], *, warmup: bool) -> None:
     }.intersection(item):
         raise ValueError(f"Benchmark {kind} contains removed resource metrics")
     if warmup or item["status"] == "failed":
-        if "reference_comparison" in item or "output_comparison" in item:
+        if "reference_comparison" in item:
             raise ValueError(f"Benchmark {kind} must not have a comparison")
     if item["status"] == "succeeded":
         if not isinstance(item.get("execution_identity"), dict) or not isinstance(
@@ -345,13 +305,11 @@ def validate_results(
             prepared.add(session)
 
     attempts: dict[str, int] = {}
-    successful: dict[tuple[str, str, int, str, int], dict[str, Any]] = {}
+    successful: set[str] = set()
     for item in report["runs"]:
         _validate_entry(item, config, warmup=False)
-        provider, language, minute = item["provider"], item["language"], item["minutes"]
-        mode, repetition, identifier = item["mode"], item["repetition"], item["run_id"]
-        key = (provider, language, minute, mode, repetition)
-        if key in successful:
+        language, minute, identifier = item["language"], item["minutes"], item["run_id"]
+        if identifier in successful:
             raise ValueError("Benchmark run contains attempts after success")
         attempt = item.get("attempt")
         if not _positive_int(attempt) or attempt != attempts.get(identifier, 0) + 1:
@@ -375,44 +333,13 @@ def validate_results(
                     "Successful benchmark run has no matching session warmup"
                 )
             comparison = _validate_comparison(
-                item.get("reference_comparison"), language, reference=True
+                item.get("reference_comparison"), language
             )
             if comparison["reference_sha256"] != reference_item["reference_sha256"]:
                 raise ValueError(
                     "Benchmark run reference comparison has the wrong identity"
                 )
-            successful[key] = item
-        if mode == "provider-native" and "output_comparison" in item:
-            raise ValueError("provider-native run must not have output_comparison")
-
-    for (provider, language, minute, mode, repetition), project in successful.items():
-        if mode != "project-slicing":
-            continue
-        native = successful.get(
-            (provider, language, minute, "provider-native", repetition)
-        )
-        if native is None:
-            if "output_comparison" in project:
-                raise ValueError("Unpaired run must not have output_comparison")
-        else:
-            output = _validate_comparison(
-                project.get("output_comparison"), language, reference=False
-            )
-            project_reference = project["reference_comparison"]
-            native_reference = native["reference_comparison"]
-            if (
-                output["project_units"] != project_reference["hypothesis_units"]
-                or output["project_sha256"] != project_reference["hypothesis_sha256"]
-                or output["project_punctuation"]
-                != project_reference["hypothesis_punctuation"]
-                or output["native_units"] != native_reference["hypothesis_units"]
-                or output["native_sha256"] != native_reference["hypothesis_sha256"]
-                or output["native_punctuation"]
-                != native_reference["hypothesis_punctuation"]
-            ):
-                raise ValueError(
-                    "Benchmark output comparison does not match its paired runs"
-                )
+            successful.add(identifier)
 
 
 def summarize(report: dict[str, Any]) -> str:
@@ -426,7 +353,7 @@ def summarize(report: dict[str, Any]) -> str:
     successful = [item for item in report["runs"] if item.get("status") == "succeeded"]
     for item in successful:
         comparison = _validate_comparison(
-            item.get("reference_comparison"), item["language"], reference=True
+            item.get("reference_comparison"), item["language"]
         )
         identity = identities.get((item["language"], item["minutes"]))
         if (
@@ -452,9 +379,9 @@ def summarize(report: dict[str, Any]) -> str:
         "",
         "## Method",
         "",
-        "This benchmark compares the `project-slicing` and `provider-native` end-to-end strategies. Wall time, RTF, relative speed, and text differences cannot be attributed to the chunk optimizer alone.",
+        "Both models use native Cohere chunking. Wall time excludes warmup and scoring.",
         "",
-        "Each provider uses a persistent worker process. Every model configuration is warmed with the same sample and mode immediately before its first measured run in that worker session, and the prepared model is then reused.",
+        "Each provider uses a persistent worker process. Every model configuration is warmed with the same sample immediately before its first measured run in that worker session, and the prepared model is then reused.",
         "",
         "GPU runs record PyTorch peak allocated and reserved memory in JSON. Device totals below describe hardware capacity.",
         "",
@@ -472,55 +399,38 @@ def summarize(report: dict[str, Any]) -> str:
         lines += [
             f"## {provider}",
             "",
-            "| Language | Minutes | Mode | Median wall | Median RTF | Provider stage | Relative speed | Reference CER/WER | Mode difference | Punctuation (hypothesis/reference) |",
-            "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Language | Minutes | Runs | Wall time | RTF | Provider stage | Reference CER/WER | Punctuation (hypothesis/reference) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for language in LANGUAGES:
             for minute in MINUTES:
-                pair = [
+                selected = [
                     item
                     for item in rows
                     if item["language"] == language and item["minutes"] == minute
                 ]
-                medians = {
-                    mode: statistics.median(
-                        item["wall_seconds"] for item in pair if item["mode"] == mode
-                    )
-                    for mode in MODES
-                    if any(item["mode"] == mode for item in pair)
-                }
-                mode_comparisons = [
-                    item["output_comparison"]
-                    for item in pair
-                    if item["mode"] == "project-slicing" and "output_comparison" in item
-                ]
-                for mode in MODES:
-                    selected = [item for item in pair if item["mode"] == mode]
-                    if not selected:
-                        continue
-                    wall = medians[mode]
-                    speed = (
-                        medians.get("provider-native", 0) / wall
-                        if mode == "project-slicing" and wall
-                        else None
-                    )
-                    rates = [
-                        item["difference_rate"]
-                        for item in mode_comparisons
-                        if item["difference_rate"] is not None
-                    ]
-                    difference = statistics.median(rates) if rates else None
-                    comparisons = [item["reference_comparison"] for item in selected]
-                    reference_rate = statistics.median(
-                        item["error_rate"] for item in comparisons
-                    )
-                    punctuation = (
-                        f"{statistics.median(item['hypothesis_punctuation'] for item in comparisons):g}/"
-                        f"{statistics.median(item['reference_punctuation'] for item in comparisons):g}"
-                    )
-                    lines.append(
-                        f"| {language} | {minute} | {mode} | {wall:.3f}s | {statistics.median(item['rtf'] for item in selected):.4f} | {statistics.median(item['provider_stage_seconds'] for item in selected):.3f}s | {f'{speed:.3f}x' if speed is not None else '—'} | {reference_rate:.3%} | {f'{difference:.3%}' if difference is not None and mode == 'project-slicing' else '—'} | {punctuation} |"
-                    )
+                if not selected:
+                    continue
+                wall = statistics.median(item["wall_seconds"] for item in selected)
+                rtf = statistics.median(item["rtf"] for item in selected)
+                stage = statistics.median(
+                    item["provider_stage_seconds"] for item in selected
+                )
+                comparisons = [item["reference_comparison"] for item in selected]
+                rate = statistics.median(item["error_rate"] for item in comparisons)
+                punctuation = statistics.median(
+                    item["hypothesis_punctuation"] for item in comparisons
+                )
+                reference = comparisons[0]["reference_punctuation"]
+                count = (
+                    str(len(selected))
+                    if len(selected) == 1
+                    else f"{len(selected)} (median)"
+                )
+                lines.append(
+                    f"| {language} | {minute} | {count} | {wall:.3f}s | {rtf:.4f} | "
+                    f"{stage:.3f}s | {rate:.3%} | {punctuation:g}/{reference} |"
+                )
         lines.append("")
     return "\n".join(lines) + "\n"
 
