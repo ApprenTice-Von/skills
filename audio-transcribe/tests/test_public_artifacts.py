@@ -318,9 +318,7 @@ def test_content_identity_reuses_result_after_input_rename(
     assert calls == [1]
     manifest = load_result(first_manifest).manifest
     assert manifest["request"]["provider"] == "cohere-nano"
-    assert manifest["request"]["text_normalization"] == {
-        "unicode_normalization": "NFKC",
-    }
+    assert "text_normalization" not in manifest["request"]
     assert manifest["request"]["alignment_policy"] == {
         "timestamp_resolution_ms": 0,
         "zero_duration": "merge_in_bounds_drop_runs_and_oob",
@@ -924,15 +922,15 @@ def test_fake_engine_uses_provider_acceptance_boundary(
     assert log_text.count("action=reconcile merged_zero_duration=1") == 1
 
 
-def test_workspace_normalizes_public_text_and_items(workspace_tmp_path: Path) -> None:
+def test_workspace_preserves_unicode_text_and_items(workspace_tmp_path: Path) -> None:
     workspace_path = workspace_tmp_path / "result.json"
 
     write_workspace_result(
         workspace_path,
         audio_id="a" * 64,
         config_digest="b" * 64,
-        text="Ａ臺灣。",
-        items=[AlignmentItem("Ａ臺灣。", 0.0, 0.5, None)],
+        text="Ａ臺灣㍿。",
+        items=[AlignmentItem("Ａ臺灣㍿。", 0.0, 0.5, None)],
         duration=1.0,
         provider="cohere-nano",
     )
@@ -941,8 +939,9 @@ def test_workspace_normalizes_public_text_and_items(workspace_tmp_path: Path) ->
     assert workspace["audio_id"] == "a" * 64
     assert workspace["config_digest"] == "b" * 64
     assert "schema_version" not in workspace
-    assert workspace["text"] == "A臺灣。"
-    assert workspace["items"][0]["text"] == "A臺灣。"
+    assert workspace["language"] == "zh"
+    assert workspace["text"] == "Ａ臺灣㍿。"
+    assert workspace["items"][0]["text"] == "Ａ臺灣㍿。"
 
 
 def test_workspace_preserves_traditional_characters_across_items(
@@ -967,45 +966,6 @@ def test_workspace_preserves_traditional_characters_across_items(
         {"text": "彷", "start": 0.0, "end": 0.2, "probability": None},
         {"text": "彿", "start": 0.2, "end": 0.5, "probability": None},
     ]
-
-
-def test_workspace_merges_items_for_length_changing_normalization(
-    workspace_tmp_path: Path,
-) -> None:
-    workspace_path = workspace_tmp_path / "result.json"
-
-    write_workspace_result(
-        workspace_path,
-        audio_id="a" * 64,
-        config_digest="b" * 64,
-        text="㍿",
-        items=[AlignmentItem("㍿", 0.1, 0.6, None)],
-        duration=1.0,
-        provider="cohere-nano",
-    )
-
-    workspace = read_json(workspace_path)
-    assert workspace["text"] == "株式会社"
-    assert workspace["items"] == [
-        {"text": "株式会社", "start": 0.1, "end": 0.6, "probability": None}
-    ]
-
-
-def test_workspace_detects_chinese_after_nfkc(workspace_tmp_path: Path) -> None:
-    workspace_path = workspace_tmp_path / "result.json"
-
-    write_workspace_result(
-        workspace_path,
-        audio_id="a" * 64,
-        config_digest="b" * 64,
-        text="Ａ臺灣",
-        items=[AlignmentItem("Ａ臺灣", 0.0, 0.5, None)],
-        duration=1.0,
-        provider="cohere-nano",
-    )
-
-    assert read_json(workspace_path)["text"] == "A臺灣"
-    assert read_json(workspace_path)["language"] == "zh"
 
 
 def test_cache_hit_and_workspace_recovery_avoid_duplicate_manifest_and_workspace_reads(

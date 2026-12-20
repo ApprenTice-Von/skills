@@ -6,14 +6,10 @@ import unicodedata
 from collections.abc import Hashable, Sequence
 from typing import Any
 
-from scripts.text_normalization import (
-    TEXT_NORMALIZATION_POLICY,
-    normalize_transcript_text,
-)
-
+_NORMALIZATION_FORM = "NFKC"
 COMPARISON_POLICY = {
     "wall_time": "worker round trip including WAV header lookup and transcription, without a configuration decode",
-    "text_normalization": TEXT_NORMALIZATION_POLICY,
+    "text_normalization": {"unicode_normalization": _NORMALIZATION_FORM},
     "zh_units": "remove Unicode whitespace and punctuation after NFKC",
     "en_units": "Unicode words after NFKC and casefold; preserve internal ' and ’",
     "punctuation": "count Unicode punctuation after NFKC",
@@ -22,7 +18,7 @@ COMPARISON_POLICY = {
 
 
 def normalize_text(text: str, language: str) -> list[str]:
-    text = normalize_transcript_text(text)
+    text = unicodedata.normalize(_NORMALIZATION_FORM, text)
     if language == "zh":
         return [
             char
@@ -35,7 +31,7 @@ def normalize_text(text: str, language: str) -> list[str]:
 def punctuation_count(text: str) -> int:
     return sum(
         unicodedata.category(char).startswith("P")
-        for char in normalize_transcript_text(text)
+        for char in unicodedata.normalize(_NORMALIZATION_FORM, text)
     )
 
 

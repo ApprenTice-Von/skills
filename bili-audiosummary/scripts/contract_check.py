@@ -74,10 +74,10 @@ def check_contract(root: Path) -> list[dict[str, str]]:
             raise TypeError("Missing ResultValidationError exception type")
         if (
             type(getattr(contract, "PUBLIC_SCHEMA_VERSION", None)) is not int
-            or contract.PUBLIC_SCHEMA_VERSION != 5
+            or contract.PUBLIC_SCHEMA_VERSION != 6
         ):
             raise ValueError(
-                "Unsupported PUBLIC_SCHEMA_VERSION; consumer requires public schema 5"
+                "Unsupported PUBLIC_SCHEMA_VERSION; consumer requires public schema 6"
             )
     except Exception as exc:  # noqa: BLE001 - 将公共包导入故障转成失败检查项
         api_status, api_message = "fail", f"{type(exc).__name__}: {exc}"
@@ -87,7 +87,7 @@ def check_contract(root: Path) -> list[dict[str, str]]:
         {
             "id": "contract:api",
             "status": api_status,
-            "expected": "load_result, TranscriptionResult, ResultValidationError, PUBLIC_SCHEMA_VERSION=5",
+            "expected": "load_result, TranscriptionResult, ResultValidationError, PUBLIC_SCHEMA_VERSION=6",
             "actual": api_message,
             "message": api_message,
             "fix": fix if api_status == "fail" else "",

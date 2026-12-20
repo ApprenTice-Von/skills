@@ -3,7 +3,7 @@ name = "audio-transcribe"
 version = "0.2.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "audio-transcribe-contract==0.5.0",
+    "audio-transcribe-contract==0.6.0",
     "av>=18.0.0",
     "huggingface-hub",
     "transformers @ https://github.com/huggingface/transformers/archive/7e9e270f4cc745639346a7a334924d672c1866fd.zip",
@@ -53,7 +53,7 @@ url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
 [tool.uv.sources]
-audio-transcribe-contract = { git = "https://github.com/Apprentice-Geo/skills.git", tag = "audio-transcribe-contract-v0.5.0", subdirectory = "audio-transcribe/packages/audio-transcribe-contract" }
+audio-transcribe-contract = { git = "https://github.com/Apprentice-Geo/skills.git", tag = "audio-transcribe-contract-v0.6.0", subdirectory = "audio-transcribe/packages/audio-transcribe-contract" }
 torch = [
     { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-cu126", extra = "cuda" },

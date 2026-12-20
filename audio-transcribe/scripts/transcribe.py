@@ -47,7 +47,6 @@ from scripts.process_logging import (
     get_logger,
 )
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
-from scripts.text_normalization import TEXT_NORMALIZATION_POLICY
 
 SUPPORTED_PROVIDERS = tuple(MODELS)
 EXIT_CODE_NO_SPEECH = 3
@@ -118,7 +117,6 @@ def _canonical_request(
             "offset": "samples",
             "join": "processor-script",
         },
-        "text_normalization": TEXT_NORMALIZATION_POLICY,
         "alignment_policy": dict(ALIGNMENT_POLICY),
     }
 
