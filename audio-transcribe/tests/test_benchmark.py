@@ -18,12 +18,20 @@ from benchmark.metrics import (
     compare_reference,
     compare_text,
     edit_distance,
+    normalize_text,
+    punctuation_count,
 )
 from benchmark.prepare_audio import safe_cut
 from benchmark.report import summarize
 from benchmark.runner import build_matrix
 
 pytestmark = pytest.mark.usefixtures("installed_models")
+
+
+def test_metrics_apply_nfkc_before_tokenization_and_punctuation_count() -> None:
+    assert normalize_text("㍿，", "zh") == list("株式会社")
+    assert normalize_text("ＡＢＣ", "en") == ["abc"]
+    assert punctuation_count("…") == 3
 
 
 def test_prepare_audio_module_help() -> None:

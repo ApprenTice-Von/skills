@@ -11,5 +11,4 @@ def resolved_request(provider: str) -> dict[str, Any]:
         "vad_parameters": {},
         "planning_parameters": {"mode": "native-energy"},
         "language_detection": {"engine": "lingua"},
-        "text_normalization": {"unicode_normalization": "NFKC"},
     }

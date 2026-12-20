@@ -504,16 +504,3 @@ def test_chunk_start_zero_duration_item_merges_forward_instead_of_dropping() -> 
         first_start=0.0,
         last_end=0.0,
     )
-
-
-def test_unchanged_normalization_keeps_ownership_without_diff(monkeypatch):
-    from scripts.asr import alignment
-
-    def unexpected_diff(*args, **kwargs):
-        pytest.fail("Unchanged text should not require a diff")
-
-    monkeypatch.setattr(alignment, "SequenceMatcher", unexpected_diff)
-    value = AlignedTranscript("甲，乙", tuple(aligned("甲，乙", [1, 2])))
-    assert alignment.project_normalized_text(value, value.text) == value
-    with pytest.raises(AlignmentContractError):
-        alignment.project_normalized_text(AlignedTranscript("丙", value.items), "丙")

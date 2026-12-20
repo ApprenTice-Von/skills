@@ -20,21 +20,21 @@ Windows 下的本地快照、发布和下载暂存目录使用随机名称加独
 
 生产仅在缓存和快照均不可用时加载本地模型。benchmark 每个 worker 只为一个 Provider 加载一次模型，加载前核对模型权重 SHA256，预热成功后才复用。安装修复见[模型安装](ERROR-HANDLING.md#模型安装)。
 
-## Alignment 接受与规范化
+## Alignment 接受与修复
 
 - 合并各片并换算到全局时间后，修复前校验整段 Provider candidate 的有限数值、`end >= start`、合法 probability 和严格字符归属。非 null probability 必须在 `[0, 1]` 内，Cohere 的 probability 为 null。
 - 局部修复保留符合范围和顺序的原始精度，包括正时长亚毫秒 item。部分越界或重叠的 item 按整段音频边界和前一保留 item 的结束时间裁剪，完全越界或在音频末尾耗尽后无法保留的 item 直接移除。
 - 边界内的零时长 item 和重叠后没有正时长的 item 组成连续串。每串至多四项时归入相邻的正时长 item，优先选择未被分句标点隔开的相邻项，其次比较时间距离，距离相同取前项。归并保留目标时间范围，probability 取所有已知值的最小值。超过四项或没有正时长邻项的串移除。
 - 移除 item 时只移除它拥有的字符，保留其余标点和空白。归并时从清理后的源文本取连续片段，保留项间空格。只有可跳过字符残留且无 item 时，将整段文本和 items 置空。
 - 修复只发生在接受 Provider candidate 时。accepted item 与 workspace、公共结果中的 item 始终满足 `0 <= start < end <= duration`、`start >= previous_end` 和非空 item 文本。读取缓存或公共产物时严格校验字段，禁止用强制转换修补错误。
-- 文字规范化和句子分段的数据流见[架构](ARCHITECTURE.md#alignment-与规范化)。
+- 句子分段的数据流见[架构](ARCHITECTURE.md#alignment-与分句)。
 - Provider 返回意外的结果 shape 时，先检查固定依赖版本和 adapter，再考虑更改公共 artifact schema。不得在公共 artifact 中存储第三方模型对象、原始 Provider response 或大型内部 metadata。
 
-完整结果的非空要求、规范化失败与发布停止边界见[错误处理](ERROR-HANDLING.md#alignment-与空结果)，不得通过放宽接受条件规避失败。
+完整结果的非空要求与发布停止边界见[错误处理](ERROR-HANDLING.md#alignment-与空结果)，不得通过放宽接受条件规避失败。
 
 ## 恢复与发布诊断
 
-workspace snapshot 已包含规范化文本与语种，恢复发布时直接复用。整段转写最多记录一次聚合修复警告，包含各类处理计数和被处理时间戳的原始范围，不包含正文。恢复不重放历史警告。
+workspace snapshot 已包含修复后的正文与语种，恢复发布时直接复用。整段转写最多记录一次聚合修复警告，包含各类处理计数和被处理时间戳的原始范围，不包含正文。恢复不重放历史警告。
 
 成功安装公共 manifest 后才记录发布诊断：相同 digest 的精确恢复为 INFO；不同 digest 的重新发布为 WARNING，包含 `audio_id`、`config_digest` 和旧/新 digest；无有效原 manifest 的发布为 INFO。诊断不包含转写文本，失败不记录发布成功，不增加公共审计字段。发布与回滚协议见[公共 contract 与发布](ARCHITECTURE.md#公共-contract-与发布)。
 

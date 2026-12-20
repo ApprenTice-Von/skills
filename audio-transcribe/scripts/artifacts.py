@@ -21,7 +21,6 @@ from scripts.asr.alignment import (
     AlignedTranscript,
     AlignmentContractError,
     AlignmentItem,
-    project_normalized_text,
     validate_alignment,
 )
 from scripts.asr.segmentation import build_sentence_segments
@@ -34,7 +33,6 @@ from scripts.io_utils import (
 )
 from scripts.language_detection import LANGUAGES, detect_language
 from scripts.process_logging import get_logger
-from scripts.text_normalization import normalize_transcript_text
 
 logger = get_logger(__name__)
 
@@ -131,10 +129,6 @@ def write_workspace_result(
         raise ResultValidationError(
             "A complete transcription must contain text and timestamps."
         )
-    alignment = project_normalized_text(
-        alignment,
-        normalize_transcript_text(text),
-    )
     validate_alignment(alignment, duration)
     language = detect_language(alignment.text)
     write_json_atomic(

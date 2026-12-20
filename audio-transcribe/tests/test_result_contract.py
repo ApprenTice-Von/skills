@@ -178,7 +178,7 @@ def test_transcript_objects_are_recursively_strict(
 
 
 @pytest.mark.parametrize("target", ["manifest", "transcript"])
-@pytest.mark.parametrize("version", [1, 3, 4])
+@pytest.mark.parametrize("version", [1, 3, 4, 5])
 def test_unsupported_public_schema_is_rejected_even_with_valid_digests(
     workspace_tmp_path: Path, target: str, version: int
 ) -> None:
@@ -225,7 +225,6 @@ def test_public_typed_dict_key_boundaries() -> None:
         "execution_policy",
         "vad_parameters",
         "planning_parameters",
-        "text_normalization",
     }
     assert request.__optional_keys__ == set()
 
@@ -419,7 +418,6 @@ PROVENANCE_FIELDS = (
     "vad_parameters",
     "planning_parameters",
     "alignment_policy",
-    "text_normalization",
     "language_detection",
 )
 

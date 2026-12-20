@@ -42,7 +42,7 @@ def verify_contract() -> None:
     schema = getattr(contract, "PUBLIC_SCHEMA_VERSION", None)
     if (
         type(schema) is not int
-        or schema != 5
+        or schema != 6
         or not all(
             callable(getattr(contract, name, None))
             for name in (
@@ -55,7 +55,7 @@ def verify_contract() -> None:
         )
     ):
         raise RuntimeError(
-            "Expected audio-transcribe-contract public schema 5 and producer API. Run setup."
+            "Expected audio-transcribe-contract public schema 6 and producer API. Run setup."
         )
 
 

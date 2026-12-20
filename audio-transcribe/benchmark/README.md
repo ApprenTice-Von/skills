@@ -26,7 +26,7 @@ uv run --no-sync python -m benchmark.prepare_audio --pin-sha256
 
 Reference 以公版原著底本为正文来源，并用 Qwen3-ASR 的 `project-slicing` 和 `provider-native` 去重输出辅助定位，再对底本外口播、朗读/底本冲突和 16、64 分钟截点进行局部人工听校。4 分钟截点用本地 faster-whisper-small 分别转写切点两侧的短片段，与底本核对。人工听校并非对整段录音进行了全量逐字听写式校订；因此该 Reference 是固定评估基准，而不是完整录音 ground truth，Reference CER/WER 也不应表述为绝对准确率。
 
-中文 hypothesis 与 reference 对称执行 NFKC，再删除 Unicode 空白和标点，以 reference 字符数为 CER 分母。英文两侧执行 NFKC、`casefold` 后提取 Unicode 单词，保留词内 `'` 和 `’`，以 reference 词数为 WER 分母。标点单独按 Unicode 标点计数。
+NFKC 仅用于评测，不改写转写结果。中文 hypothesis 与 reference 对称执行 NFKC，再删除 Unicode 空白和标点，以 reference 字符数为 CER 分母。英文两侧执行 NFKC、`casefold` 后提取 Unicode 单词，保留词内 `'` 和 `’`，以 reference 词数为 WER 分母。标点单独按 Unicode 标点计数。
 
 ## Cohere 迁移对照
 

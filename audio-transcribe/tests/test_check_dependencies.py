@@ -478,8 +478,8 @@ def test_producer_rejects_stale_contract(monkeypatch):
         with pytest.raises(RuntimeError, match="0.4.1"):
             verify_contract()
     with monkeypatch.context() as patch:
-        patch.setattr(contract, "PUBLIC_SCHEMA_VERSION", 4)
-        with pytest.raises(RuntimeError, match="schema 5"):
+        patch.setattr(contract, "PUBLIC_SCHEMA_VERSION", 5)
+        with pytest.raises(RuntimeError, match="schema 6"):
             verify_contract()
     monkeypatch.setattr(contract, "load_manifest", None)
     with pytest.raises(RuntimeError, match="producer API"):

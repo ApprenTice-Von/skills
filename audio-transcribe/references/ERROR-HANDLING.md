@@ -30,7 +30,7 @@
 ## Setup 与依赖
 
 - 使用 Python 3.12 和 `uv`，先运行只读检查器。已有环境配置授权时，对适用依赖失败执行一次对应 setup 并复查；模型缺失或安装校验失败时只安装所需模型并复查，不重复同步环境。复查仍失败则报告并停止自动修复。不得据此删除或替换现有 `.venv`。
-- 合同包 0.5.0 从 GitHub tag `audio-transcribe-contract-v0.5.0` 的 `audio-transcribe/packages/audio-transcribe-contract` 子目录安装，锁文件固定解析到的提交。安装、依赖检查和转写入口均核对已安装版本与项目固定版本、公共 schema 及生产所需 API。版本或接口不符时同步当前环境。拉取失败时检查 Git、GitHub 网络访问和 setup 日志，不改回本地路径或复制合同实现。
+- 合同包 0.6.0 从 GitHub tag `audio-transcribe-contract-v0.6.0` 的 `audio-transcribe/packages/audio-transcribe-contract` 子目录安装，锁文件固定解析到的提交。安装、依赖检查和转写入口均核对已安装版本与项目固定版本、公共 schema 及生产所需 API。版本或接口不符时同步当前环境。拉取失败时检查 Git、GitHub 网络访问和 setup 日志，不改回本地路径或复制合同实现。
 - 从此 Skill 目录运行 `.\scripts\setup\setup_windows.bat --environment cpu|cuda`。默认 `cpu` 同步 CPU extra（CPU PyTorch wheel）并验证 `torch.version.cuda is None`；`cuda` 同步同名互斥 extra（CUDA 12.6 wheel），复用模型安装器的连续导入与 CUDA 检查，不下载模型。Python bootstrap 接受相同 `--environment`。`cpu` 与 `cuda` extra 互斥，切换或开发同步时只指定目标 extra，禁止同时启用或使用 `--all-extras`。
 - 必需依赖缺失、已安装包不一致或所请求的完整版使用 CPU build，适用对应环境同步；可选模块误触发或其他导入兼容异常保留原始原因，不盲目重装。CUDA build 已正确但 GPU runtime 不可用时诊断 GPU/driver，不进入依赖重装。项目文件缺失、Python 版本错误、子进程启动失败、权限或日志/报告写入失败分别诊断，不作为缺包处理。
 - 依赖安装完成后，使用 `uv run --no-sync python` 运行转写命令和 setup 子命令。
@@ -90,9 +90,8 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 - 若时间戳、probability 或字符归属校验最终失败，停止转写并保留错误。检查 Provider 和依赖，不修改产物或放宽校验。
 - 保留由标点驱动的分段行为。如果句子输出看起来有误，检查 alignment item 和 segmentation 规则，不得手动编辑已发布的 `transcript.json`。
 - alignment 验证失败时，不得发布 `manifest.json`。
-- 如果文本规范化失败，或规范化后的文本与 item 不再对齐，停止执行，不得回退到未规范化的公共文本。
 
-排查或修改 alignment 实现时，阅读[接受与规范化约束](DEVELOPMENT.md#alignment-接受与规范化)；正常转写由脚本执行校验。
+排查或修改 alignment 实现时，阅读[接受与修复约束](DEVELOPMENT.md#alignment-接受与修复)；正常转写由脚本执行校验。
 
 ## 公共 Artifact 验证
 
