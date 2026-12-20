@@ -29,7 +29,7 @@ def installed_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         for filename in MODEL_FILES:
             (directory / filename).parent.mkdir(exist_ok=True)
             (directory / filename).write_bytes(b"fixture")
-    monkeypatch.setattr("scripts.transcribe.MODELS_DIR", root)
+    monkeypatch.setattr("scripts.pipeline.MODELS_DIR", root)
     return root
 
 

@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from scripts import transcribe
+from scripts import pipeline
 from scripts.model_identity import MODEL_REVISIONS, validate_model
 
 
@@ -40,7 +40,7 @@ def test_identity_and_prepare_reject_invalid_installation(
     else:
         path.write_text(marker, encoding="utf-8")
     with pytest.raises(RuntimeError, match="marker"):
-        transcribe.select_provider(provider)
+        pipeline.select_provider(provider)
 
 
 @pytest.mark.parametrize(
@@ -60,10 +60,10 @@ def test_empty_artifact_is_not_ready(installed_models, file):
 
 def test_auto_selection_excludes_invalid_candidate(installed_models):
     (installed_models / "cohere-transcribe-2.0" / ".model_identity.json").unlink()
-    assert transcribe.select_provider(None) == "cohere-nano"
+    assert pipeline.select_provider(None) == "cohere-nano"
     (installed_models / "cohere-transcribe-2.0-nano" / ".model_identity.json").unlink()
     with pytest.raises(RuntimeError, match="No Cohere"):
-        transcribe.select_provider(None)
+        pipeline.select_provider(None)
 
 
 def test_invalid_installation_cannot_reuse_public_cache(installed_models, tmp_path):
@@ -83,18 +83,18 @@ def test_invalid_installation_cannot_reuse_public_cache(installed_models, tmp_pa
         engine=engine,
         results_dir=tmp_path / "results",
     )
-    result = transcribe.run_transcribe(audio, **options)
+    result = pipeline.run_transcribe(audio, **options)
     before = result.manifest_path.read_bytes()
     (installed_models / "cohere-transcribe-2.0-nano" / ".model_identity.json").unlink()
     with pytest.raises(RuntimeError, match="marker"):
-        transcribe.run_transcribe(audio, **options)
+        pipeline.run_transcribe(audio, **options)
     assert calls == [True]
     assert result.manifest_path.read_bytes() == before
 
 
 def test_auto_selection_excludes_cuda_without_bf16(installed_models, monkeypatch):
     monkeypatch.setattr(
-        transcribe,
+        pipeline,
         "pytorch_capabilities",
         lambda: {
             "cuda_build": "12.6",
@@ -102,6 +102,6 @@ def test_auto_selection_excludes_cuda_without_bf16(installed_models, monkeypatch
             "bf16_supported": False,
         },
     )
-    assert transcribe.select_provider(None) == "cohere-nano"
+    assert pipeline.select_provider(None) == "cohere-nano"
     with pytest.raises(RuntimeError, match="BF16"):
-        transcribe.select_provider("cohere")
+        pipeline.select_provider("cohere")

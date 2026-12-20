@@ -975,7 +975,7 @@ def test_cache_hit_and_workspace_recovery_avoid_duplicate_manifest_and_workspace
     import audio_transcribe_contract._loader as contract_loader
 
     import scripts.artifacts as artifacts_mod
-    import scripts.transcribe as transcribe_mod
+    from scripts import pipeline
 
     audio = workspace_tmp_path / "audio.bin"
     audio.write_bytes(b"audio")
@@ -1005,7 +1005,7 @@ def test_cache_hit_and_workspace_recovery_avoid_duplicate_manifest_and_workspace
     monkeypatch.setattr(contract_loader, "load_manifest", count_manifest)
     monkeypatch.setattr(artifacts_mod, "load_manifest", count_manifest)
     monkeypatch.setattr(artifacts_mod, "load_workspace_result", count_workspace)
-    monkeypatch.setattr(transcribe_mod, "load_workspace_result", count_workspace)
+    monkeypatch.setattr(pipeline, "load_workspace_result", count_workspace)
 
     assert run_transcribe(audio, **kwargs).manifest_path == manifest_path
     assert manifest_paths == [manifest_path]
