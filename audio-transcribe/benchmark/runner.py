@@ -15,6 +15,7 @@ from benchmark import (
     DATA_DIR,
     DEFAULT_PROVIDERS,
     DEFAULT_REPETITIONS,
+    EXECUTION_KEYS,
     LANGUAGES,
     MINUTES,
     PROVIDERS,
@@ -41,6 +42,7 @@ from benchmark.report import (
     write_report,
 )
 from benchmark.worker import WorkerSession
+from scripts.asr.cohere import add_execution_arguments
 from scripts.io_utils import read_json
 from scripts.model_identity import MODEL_REVISIONS
 
@@ -50,7 +52,15 @@ def build_matrix(
     languages: Iterable[str] = LANGUAGES,
     minutes: Iterable[int] = MINUTES,
     repetitions: int = DEFAULT_REPETITIONS,
+    *,
+    batch_size: int | None = None,
+    cpu_threads: int | None = None,
 ) -> list[dict[str, Any]]:
+    options = {
+        k: v
+        for k, v in dict(batch_size=batch_size, cpu_threads=cpu_threads).items()
+        if v is not None
+    }
     runs: list[dict[str, Any]] = []
     selected_minutes = tuple(minutes)
     if any(minute not in MINUTES for minute in selected_minutes):
@@ -61,6 +71,7 @@ def build_matrix(
                 for repetition in range(1, repetitions + 1):
                     runs.append(
                         {
+                            **options,
                             "provider": provider,
                             "language": language,
                             "minutes": minute,
@@ -207,6 +218,12 @@ def resolve_config(
         if repetitions is None
         else repetitions
     )
+    for key in EXECUTION_KEYS:
+        value = getattr(args, key, None)
+        if value is not None:
+            values[key] = value
+        elif saved is not None and key in saved:
+            values[key] = saved[key]
     config = validate_config(values)
     if saved is not None and config != saved:
         raise ValueError(
@@ -355,6 +372,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--language", action="append", choices=LANGUAGES)
     parser.add_argument("--minutes", action="append", type=int, choices=MINUTES)
     parser.add_argument("--repetitions", type=int)
+    add_execution_arguments(parser)
     parser.add_argument(
         "--report",
         type=Path,

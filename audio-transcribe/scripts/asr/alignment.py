@@ -8,6 +8,8 @@ from itertools import groupby
 from logging import Logger
 from typing import Any, Final
 
+from scripts.asr.errors import NoSpeechDetectedError
+
 PUNCTUATION: Final = frozenset("，,；;。.!！？?")
 MAX_IN_BOUNDS_ZERO_DURATION_RUN: Final = 4
 ALIGNMENT_POLICY: Final = {
@@ -311,6 +313,24 @@ def _validate_provider_candidate(
                 actual=item,
                 reason="invalid provider timestamp item",
             )
+
+
+def accept_transcription(
+    candidate: AlignedTranscript,
+    duration: float,
+    provider: str,
+    logger: Logger | None = None,
+) -> AlignedTranscript:
+    result, report = accept_provider_transcript(
+        candidate, duration=duration, chunk_index="whole_audio"
+    )
+    if logger is not None:
+        log_cleanup_report(logger, provider, "whole_audio", report)
+    if not result.text.strip() or not result.items:
+        raise NoSpeechDetectedError(
+            "No recognizable speech remained after transcription."
+        )
+    return result
 
 
 def accept_provider_transcript(

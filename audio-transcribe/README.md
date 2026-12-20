@@ -17,6 +17,14 @@
 
 运行日志、报告、缓存和结果可保存在指定的可写数据目录，默认使用 Skill 根目录。切换位置不会自动迁移历史任务或模型；配置方法见 [SKILL.md](SKILL.md)，写入错误与恢复影响见[错误处理](references/ERROR-HANDLING.md#运行目录与写入失败)。
 
+## 调整推理参数
+
+默认使用各模型在开发机上筛选的参数。可按本机显存与 CPU 负载单独覆盖[每批切片数和 CPU 线程数](references/ERROR-HANDLING.md#execution-policy)，例如：
+
+```powershell
+uv run --no-sync python -m scripts.transcribe "D:\Audio\sample.wav" --batch-size 4 --cpu-threads 8
+```
+
 ## 隐私与安全
 
 环境配置需要联网，转写本身完全在本地执行。音频和转写产物可能包含个人信息、机密对话、版权内容或本地路径，分享结果或日志前请先检查。

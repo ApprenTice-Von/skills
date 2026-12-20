@@ -12,7 +12,7 @@ import wave
 from pathlib import Path
 from typing import Any, TextIO
 
-from benchmark import PROVIDERS, ROOT
+from benchmark import PROVIDERS, ROOT, execution_overrides
 from benchmark.cohere import Cohere
 from benchmark.report import run_id
 
@@ -169,7 +169,8 @@ def persistent_worker(
     provider: str, input_stream: TextIO, output_stream: TextIO
 ) -> int:
     session_id = uuid.uuid4().hex
-    model = Cohere(provider)
+    model = None
+    options = {}
     warmed = False
     _write_protocol(output_stream, {"session_id": session_id})
     for line in input_stream:
@@ -183,6 +184,11 @@ def persistent_worker(
             audio = Path(request["audio"])
             if not audio.is_file():
                 raise FileNotFoundError(audio)
+            if model is None:
+                options = execution_overrides(run)
+                model = Cohere(provider, **options)
+            elif execution_overrides(run) != options:
+                raise ValueError("Worker execution parameters changed within a session")
             action = request.get("action")
             result: dict[str, Any]
             if action == "warmup" and warmed:

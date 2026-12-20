@@ -210,3 +210,38 @@ def test_argument_error_distinct_from_no_speech():
         transcribe.main(["dummy.wav", "--language", "zh"])
     assert error.value.code == 2
     assert error.value.code != transcribe.EXIT_CODE_NO_SPEECH
+
+
+@pytest.mark.parametrize("parser", [transcribe.parse_args, benchmark.parse_args])
+@pytest.mark.parametrize("option", ["--batch-size", "--cpu-threads"])
+@pytest.mark.parametrize("value", ["0", "-1", "1.5"])
+def test_execution_arguments_require_positive_integer(parser, option, value):
+    paths = ["audio.wav"] if parser is transcribe.parse_args else []
+    with pytest.raises(SystemExit) as error:
+        parser([*paths, option, value])
+    assert error.value.code == 2
+
+
+def test_transcribe_forwards_execution_arguments(monkeypatch):
+    def run(path, **kwargs):
+        assert kwargs["batch_size"] == 3
+        assert kwargs["cpu_threads"] == 5
+        return transcribe.TranscribeOutcome(Path("manifest.json"))
+
+    monkeypatch.setattr(transcribe, "run_transcribe", run)
+    assert (
+        transcribe.main(["input.wav", "--batch-size", "3", "--cpu-threads", "5"]) == 0
+    )
+
+
+def test_benchmark_freezes_execution_arguments():
+    args = benchmark.parse_args(["--batch-size", "3", "--cpu-threads", "5"])
+    config = benchmark.resolve_config(args)
+    inherited = benchmark.resolve_config(
+        benchmark.parse_args(["--cpu-threads", "5"]), config
+    )
+    assert inherited == config
+    for run in benchmark.build_matrix(**inherited):
+        assert (run["batch_size"], run["cpu_threads"]) == (3, 5)
+    with pytest.raises(ValueError, match="differs"):
+        benchmark.resolve_config(benchmark.parse_args(["--batch-size", "4"]), config)

@@ -322,7 +322,11 @@ def _fake_worker(calls: list[dict[str, Any]], fail_first: bool = False):
         return {
             **run,
             "status": "failed" if failed else "succeeded",
-            **({"error": "expected"} if failed else {"text": "reference"}),
+            **(
+                {"error": "expected"}
+                if failed
+                else {"text": "reference", "transcript_acceptance": "accepted"}
+            ),
             "execution_identity": {"policy": "test"},
             "provider_identity": {"provider": run["provider"]},
             "run_id": benchmark.run_id(run),
@@ -588,6 +592,7 @@ def test_worker_exit_restarts_session_and_rewarms(
                 **run,
                 "status": "succeeded",
                 "text": "reference",
+                "transcript_acceptance": "accepted",
                 "execution_identity": {"policy": "test"},
                 "provider_identity": {"provider": self.provider},
                 "model_configuration": _test_model_configuration(self.provider),
