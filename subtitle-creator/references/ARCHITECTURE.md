@@ -11,7 +11,9 @@
 
 - `open_subtitle_job.py` 按音频内容创建或恢复任务，返回当前可用产物；不生成字幕。
 - `transcription_input.py` 通过公共 `load_result()` 只读接入上游，完整投影公开 `items` 字段；`bind_transcription.py` 验证音频身份并导入本地数据，每次显式绑定都替换基准、清空校正并使字幕失效。
-- `subtitle_job.py` 验证任务身份、产物路径、文本校正边界、不可编辑 items、时间轴与字幕内容，发布本地工作副本。字幕导出、打开任务及有效性检查共用其渲染函数与 job 保存的配置；切分、校正回退及时间戳规则集中见[字幕渲染](SUBTITLE-RENDERING.md)。
+- `subtitle_job.py` 验证任务身份、产物路径和基准摘要，发布本地工作副本并清理旧文件。
+- `transcript_validation.py` 校验转写快照结构、items 时间轴及校正边界，计算文本变动的分段 ID。
+- `subtitle_rendering.py` 验证原段时间轴与渲染参数，按原段切分和处理毫秒取整，生成 JSON／SRT 并核对已有字幕。导出和恢复共用[字幕渲染规则](SUBTITLE-RENDERING.md)。
 - `transcript.py` 查看、批量修改文本，或从本地基准恢复文本；`generate_subtitle.py` 从合法工作副本直接生成所选 JSON／SRT 并记录校正 ID。
 - `remove_subtitle_job.py` 只删除当前配置根目录下单个任务，拒绝链接与越界。
 - `runtime_paths.py` 解析数据目录，`process_logging.py` 管理固定位置的会话日志。环境与依赖检查不参与字幕业务状态。

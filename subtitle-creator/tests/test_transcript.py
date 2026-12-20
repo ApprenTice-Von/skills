@@ -9,6 +9,7 @@ from scripts import (
     generate_subtitle,
     open_subtitle_job,
     subtitle_job,
+    subtitle_rendering,
     transcript,
 )
 from scripts.transcription_input import TranscriptionInput
@@ -361,7 +362,7 @@ def test_segment_operations_do_not_read_or_render_old_subtitle(task, monkeypatch
         pytest.fail("segment operations must not render subtitles")
 
     monkeypatch.setattr(Path, "read_bytes", reject_subtitle_read)
-    monkeypatch.setattr(subtitle_job, "rendered_subtitle_segments", reject_render)
+    monkeypatch.setattr(subtitle_rendering, "rendered_subtitle_segments", reject_render)
 
     output = transcript.operate(command, job_path, 0, text="校正")
 

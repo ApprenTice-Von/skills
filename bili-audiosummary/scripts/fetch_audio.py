@@ -150,15 +150,6 @@ def select_valid_srt_entries(
     return valid_entries
 
 
-def select_valid_srt_files(
-    paths: list[Path], preferred_languages: list[str], context: str
-) -> list[Path]:
-    return [
-        path
-        for path, _ in select_valid_srt_entries(paths, preferred_languages, context)
-    ]
-
-
 def add_cookie_options(ydl_options: dict[str, Any], options: FetchOptions) -> None:
     cookie_path = resolve_cookie_path(options)
     if cookie_path:

@@ -30,12 +30,12 @@
 ## Setup 与依赖
 
 - 使用 Python 3.12 和 `uv`，先运行只读检查器。已有环境配置授权时，对适用依赖失败执行一次对应 setup 并复查；模型缺失或安装校验失败时只安装所需模型并复查，不重复同步环境。复查仍失败则报告并停止自动修复。不得据此删除或替换现有 `.venv`。
-- 合同包 0.5.0 从 GitHub tag `audio-transcribe-contract-v0.5.0` 的 `audio-transcribe/packages/audio-transcribe-contract` 子目录安装，锁文件固定解析到的提交。拉取失败时检查 Git、GitHub 网络访问和 setup 日志，不改回本地路径或复制合同实现。
+- 合同包 0.5.0 从 GitHub tag `audio-transcribe-contract-v0.5.0` 的 `audio-transcribe/packages/audio-transcribe-contract` 子目录安装，锁文件固定解析到的提交。安装、依赖检查和转写入口均核对已安装版本与项目固定版本、公共 schema 及生产所需 API。版本或接口不符时同步当前环境。拉取失败时检查 Git、GitHub 网络访问和 setup 日志，不改回本地路径或复制合同实现。
 - 从此 Skill 目录运行 `.\scripts\setup\setup_windows.bat --environment cpu|cuda`。默认 `cpu` 同步 CPU extra（CPU PyTorch wheel）并验证 `torch.version.cuda is None`；`cuda` 同步同名互斥 extra（CUDA 12.6 wheel），复用模型安装器的连续导入与 CUDA 检查，不下载模型。Python bootstrap 接受相同 `--environment`。`cpu` 与 `cuda` extra 互斥，切换或开发同步时只指定目标 extra，禁止同时启用或使用 `--all-extras`。
-- 必需依赖缺失、已安装包不一致或所请求完整版 使用 CPU build，适用对应环境同步；可选模块误触发或其他导入兼容异常保留原始原因，不盲目重装。CUDA build 已正确但 GPU runtime 不可用时诊断 GPU/driver，不进入依赖重装。项目文件缺失、Python 版本错误、子进程启动失败、权限或日志/报告写入失败分别诊断，不作为缺包处理。
+- 必需依赖缺失、已安装包不一致或所请求的完整版使用 CPU build，适用对应环境同步；可选模块误触发或其他导入兼容异常保留原始原因，不盲目重装。CUDA build 已正确但 GPU runtime 不可用时诊断 GPU/driver，不进入依赖重装。项目文件缺失、Python 版本错误、子进程启动失败、权限或日志/报告写入失败分别诊断，不作为缺包处理。
 - 依赖安装完成后，使用 `uv run --no-sync python` 运行转写命令和 setup 子命令。
 - 依赖同步失败时，检查 setup 日志、`pyproject.toml` 和 `uv.lock`，停止本轮自动修复，不重复 setup。
-- 项目 setup 提供打包的 ffmpeg 支持。打包依赖缺失时按上述一次修复策略处理；路径或执行权限失败诊断真实原因，不得依赖无关的系统安装。
+- 生产解码使用 PyAV。只有 [benchmark 数据准备](../benchmark/README.md) 需要打包的 ffmpeg。
 
 ### 连续导入兼容
 
@@ -54,7 +54,7 @@ uv run --no-sync python -m scripts.setup.install_model --model cohere
 
 完整版要求 BF16 可用的 CUDA 设备。`provider:cohere:cuda` 提示异常时，先区分 CPU build、驱动和设备能力。Transformers 暂时固定在修复中文对齐的上游提交，运行时检查安装来源，正式版切换见[迁移记录](../docs/active/cohere-transcribe-2.md)。
 
-安装校验检查 `.model_identity.json` 是否与固定模型身份匹配，以及必需文件、权重和分片是否完整；模型加载仍负责识别文件内容是否可用。
+安装校验检查 `.model_identity.json` 是否与固定模型身份匹配，以及固定清单中的单文件权重、配置和分词器文件是否存在且非空；模型加载仍负责识别文件内容是否可用。
 
 marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略安装所请求的模型，安装器跳过已有效的模型；不为模型问题重复 setup。禁止推测 revision 或手工补写 marker。显式 Provider 未 ready 时停止转写，但已有环境配置授权可执行适用修复与复查；解析完成后的加载或推理失败不切换 Provider。自动选择排除不合格候选。模型加载前复核；完整 cache 不能绕过请求身份前的模型检查。
 
@@ -119,7 +119,7 @@ result lock 覆盖检查、重建与发布。如果某个进程阻塞在 lock �
 
 - CLI 成功时输出耗时和 `manifest.json` 绝对路径。
 - 不得根据部分文件、workspace 文件或结果目录名声称成功。
-- 无可识别语音时，CLI 向 stderr 输出 `Transcription skipped (no speech): ...` 并以 `2` 退出。转写失败时输出 `Transcription failed: ...` 并以 `1` 退出。已建立日志时在 stderr 附上 `Full log` 路径。
+- 无可识别语音时，CLI 向 stderr 输出 `Transcription skipped (no speech): ...` 并以 `3` 退出。参数解析失败返回 `2`，发生在日志创建前。转写失败时输出 `Transcription failed: ...` 并以 `1` 退出。已建立日志时在 stderr 附上 `Full log` 路径。
 - 报告失败时，应包含精确命令、简洁错误、可用的结果或日志路径，以及是否存在完整 manifest。
 - 报告中不得包含 transcript 文本、其他 workflow 的 Cookie 内容、原始模型对象或不必要的敏感本地路径。
-- CLI 每次调用在数据目录的 `.cache/logs/` 建立日志，包括解码和请求解析失败；`--results-dir` 不移动它。Python API 未指定日志路径时保留结果目录内的 `transcribe.log`：cache hit 不改写首次日志，已有 manifest 的恢复尝试追加，日志缺失时可重新创建。日志不属于公共结果合同。
+- CLI 通过参数解析后在数据目录的 `.cache/logs/` 建立日志，包括解码和请求解析失败；`--results-dir` 不移动它。Python API 未指定日志路径时保留结果目录内的 `transcribe.log`：cache hit 不改写首次日志，已有 manifest 的恢复尝试追加，日志缺失时可重新创建。日志不属于公共结果合同。

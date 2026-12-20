@@ -51,7 +51,7 @@ def _write_json(path: Path, value: Any) -> None:
     )
 
 
-def _write_result(root: Path, provider: str = "faster-whisper") -> Path:
+def _write_result(root: Path, provider: str = "cohere-nano") -> Path:
     request = resolved_request(provider)
     request = {"config_digest": _canonical_sha256(request), **request}
     duration = 1.0
@@ -72,7 +72,7 @@ def _write_result(root: Path, provider: str = "faster-whisper") -> Path:
             "text": "敏感转写内容。",
             "start": 0.0,
             "end": 0.5,
-            "probability": None if provider == "qwen3-asr" else 0.9,
+            "probability": 0.9 if provider == "future-provider" else None,
         },
         {"text": "第二句。", "start": 0.5, "end": 1.0, "probability": None},
     ]
@@ -230,7 +230,7 @@ def test_public_typed_dict_key_boundaries() -> None:
     assert request.__optional_keys__ == set()
 
 
-@pytest.mark.parametrize("provider", ["faster-whisper", "qwen3-asr", "future-provider"])
+@pytest.mark.parametrize("provider", ["cohere-nano", "cohere", "future-provider"])
 def test_load_result_returns_complete_snapshot(
     workspace_tmp_path: Path, provider: str
 ) -> None:
@@ -552,7 +552,7 @@ def test_artifact_symlink_cannot_escape_result(workspace_tmp_path: Path) -> None
     [
         ("transcript", lambda value: value.__setitem__("schema_version", True)),
         ("transcript", lambda value: value.__setitem__("audio_id", "b" * 64)),
-        ("transcript", lambda value: value.__setitem__("provider", "qwen3-asr")),
+        ("transcript", lambda value: value.__setitem__("provider", "cohere")),
         ("transcript", lambda value: value.__setitem__("language", " ")),
         ("transcript", lambda value: value.__setitem__("duration", 2.0)),
         ("transcript", lambda value: value.__setitem__("config_digest", "b" * 64)),
@@ -635,7 +635,7 @@ def test_raw_timestamp_contract(
 def test_public_probability_has_no_provider_specific_rule(
     workspace_tmp_path: Path,
 ) -> None:
-    manifest_path = _write_result(workspace_tmp_path / "qwen", "qwen3-asr")
+    manifest_path = _write_result(workspace_tmp_path / "cohere", "cohere")
     _rewrite_artifact(
         manifest_path,
         "transcript",

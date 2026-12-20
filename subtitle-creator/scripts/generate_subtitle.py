@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import NoReturn
 
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
+from scripts.subtitle_rendering import (
+    DEFAULT_SUBTITLE_OPTIONS,
+    expected_subtitle_bytes,
+    validate_subtitle_options,
+)
 
 from .process_logging import (
     LoggingSession,
@@ -18,13 +23,10 @@ from .process_logging import (
     result,
 )
 from .subtitle_job import (
-    DEFAULT_SUBTITLE_OPTIONS,
     SubtitleJobError,
     atomic_write_json,
-    expected_subtitle_bytes,
     load_job,
     validate_job,
-    validate_subtitle_options,
 )
 
 

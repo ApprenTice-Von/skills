@@ -21,10 +21,8 @@ def run_setup(
         read_python_version,
     )
     from scripts.setup.install_core import (
-        resolve_packaged_ffmpeg,
         verify_core_imports,
         verify_cpu_pytorch_build,
-        verify_ffmpeg_executables,
     )
     from scripts.setup.install_model import verify_cuda_environment
 
@@ -53,19 +51,12 @@ def run_setup(
         )
         assert_python_312(read_python_version(venv_python, logger), "Existing .venv")
 
-        logger.step(3, 3, "Verify core imports and packaged ffmpeg")
+        logger.step(3, 3, "Verify core imports and PyTorch build")
         verify_core_imports(venv_python, logger, os.environ)
         if environment == "cpu":
             verify_cpu_pytorch_build(venv_python, logger, os.environ)
         else:
             verify_cuda_environment(venv_python, logger)
-        ffmpeg, ffprobe = resolve_packaged_ffmpeg(
-            venv_python,
-            logger,
-            os.environ,
-        )
-        verify_ffmpeg_executables(ffmpeg, ffprobe, logger)
-
         print("Setup completed.")
         return logger.log_path
     except Exception as exc:

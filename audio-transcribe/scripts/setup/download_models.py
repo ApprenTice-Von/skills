@@ -5,14 +5,14 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from scripts.io_utils import create_staging_directory, write_json_atomic
-from scripts.model_artifacts import model_has_required_files, model_has_weights
+from scripts.model_artifacts import model_has_required_files
 from scripts.model_identity import IDENTITY_MARKER, installed_revision_matches
 from scripts.process_logging import ProcessLogger, SetupError
 
 DOWNLOAD_SCRIPT = (
     "import sys; "
     "from huggingface_hub import snapshot_download; "
-    "snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2], local_dir=sys.argv[-1], allow_patterns=sys.argv[3:-1] or None)"
+    "snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2], local_dir=sys.argv[-1], allow_patterns=sys.argv[3:-1])"
 )
 
 
@@ -21,16 +21,13 @@ def download_model(
     repo_id: str,
     revision: str,
     model_dir: Path,
-    weight_patterns: Sequence[str],
+    required_files: Sequence[str],
     logger: ProcessLogger,
     env: Mapping[str, str],
-    *,
-    require_all: bool = False,
 ) -> bool:
-    ready = model_has_required_files if require_all else model_has_weights
-    if ready(model_dir, weight_patterns) and installed_revision_matches(
-        model_dir, repo_id, revision
-    ):
+    if model_has_required_files(
+        model_dir, required_files
+    ) and installed_revision_matches(model_dir, repo_id, revision):
         return False
 
     model_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -46,16 +43,14 @@ def download_model(
                 DOWNLOAD_SCRIPT,
                 repo_id,
                 revision,
-                *(weight_patterns if require_all else ()),
+                *required_files,
                 temporary_dir,
             ],
             f"Download model {repo_id}@{revision}",
             env=env,
         )
-        if not ready(temporary_dir, weight_patterns):
-            raise SetupError(
-                f"Downloaded model is missing required weights: {model_dir}"
-            )
+        if not model_has_required_files(temporary_dir, required_files):
+            raise SetupError(f"Downloaded model is missing required files: {model_dir}")
         write_json_atomic(
             temporary_dir / IDENTITY_MARKER,
             {"repo": repo_id, "revision": revision},

@@ -9,25 +9,28 @@ from time import perf_counter
 from typing import Any
 
 from scripts.asr.cohere import COMMIT, MODELS, CohereRuntime
+from scripts.asr.decode import SAMPLE_RATE
 from scripts.io_utils import sha256_file
 from scripts.model_identity import MODELS_DIR, validate_model
 
 
 def project_chunks(audio: Any) -> tuple[list[Any], int, float]:
-    from benchmark.chunking import DEFAULT_VAD_PARAMETERS, detect_speech_samples
-    from benchmark.chunking.planner import PlanningParameters, plan_fixed_chunk_count
+    from benchmark.chunking import (
+        DEFAULT_VAD_PARAMETERS,
+        detect_speech_samples,
+        plan_fixed_chunk_count,
+    )
 
     start = perf_counter()
     speech = detect_speech_samples(audio, DEFAULT_VAD_PARAMETERS)
     vad = perf_counter() - start
     layouts = plan_fixed_chunk_count(
         audio.sample_count,
-        math.ceil(audio.sample_count / (32 * 16000)),
+        math.ceil(audio.sample_count / (32 * SAMPLE_RATE)),
         speech,
-        PlanningParameters(15 * 16000, 35 * 16000),
     )
     return (
-        [audio.samples[c.start_sample : c.end_sample] for c in layouts],
+        [audio.slice(c) for c in layouts],
         sum(c.end_boundary == "hard" for c in layouts),
         vad,
     )
@@ -105,12 +108,12 @@ class Cohere:
                 first = None
                 for word in row["chunks"]:
                     a, b = word["timestamp"]
-                    a += offset / 16000
-                    b += offset / 16000
+                    a += offset / SAMPLE_RATE
+                    b += offset / SAMPLE_RATE
                     if first is None:
                         first = a
                     invalid += int(
-                        not last <= a < b <= (offset + len(part)) / 16000 + 0.01
+                        not last <= a < b <= (offset + len(part)) / SAMPLE_RATE + 0.01
                     )
                     last = b
                     words += 1

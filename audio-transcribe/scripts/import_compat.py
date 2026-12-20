@@ -37,6 +37,9 @@ from scripts.import_compat import describe_import_error
 for name in {modules!r}:
     try:
         import_module(name)
+        if name == "audio_transcribe_contract":
+            from scripts.dependency_policy import verify_contract
+            verify_contract()
     except Exception as exc:
         print(json.dumps({{"error": describe_import_error(name, exc)}}))
         traceback.print_exc()

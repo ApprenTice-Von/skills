@@ -12,6 +12,7 @@ from scripts.asr.alignment import (
     AlignmentContractError,
     AlignmentItem,
 )
+from scripts.asr.decode import SAMPLE_RATE
 
 COMMIT = "7e9e270f4cc745639346a7a334924d672c1866fd"
 MODELS = {
@@ -78,20 +79,22 @@ class CohereRuntime:
     def infer(self, parts: list[Any]) -> list[dict[str, Any]]:
         import torch
 
-        p = self.processor
+        processor = self.processor
         with torch.inference_mode():
-            x = p.apply_transcription_request(parts, language=None)
-            if len(x.pop("audio_chunk_index")) != len(parts):
+            inputs = processor.apply_transcription_request(parts, language=None)
+            if len(inputs.pop("audio_chunk_index")) != len(parts):
                 raise ValueError("Cohere 输入被重复切片")
-            mask = x["attention_mask"]
-            y = self.model.generate(
-                **x.to(self.config["device"], dtype=self.model.dtype),
+            attention_mask = inputs["attention_mask"]
+            generated = self.model.generate(
+                **inputs.to(self.config["device"], dtype=self.model.dtype),
                 return_alignment_logits=True,
             )
-            txt = p.decode(y.sequences, skip_special_tokens=True)
-            logits = y.alignment_logits
+            texts = processor.decode(generated.sequences, skip_special_tokens=True)
+            logits = generated.alignment_logits
             cpu_logits = type(logits)(**{k: v.cpu() for k, v in logits.items()})
-            return p.align_word_timestamps(txt, cpu_logits, mask, language=None)
+            return processor.align_word_timestamps(
+                texts, cpu_logits, attention_mask, language=None
+            )
 
     def split(self, samples: Any) -> list[Any]:
         import torch
@@ -128,10 +131,12 @@ class CohereRuntime:
                     )
                 texts.append(row["text"])
                 for word in row["chunks"]:
-                    a, b = word["timestamp"]
+                    word_start, word_end = word["timestamp"]
                     items.append(
                         AlignmentItem(
-                            word["text"], offset / 16000 + a, offset / 16000 + b
+                            word["text"],
+                            offset / SAMPLE_RATE + word_start,
+                            offset / SAMPLE_RATE + word_end,
                         )
                     )
                 offset += len(part)

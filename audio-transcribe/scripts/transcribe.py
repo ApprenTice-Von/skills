@@ -13,6 +13,7 @@ from typing import Any, Callable, Protocol
 from audio_transcribe_contract import ResultValidationError
 
 from scripts.artifacts import (
+    WorkspaceResult,
     load_verified_result,
     load_workspace_result,
     matching_manifest,
@@ -29,6 +30,11 @@ from scripts.asr.alignment import (
 from scripts.asr.cohere import COMMIT, MODELS, CohereRuntime, pinned_transformers
 from scripts.asr.decode import SAMPLE_RATE, decode_audio
 from scripts.asr.errors import NoSpeechDetectedError as NoSpeechDetectedError
+from scripts.dependency_policy import (
+    pytorch_capabilities,
+    supports_cohere,
+    verify_contract,
+)
 from scripts.input_cache import audio_preparation_identity, load_input, save_input
 from scripts.io_utils import canonical_sha256, sha256_file
 from scripts.language_detection import detection_policy
@@ -44,7 +50,7 @@ from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 from scripts.text_normalization import TEXT_NORMALIZATION_POLICY
 
 SUPPORTED_PROVIDERS = tuple(MODELS)
-EXIT_CODE_NO_SPEECH = 2
+EXIT_CODE_NO_SPEECH = 3
 logger = get_logger(__name__)
 
 
@@ -65,11 +71,8 @@ def select_provider(requested: str | None) -> str:
     for name in [requested] if requested else SUPPORTED_PROVIDERS:
         try:
             validate_model(name, MODELS_DIR / MODEL_REVISIONS[name]["logical_id"])
-            if name == "cohere":
-                import torch
-
-                if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-                    raise RuntimeError("Cohere requires a BF16-capable CUDA device.")
+            if name == "cohere" and not supports_cohere(pytorch_capabilities()):
+                raise RuntimeError("Cohere requires a BF16-capable CUDA device.")
             return name
         except RuntimeError:
             if requested:
@@ -77,28 +80,9 @@ def select_provider(requested: str | None) -> str:
     raise RuntimeError("No Cohere model is ready. Run scripts/check_dependencies.bat.")
 
 
-def run_transcribe(
-    audio_path: Path,
-    *,
-    provider: str | None = None,
-    cpu_threads: int | None = None,
-    results_dir: Path | None = None,
-    log_path: Path | None = None,
-    decoder: Callable[[Path], Any] = decode_audio,
-    engine: Engine | None = None,
-) -> TranscribeOutcome:
-    results_dir = (results_dir or RuntimePaths.resolve().results_dir).resolve()
-    audio_path = audio_path.resolve()
-    if not audio_path.is_file():
-        raise FileNotFoundError(f"Audio file not found: {audio_path}")
-
-    # Hashing is streamed, so audio identity does not depend on the input path or
-    # require loading the whole source file into a second memory buffer.
-    audio_id = sha256_file(audio_path)
-    size = audio_path.stat().st_size
-    provider = select_provider(provider)
-    if not pinned_transformers():
-        raise RuntimeError("Transformers revision mismatch. Run setup.")
+def _canonical_request(
+    provider: str, cpu_threads: int | None, preparation: dict[str, Any]
+) -> dict[str, Any]:
     if cpu_threads is not None and (type(cpu_threads) is not int or cpu_threads < 1):
         raise ValueError("cpu_threads must be a positive integer.")
     gpu = provider == "cohere"
@@ -110,8 +94,7 @@ def run_transcribe(
         "cpu_threads": cpu_threads or min(24, os.cpu_count() or 1),
         "seed": 0,
     }
-    preparation = audio_preparation_identity()
-    canonical_request: dict[str, Any] = {
+    return {
         "provider": provider,
         "language_detection": detection_policy(),
         "provider_identity": {
@@ -138,6 +121,71 @@ def run_transcribe(
         "text_normalization": TEXT_NORMALIZATION_POLICY,
         "alignment_policy": dict(ALIGNMENT_POLICY),
     }
+
+
+def _transcribe_to_workspace(
+    samples: Any,
+    workspace_path: Path,
+    *,
+    audio: dict[str, Any],
+    request: dict[str, Any],
+    config_digest: str,
+    engine: Engine | None,
+) -> WorkspaceResult:
+    provider = request["provider"]
+    execution = request["execution_policy"]
+    if engine is None:
+        path = MODELS_DIR / MODEL_REVISIONS[provider]["logical_id"]
+        validate_model(provider, path)
+        candidate = CohereRuntime(path, execution).transcribe(samples)
+    else:
+        candidate = engine(samples, request, execution)
+    result, report = accept_provider_transcript(
+        candidate,
+        duration=audio["duration"],
+        chunk_index="whole_audio",
+    )
+    log_cleanup_report(logger, provider, "whole_audio", report)
+    if not result.text.strip() or not result.items:
+        raise NoSpeechDetectedError(
+            "No recognizable speech remained after transcription."
+        )
+    return write_workspace_result(
+        workspace_path,
+        audio_id=audio["id"],
+        config_digest=config_digest,
+        text=result.text,
+        items=list(result.items),
+        duration=audio["duration"],
+        provider=provider,
+    )
+
+
+def run_transcribe(
+    audio_path: Path,
+    *,
+    provider: str | None = None,
+    cpu_threads: int | None = None,
+    results_dir: Path | None = None,
+    log_path: Path | None = None,
+    decoder: Callable[[Path], Any] = decode_audio,
+    engine: Engine | None = None,
+) -> TranscribeOutcome:
+    results_dir = (results_dir or RuntimePaths.resolve().results_dir).resolve()
+    audio_path = audio_path.resolve()
+    if not audio_path.is_file():
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+
+    # Hashing is streamed, so audio identity does not depend on the input path or
+    # require loading the whole source file into a second memory buffer.
+    audio_id = sha256_file(audio_path)
+    size = audio_path.stat().st_size
+    verify_contract()
+    provider = select_provider(provider)
+    if not pinned_transformers():
+        raise RuntimeError("Transformers revision mismatch. Run setup.")
+    preparation = audio_preparation_identity()
+    canonical_request = _canonical_request(provider, cpu_threads, preparation)
     input_identity = {"audio_id": audio_id, "size": size, "decoder": preparation}
     input_path = results_dir / audio_id / "input.json"
     cacheable = decoder is decode_audio
@@ -213,30 +261,13 @@ def run_transcribe(
                         raise ValueError(
                             "Decoded audio changed; input cache invalidated. Retry transcription."
                         )
-                if engine is None:
-                    path = MODELS_DIR / model["logical_id"]
-                    validate_model(provider, path)
-                    candidate = CohereRuntime(path, execution).transcribe(samples)
-                else:
-                    candidate = engine(samples, canonical_request, execution)
-                result, report = accept_provider_transcript(
-                    candidate,
-                    duration=audio["duration"],
-                    chunk_index="whole_audio",
-                )
-                log_cleanup_report(logger, provider, "whole_audio", report)
-                if not result.text.strip() or not result.items:
-                    raise NoSpeechDetectedError(
-                        "No recognizable speech remained after transcription."
-                    )
-                workspace_result = write_workspace_result(
+                workspace_result = _transcribe_to_workspace(
+                    samples,
                     workspace_path,
-                    audio_id=audio_id,
+                    audio=audio,
+                    request=canonical_request,
                     config_digest=config_digest,
-                    text=result.text,
-                    items=list(result.items),
-                    duration=audio["duration"],
-                    provider=provider,
+                    engine=engine,
                 )
             manifest = publish_result(
                 result_dir,

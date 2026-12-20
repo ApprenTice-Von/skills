@@ -15,11 +15,10 @@ from scripts import (
     transcript,
 )
 from scripts.subtitle_job import (
-    DEFAULT_SUBTITLE_OPTIONS,
     SubtitleJobError,
-    compare_normalized_correction,
-    rendered_subtitle_segments,
 )
+from scripts.subtitle_rendering import DEFAULT_SUBTITLE_OPTIONS, rendered_subtitle_segments
+from scripts.transcript_validation import compare_normalized_correction
 from scripts.transcription_input import TranscriptionInput
 
 

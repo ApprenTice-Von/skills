@@ -48,7 +48,12 @@ def test_combined_failure_blocks_both_providers(monkeypatch, tmp_path):
         "check_pytorch_build",
         lambda: (
             True,
-            {"version": "2", "cuda_build": "12.6", "cuda_available": True},
+            {
+                "version": "2",
+                "cuda_build": "12.6",
+                "cuda_available": True,
+                "bf16_supported": True,
+            },
             "",
         ),
     )
@@ -58,13 +63,6 @@ def test_combined_failure_blocks_both_providers(monkeypatch, tmp_path):
         lambda check_id, *args, **kwargs: check_dependencies.item(
             check_id, "pass", "model", "ready", "ready"
         ),
-    )
-    monkeypatch.setattr(
-        check_dependencies,
-        "ffmpeg_checks",
-        lambda fix: [
-            check_dependencies.item("ffmpeg", "pass", "binary", "ready", "ready")
-        ],
     )
     report = check_dependencies.run_check(tmp_path)
     assert report["providers"]["cohere"]["status"] == "not_ready"

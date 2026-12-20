@@ -34,7 +34,14 @@ def safe_cut(target: int, intervals: list[tuple[int, int]], limit: int) -> int:
 
 
 def packaged_ffmpeg() -> Path:
-    import ffmpeg_binaries
+    try:
+        import ffmpeg_binaries  # pyright: ignore[reportMissingImports]
+    except ModuleNotFoundError as exc:
+        if exc.name != "ffmpeg_binaries":
+            raise
+        raise RuntimeError(
+            "准备音频需要在当前 CPU 或 CUDA 环境同步 --group benchmark。"
+        ) from exc
 
     ffmpeg_binaries.init()
     location = Path(str(ffmpeg_binaries.FFMPEG_PATH))

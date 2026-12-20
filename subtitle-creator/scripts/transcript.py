@@ -8,6 +8,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, NoReturn, overload
 
+from scripts.subtitle_rendering import validate_segment_timeline
+from scripts.transcript_validation import compare_normalized_correction
+
 from .process_logging import (
     LoggingSession,
     create_workflow_log_path,
@@ -19,9 +22,7 @@ from .process_logging import (
 from .runtime_paths import RuntimePaths, add_data_dir_argument
 from .subtitle_job import (
     SubtitleJobError,
-    compare_normalized_correction,
     load_job,
-    normalized_subtitle_segments,
     publish_transcript,
     read_json_object,
     transcript_json,
@@ -99,7 +100,7 @@ def _load_bound_baseline(
         raise SubtitleJobError("before-correction artifact digest mismatch")
     baseline = read_json_object(baseline_path, decimal_numbers=True)
     compare_normalized_correction(baseline, baseline)
-    normalized_subtitle_segments(baseline)
+    validate_segment_timeline(baseline)
     return baseline_bytes, baseline
 
 
@@ -200,7 +201,7 @@ def operate(
         try:
             current = read_json_object(normalized_path, decimal_numbers=True)
             unchanged = not compare_normalized_correction(baseline, current)
-            normalized_subtitle_segments(current)
+            validate_segment_timeline(current)
         except SubtitleJobError:
             unchanged = False
         if unchanged:

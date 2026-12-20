@@ -4,9 +4,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-SAMPLE_RATE = 16_000
-MIN_CHUNK_SAMPLES = 30 * SAMPLE_RATE
-MAX_CHUNK_SAMPLES = 180 * SAMPLE_RATE
+from scripts.asr.decode import SAMPLE_RATE
+
+MIN_CHUNK_SAMPLES = 15 * SAMPLE_RATE
+MAX_CHUNK_SAMPLES = 35 * SAMPLE_RATE
 
 BOUNDARY_SILENCE = "silence"
 BOUNDARY_HARD = "hard"

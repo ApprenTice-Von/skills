@@ -21,10 +21,10 @@ def test_model_check_requires_revision_marker_and_required_files(
     for name in required:
         (model / name).write_bytes(b"model")
     identity = {"repo": "owner/model", "revision": "a" * 40}
-    result = check_dependencies.model_check("model:test", model, (), identity, required)
+    result = check_dependencies.model_check("model:test", model, identity, required)
     assert result["status"] == "fail"
     (model / ".model_identity.json").write_text(json.dumps(identity), encoding="utf-8")
-    result = check_dependencies.model_check("model:test", model, (), identity, required)
+    result = check_dependencies.model_check("model:test", model, identity, required)
     assert result["status"] == "pass"
 
 
@@ -49,6 +49,7 @@ def test_pytorch_build_check_runs_in_a_clean_process(monkeypatch) -> None:
                     "version": "2.7.1+cpu",
                     "cuda_build": None,
                     "cuda_available": False,
+                    "bf16_supported": False,
                 }
             ),
             "",
@@ -63,6 +64,7 @@ def test_pytorch_build_check_runs_in_a_clean_process(monkeypatch) -> None:
         "version": "2.7.1+cpu",
         "cuda_build": None,
         "cuda_available": False,
+        "bf16_supported": False,
     }
     assert error == ""
     assert calls[0][0] == check_dependencies.sys.executable
@@ -82,20 +84,12 @@ def test_report_has_provider_statuses_and_stable_shape(
         if command[-1] == check_dependencies.PYTORCH_PROBE:
             return (
                 0,
-                '{"version":"2.7.1+cu126","cuda_build":"12.6","cuda_available":true}',
+                '{"version":"2.7.1+cu126","cuda_build":"12.6","cuda_available":true,"bf16_supported":true}',
                 "",
             )
         return 0, '{"result":"importable"}', ""
 
     monkeypatch.setattr(check_dependencies, "run_command", run_probe)
-    monkeypatch.setattr(
-        check_dependencies,
-        "ffmpeg_checks",
-        lambda _fix: [
-            check_dependencies.item(name, "pass", "binary", name, "ready")
-            for name in ("ffmpeg-binaries", "ffmpeg", "ffprobe")
-        ],
-    )
     monkeypatch.setattr(
         check_dependencies,
         "model_check",
@@ -137,12 +131,13 @@ def test_report_has_provider_statuses_and_stable_shape(
 def test_cohere_cuda_repair_distinguishes_build_driver_and_probe_failure(
     probe_ok, cuda_build, cuda_available, repair
 ):
-    checks, _, _ = check_dependencies.pytorch_checks(
+    checks, _ = check_dependencies.pytorch_checks(
         probe_ok,
         {
             "version": "2.7.1",
             "cuda_build": cuda_build,
             "cuda_available": cuda_available,
+            "bf16_supported": cuda_available,
         },
         "probe error",
     )
@@ -161,11 +156,9 @@ def test_missing_core_import_blocks_all_providers() -> None:
 
     providers = check_dependencies.provider_readiness(
         import_status,
-        ffmpeg_ok=True,
         nano_model_ready=True,
         cohere_imports=True,
-        cuda_build=True,
-        cuda_available=True,
+        cuda_ready=True,
         cohere_model_ready=True,
     )
 
@@ -181,35 +174,46 @@ def test_missing_core_import_blocks_all_providers() -> None:
         "probe",
         "build_status",
         "cuda_status",
-        "cuda_build",
         "runtime",
         "expected_fix",
     ),
     [
         (
             True,
-            {"version": "2.7.1+cpu", "cuda_build": None, "cuda_available": False},
+            {
+                "version": "2.7.1+cpu",
+                "cuda_build": None,
+                "cuda_available": False,
+                "bf16_supported": False,
+            },
             "pass",
             "warn",
-            False,
             False,
             check_dependencies.CPU_SYNC_COMMAND,
         ),
         (
             True,
-            {"version": "2.7.1+cu126", "cuda_build": "12.6", "cuda_available": False},
+            {
+                "version": "2.7.1+cu126",
+                "cuda_build": "12.6",
+                "cuda_available": False,
+                "bf16_supported": False,
+            },
             "pass",
             "warn",
-            True,
             False,
             check_dependencies.CUDA_SYNC_COMMAND,
         ),
         (
             True,
-            {"version": "2.7.1+cu126", "cuda_build": "12.6", "cuda_available": True},
+            {
+                "version": "2.7.1+cu126",
+                "cuda_build": "12.6",
+                "cuda_available": True,
+                "bf16_supported": True,
+            },
             "pass",
             "pass",
-            True,
             True,
             check_dependencies.CUDA_SYNC_COMMAND,
         ),
@@ -218,7 +222,6 @@ def test_missing_core_import_blocks_all_providers() -> None:
             {},
             "fail",
             "warn",
-            False,
             False,
             None,
         ),
@@ -229,11 +232,10 @@ def test_pytorch_checker_maps_build_and_runtime(
     probe,
     build_status,
     cuda_status,
-    cuda_build,
     runtime,
     expected_fix,
 ) -> None:
-    checks, actual_build, actual_runtime = check_dependencies.pytorch_checks(
+    checks, actual_runtime = check_dependencies.pytorch_checks(
         probe_ok, probe, "torch import failed"
     )
 
@@ -243,7 +245,6 @@ def test_pytorch_checker_maps_build_and_runtime(
     ]
     assert checks[0]["status"] == build_status
     assert checks[1]["status"] == cuda_status
-    assert actual_build is cuda_build
     assert actual_runtime is runtime
     if expected_fix is None:
         assert "Choose one mutually exclusive profile" in checks[0]["fix"]
@@ -258,7 +259,12 @@ def test_pytorch_checker_maps_build_and_runtime(
     [
         (
             True,
-            {"version": "2.7.1+cpu", "cuda_build": None, "cuda_available": False},
+            {
+                "version": "2.7.1+cpu",
+                "cuda_build": None,
+                "cuda_available": False,
+                "bf16_supported": False,
+            },
             check_dependencies.CPU_SYNC_COMMAND,
         ),
         (
@@ -267,6 +273,7 @@ def test_pytorch_checker_maps_build_and_runtime(
                 "version": "2.7.1+cu126",
                 "cuda_build": "12.6",
                 "cuda_available": True,
+                "bf16_supported": True,
             },
             check_dependencies.CUDA_SYNC_COMMAND,
         ),
@@ -288,6 +295,7 @@ def test_dependency_sync_fix_follows_detected_build(
                     "version": "2.7.1+cpu",
                     "cuda_build": None,
                     "cuda_available": False,
+                    "bf16_supported": False,
                 },
                 "",
             ),
@@ -300,6 +308,7 @@ def test_dependency_sync_fix_follows_detected_build(
                     "version": "2.7.1+cu126",
                     "cuda_build": "12.6",
                     "cuda_available": True,
+                    "bf16_supported": True,
                 },
                 "",
             ),
@@ -335,20 +344,6 @@ def test_shared_dependency_fixes_follow_pytorch_build(
     )
     monkeypatch.setattr(
         check_dependencies,
-        "ffmpeg_checks",
-        lambda sync_fix: [
-            check_dependencies.item(
-                "ffmpeg-binaries",
-                "fail",
-                "packaged ffmpeg and ffprobe",
-                "unavailable",
-                "not installed",
-                sync_fix,
-            )
-        ],
-    )
-    monkeypatch.setattr(
-        check_dependencies,
         "model_check",
         lambda check_id, *_args, **_kwargs: check_dependencies.item(
             check_id, "fail", "model", "missing", "not installed"
@@ -360,7 +355,6 @@ def test_shared_dependency_fixes_follow_pytorch_build(
         check["fix"]
         for check in report["checks"]
         if check["id"] == "uv-pip-check"
-        or check["id"] == "ffmpeg-binaries"
         or check["id"].removeprefix("import:") in set(BASE_IMPORTS + TORCH_IMPORTS)
     }
 
@@ -379,11 +373,9 @@ def test_provider_readiness_allows_nano_in_cuda_environment() -> None:
 
     providers = check_dependencies.provider_readiness(
         imports,
-        ffmpeg_ok=True,
         nano_model_ready=True,
         cohere_imports=True,
-        cuda_build=True,
-        cuda_available=True,
+        cuda_ready=True,
         cohere_model_ready=True,
     )
 
@@ -399,11 +391,9 @@ def test_provider_readiness_requires_torch_for_nano() -> None:
 
     providers = check_dependencies.provider_readiness(
         imports,
-        ffmpeg_ok=True,
         nano_model_ready=True,
         cohere_imports=True,
-        cuda_build=False,
-        cuda_available=False,
+        cuda_ready=False,
         cohere_model_ready=True,
     )
 
@@ -457,3 +447,40 @@ def test_main_preserves_probe_tracebacks_in_published_log(monkeypatch, tmp_path)
     assert check_dependencies.main(["--root", str(tmp_path)]) == 1
     log_path = next((tmp_path / ".cache" / "logs").glob("*.log"))
     assert diagnostic in log_path.read_text(encoding="utf-8")
+
+
+def test_cuda_without_bf16_cannot_run_full_model():
+    checks, ready = check_dependencies.pytorch_checks(
+        True,
+        {
+            "version": "2",
+            "cuda_build": "12.6",
+            "cuda_available": True,
+            "bf16_supported": False,
+        },
+        "",
+    )
+    assert not ready
+    assert checks[1]["status"] == "warn"
+    assert "bf16=False" in checks[1]["actual"]
+
+
+def test_producer_rejects_stale_contract(monkeypatch):
+    import importlib.metadata
+
+    import audio_transcribe_contract as contract
+
+    from scripts.dependency_policy import verify_contract
+
+    verify_contract()
+    with monkeypatch.context() as patch:
+        patch.setattr(importlib.metadata, "version", lambda _: "0.4.1")
+        with pytest.raises(RuntimeError, match="0.4.1"):
+            verify_contract()
+    with monkeypatch.context() as patch:
+        patch.setattr(contract, "PUBLIC_SCHEMA_VERSION", 4)
+        with pytest.raises(RuntimeError, match="schema 5"):
+            verify_contract()
+    monkeypatch.setattr(contract, "load_manifest", None)
+    with pytest.raises(RuntimeError, match="producer API"):
+        verify_contract()

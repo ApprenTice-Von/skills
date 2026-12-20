@@ -30,7 +30,6 @@ from scripts.summary_prompt import (
 )
 from scripts.transcript_output import render_markdown, write_markdown_from_json
 from scripts.transcription_input import (
-    TranscriptionInput,
     TranscriptionInputError,
     load_transcription,
 )
@@ -71,7 +70,7 @@ def _validated_transcript_markdown(
     job_path: Path,
     job: dict[str, Any],
     manifest_path: Path,
-) -> tuple[TranscriptionInput, str]:
+) -> str:
     if job["resources"]["audio"] is None:
         raise TranscriptionInputError(
             "Prepare job audio with scripts.prepare_audio before importing transcription."
@@ -94,7 +93,7 @@ def _validated_transcript_markdown(
         "language": transcription.language,
         "segments": transcription.segments,
     }
-    return transcription, render_markdown(payload)
+    return render_markdown(payload)
 
 
 def _write_prompt(
@@ -136,6 +135,31 @@ def _archive_summaries(paths: set[Path]) -> None:
         raise
 
 
+def _select_summary_language(job: dict[str, Any], requested: str | None) -> str:
+    if requested is not None:
+        return normalize_summary_language(requested)
+    language = job["video"].get("summary_language")
+    if not language and job["prompt"] is not None:
+        language = Path(job["prompt"]["summary_path"]).stem.removeprefix(
+            f"{job['video']['bvid']}_summary_"
+        )
+    return normalize_summary_language(language)
+
+
+def _summary_invalidated(
+    job: dict[str, Any],
+    summary_path: Path,
+    manifest_path: Path | None,
+    regenerate: bool,
+) -> bool:
+    prompt = job["prompt"]
+    return (
+        regenerate
+        or manifest_path is not None
+        or (prompt is not None and prompt["summary_path"] != summary_path.name)
+    )
+
+
 def _continue_summary_unlocked(
     job_path: Path,
     manifest_path: Path | None = None,
@@ -149,28 +173,21 @@ def _continue_summary_unlocked(
         )
     job_path = job_path.resolve()
     job = load_job(job_path)
-    if summary_language is not None:
-        summary_language = normalize_summary_language(summary_language)
     if job["status"] not in {"needs_transcription", "prompt_ready", "complete"}:
         raise JobValidationError(
             f"cannot continue summary job from status {job['status']!r}"
         )
 
-    # 恢复和重新导入沿用已发布的总结语言，新任务使用默认语言。
-    published_language = None
-    if job["prompt"] is not None:
-        published_language = Path(job["prompt"]["summary_path"]).stem.removeprefix(
-            f"{job['video']['bvid']}_summary_"
-        )
-    selected_language = normalize_summary_language(
-        summary_language or job["video"].get("summary_language") or published_language
-    )
+    selected_language = _select_summary_language(job, summary_language)
+    updated_video = job["video"]
+    if summary_language is not None:
+        updated_video = {**updated_video, "summary_language": selected_language}
 
     markdown_path = job_path.parent / "transcript.md"
     transcript = job["transcript"]
     markdown = None
     if manifest_path is not None:
-        transcription, markdown = _validated_transcript_markdown(
+        markdown = _validated_transcript_markdown(
             job_path, job, manifest_path.resolve()
         )
         transcript = {"source": "audio_transcribe", "path": "transcript.md"}
@@ -180,10 +197,7 @@ def _continue_summary_unlocked(
                 "Cannot regenerate a summary before a transcript is available."
             )
         if summary_language is not None:
-            job = {
-                **job,
-                "video": {**job["video"], "summary_language": summary_language},
-            }
+            job = {**job, "video": updated_video}
             publish_job(job_path, job)
         return job
     else:
@@ -197,13 +211,8 @@ def _continue_summary_unlocked(
     summary_path = (
         job_path.parent / f"{job['video']['bvid']}_summary_{selected_language}.md"
     )
-    invalidated = (
-        regenerate_summary
-        or manifest_path is not None
-        or (
-            job["prompt"] is not None
-            and job["prompt"]["summary_path"] != summary_path.name
-        )
+    invalidated = _summary_invalidated(
+        job, summary_path, manifest_path, regenerate_summary
     )
     if invalidated:
         # 先撤销完成状态；状态发布失败时不移动用户总结或改变输入。
@@ -220,8 +229,7 @@ def _continue_summary_unlocked(
         _archive_summaries(paths)
     if markdown is not None:
         write_text_atomic(markdown_path, markdown)
-    if summary_language is not None:
-        job = {**job, "video": {**job["video"], "summary_language": summary_language}}
+    job = {**job, "video": updated_video}
     prompt = _write_prompt(job_path, job, selected_language)
     updated = {
         **job,

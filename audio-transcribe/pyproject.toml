@@ -9,7 +9,6 @@ dependencies = [
     "transformers @ https://github.com/huggingface/transformers/archive/7e9e270f4cc745639346a7a334924d672c1866fd.zip",
     "librosa",
     "soundfile",
-    "ffmpeg-binaries-compat",
     "numpy",
     "lingua-language-detector==2.2.0",
 ]
@@ -19,7 +18,7 @@ cpu = ["torch==2.13.0", "torchaudio==2.11.0"]
 cuda = ["torch==2.13.0", "torchaudio==2.11.0"]
 
 [dependency-groups]
-benchmark = ["faster-whisper==1.2.1"]
+benchmark = ["faster-whisper==1.2.1", "ffmpeg-binaries-compat"]
 dev = [
     "pyright>=1.1.411",
     "pytest>=8.0,<10",

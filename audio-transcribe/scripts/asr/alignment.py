@@ -79,38 +79,6 @@ class CleanupReport:
         ):
             raise AlignmentContractError("Invalid alignment cleanup report bounds.")
 
-    def combine(self, other: CleanupReport, *, offset: float = 0.0) -> CleanupReport:
-        starts = [
-            value
-            for value in (
-                self.first_start,
-                other.first_start + offset if other.first_start is not None else None,
-            )
-            if value is not None
-        ]
-        ends = [
-            value
-            for value in (
-                self.last_end,
-                other.last_end + offset if other.last_end is not None else None,
-            )
-            if value is not None
-        ]
-        return CleanupReport(
-            merged_zero_duration_items=(
-                self.merged_zero_duration_items + other.merged_zero_duration_items
-            ),
-            dropped_zero_duration_items=(
-                self.dropped_zero_duration_items + other.dropped_zero_duration_items
-            ),
-            clamped_items=self.clamped_items + other.clamped_items,
-            dropped_out_of_bounds_items=(
-                self.dropped_out_of_bounds_items + other.dropped_out_of_bounds_items
-            ),
-            first_start=min(starts, default=None),
-            last_end=max(ends, default=None),
-        )
-
 
 def log_cleanup_report(
     logger: Logger, provider: str, chunk: str, report: CleanupReport
@@ -573,15 +541,15 @@ def project_normalized_text(
             next((owner for owner in owners[position:] if owner is not None), None),
         )
 
-    for (
-        tag,
-        source_start,
-        source_end,
-        normalized_start,
-        normalized_end,
-    ) in SequenceMatcher(
-        None, alignment.text, normalized_text, autojunk=False
-    ).get_opcodes():
+    # 规范化未改变正文时仍按字符归属构造 items，跳过全文差异匹配。
+    if alignment.text == normalized_text:
+        length = len(normalized_text)
+        opcodes = [("equal", 0, length, 0, length)]
+    else:
+        opcodes = SequenceMatcher(
+            None, alignment.text, normalized_text, autojunk=False
+        ).get_opcodes()
+    for tag, source_start, source_end, normalized_start, normalized_end in opcodes:
         replacement = normalized_text[normalized_start:normalized_end]
         if tag == "equal" or (
             tag == "replace"

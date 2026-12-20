@@ -7,12 +7,13 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
+from scripts.asr.decode import SAMPLE_RATE
 from scripts.io_utils import canonical_sha256, read_json, write_json_atomic
 
 
 def audio_preparation_identity() -> dict[str, Any]:
     return {
-        "sample_rate": 16000,
+        "sample_rate": SAMPLE_RATE,
         "channels": "mono",
         "sample_format": "float32",
         "dependencies": {name: version(name) for name in ("av", "numpy")},
