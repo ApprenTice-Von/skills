@@ -17,6 +17,18 @@
 
 运行日志、报告、缓存和结果可保存在指定的可写数据目录，默认使用 Skill 根目录。切换位置不会自动迁移历史任务或模型；配置方法见 [SKILL.md](SKILL.md)，写入错误与恢复影响见[错误处理](references/ERROR-HANDLING.md#运行目录与写入失败)。
 
+## 文件夹输入
+
+从本 Skill 目录运行，省略 `--recursive` 时只扫描当前层。
+
+```powershell
+uv run --no-sync python -m scripts.transcribe "D:\Audio" --recursive
+```
+
+目录扫描按扩展名筛选，忽略大小写，支持 `.wav .mp3 .m4a .aac .flac .ogg .oga .opus .wma .aif .aiff .alac .mka .amr .ac3 .m4b`。实际能否解码取决于 PyAV。其他格式可直接传单文件路径。请选择真实目录，扫描会跳过符号链接和 junction。
+
+命令按路径顺序逐文件转写，共用一个按需加载的模型。stderr 实时显示进度，stdout 输出包含总耗时和逐文件耗时的 [JSON 汇总](references/ERROR-HANDLING.md#目录汇总与退出码)。相同内容可共用结果，每个输入路径仍单独列出。中断后可重跑原命令，已验证的结果会直接复用。
+
 ## 调整推理参数
 
 默认使用各模型在开发机上筛选的参数。可按本机显存与 CPU 负载单独覆盖[每批切片数和 CPU 线程数](references/ERROR-HANDLING.md#execution-policy)，例如：

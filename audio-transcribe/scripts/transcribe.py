@@ -1,287 +1,65 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
-from contextlib import nullcontext
-from dataclasses import dataclass
-from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Callable, Protocol
 
-from audio_transcribe_contract import ResultValidationError
-
-from scripts.artifacts import (
-    WorkspaceResult,
-    load_verified_result,
-    load_workspace_result,
-    matching_manifest,
-    publish_result,
-    result_lock,
-    write_workspace_result,
-)
-from scripts.asr.alignment import (
-    ALIGNMENT_POLICY,
-    AlignedTranscript,
-    accept_transcription,
-)
-from scripts.asr.cohere import (
-    COMMIT,
-    MODELS,
-    CohereRuntime,
-    add_execution_arguments,
-    execution_policy,
-    pinned_transformers,
-)
-from scripts.asr.decode import SAMPLE_RATE, decode_audio
+from scripts.asr.cohere import add_execution_arguments
 from scripts.asr.errors import NoSpeechDetectedError as NoSpeechDetectedError
-from scripts.dependency_policy import (
-    pytorch_capabilities,
-    supports_cohere,
-    verify_contract,
-)
-from scripts.input_cache import audio_preparation_identity, load_input, save_input
-from scripts.io_utils import canonical_sha256, sha256_file
-from scripts.language_detection import detection_policy
-from scripts.model_identity import MODEL_REVISIONS, MODELS_DIR, validate_model
+from scripts.batch import BatchReport, run_folder
+from scripts.pipeline import SUPPORTED_PROVIDERS, run_transcribe
+from scripts.pipeline import TranscribeOutcome as TranscribeOutcome
 from scripts.process_logging import (
     LoggingSession,
     create_timestamped_log_path,
     filesystem_cli,
     filtered_log_messages,
-    get_logger,
 )
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 
-SUPPORTED_PROVIDERS = tuple(MODELS)
 EXIT_CODE_NO_SPEECH = 3
-logger = get_logger(__name__)
 
 
-class Engine(Protocol):
-    def __call__(
-        self, samples: Any, request: dict[str, Any], execution: dict[str, Any]
-    ) -> AlignedTranscript: ...
+def _progress(
+    index: int, total: int, path: Path, status: str, elapsed: float | None
+) -> None:
+    duration = "" if elapsed is None else f"  {_format_elapsed(elapsed)}"
+    print(f"[{index}/{total}] {status}  {path}{duration}", file=sys.stderr, flush=True)
 
 
-@dataclass(frozen=True)
-class TranscribeOutcome:
-    manifest_path: Path
-
-
-def select_provider(requested: str | None) -> str:
-    if requested is not None and requested not in SUPPORTED_PROVIDERS:
-        raise ValueError(f"Unsupported transcription provider: {requested}")
-    for name in [requested] if requested else SUPPORTED_PROVIDERS:
-        try:
-            validate_model(name, MODELS_DIR / MODEL_REVISIONS[name]["logical_id"])
-            if name == "cohere" and not supports_cohere(pytorch_capabilities()):
-                raise RuntimeError("Cohere requires a BF16-capable CUDA device.")
-            return name
-        except RuntimeError:
-            if requested:
-                raise
-    raise RuntimeError("No Cohere model is ready. Run scripts/check_dependencies.bat.")
-
-
-def _canonical_request(
-    provider: str,
-    cpu_threads: int | None,
-    preparation: dict[str, Any],
-    *,
-    batch_size: int | None,
-) -> dict[str, Any]:
-    execution = execution_policy(provider, cpu_threads, batch_size=batch_size)
-    model = MODEL_REVISIONS[provider]
-    return {
-        "provider": provider,
-        "language_detection": detection_policy(),
-        "provider_identity": {
-            "model": model,
-            "transformers_commit": COMMIT,
-            "dependencies": {
-                name: version(name)
-                for name in (
-                    "torch",
-                    "torchaudio",
-                    "tokenizers",
-                    "transformers",
-                )
-            },
-            "audio_preparation": preparation,
-        },
-        "execution_policy": execution,
-        "vad_parameters": {},
-        "planning_parameters": {
-            "mode": "native-energy",
-            "offset": "samples",
-            "join": "processor-script",
-        },
-        "alignment_policy": dict(ALIGNMENT_POLICY),
-    }
-
-
-def _transcribe_to_workspace(
-    samples: Any,
-    workspace_path: Path,
-    *,
-    audio: dict[str, Any],
-    request: dict[str, Any],
-    config_digest: str,
-    engine: Engine | None,
-) -> WorkspaceResult:
-    provider = request["provider"]
-    execution = request["execution_policy"]
-    if engine is None:
-        path = MODELS_DIR / MODEL_REVISIONS[provider]["logical_id"]
-        validate_model(provider, path)
-        candidate = CohereRuntime(path, execution).transcribe(samples)
-    else:
-        candidate = engine(samples, request, execution)
-    result = accept_transcription(candidate, audio["duration"], provider, logger)
-    return write_workspace_result(
-        workspace_path,
-        audio_id=audio["id"],
-        config_digest=config_digest,
-        text=result.text,
-        items=list(result.items),
-        duration=audio["duration"],
-        provider=provider,
-    )
-
-
-def run_transcribe(
-    audio_path: Path,
-    *,
-    provider: str | None = None,
-    batch_size: int | None = None,
-    cpu_threads: int | None = None,
-    results_dir: Path | None = None,
-    log_path: Path | None = None,
-    decoder: Callable[[Path], Any] = decode_audio,
-    engine: Engine | None = None,
-) -> TranscribeOutcome:
-    results_dir = (results_dir or RuntimePaths.resolve().results_dir).resolve()
-    audio_path = audio_path.resolve()
-    if not audio_path.is_file():
-        raise FileNotFoundError(f"Audio file not found: {audio_path}")
-
-    # Hashing is streamed, so audio identity does not depend on the input path or
-    # require loading the whole source file into a second memory buffer.
-    audio_id = sha256_file(audio_path)
-    size = audio_path.stat().st_size
-    verify_contract()
-    provider = select_provider(provider)
-    if not pinned_transformers():
-        raise RuntimeError("Transformers revision mismatch. Run setup.")
-    preparation = audio_preparation_identity()
-    canonical_request = _canonical_request(
-        provider, cpu_threads, preparation, batch_size=batch_size
-    )
-    input_identity = {"audio_id": audio_id, "size": size, "decoder": preparation}
-    input_path = results_dir / audio_id / "input.json"
-    cacheable = decoder is decode_audio
-    sample_count = load_input(input_path, input_identity) if cacheable else None
-    samples = None
-    if sample_count is None:
-        samples = decoder(audio_path)
-        sample_count = len(samples)
-        if not sample_count:
-            raise ValueError("Decoded audio is empty.")
-        if cacheable:
-            save_input(input_path, input_identity, sample_count)
-    config_digest = canonical_sha256(canonical_request)
-    request = {"config_digest": config_digest, **canonical_request}
-    result_dir = results_dir / audio_id / (f"{provider}-{config_digest}")
-    manifest_path = result_dir / "manifest.json"
-    audio = {
-        "id": audio_id,
-        "size": size,
-        "sample_count": sample_count,
-        "sample_rate": SAMPLE_RATE,
-        "duration": sample_count / SAMPLE_RATE,
-    }
-
-    with result_lock(result_dir):
-        previous_manifest = matching_manifest(
-            manifest_path, audio=audio, request=request
-        )
-        if previous_manifest is not None:
-            try:
-                load_verified_result(manifest_path, previous_manifest)
-            except ResultValidationError:
-                pass
-            else:
-                return TranscribeOutcome(manifest_path.resolve())
-
-        current_session = LoggingSession.current()
-        session_context = (
-            nullcontext(current_session)
-            if current_session is not None and log_path == current_session.log_path
-            else LoggingSession(
-                log_path or result_dir / "transcribe.log",
-                mode="a" if log_path is not None or manifest_path.exists() else "w",
-            )
-        )
-        with session_context:
-            logger.info(
-                "Transcription invocation: input=%s audio_id=%s config_digest=%s",
-                audio_path,
-                audio_id,
-                config_digest,
-            )
-            workspace_path = result_dir / "workspace" / "result.json"
-            workspace_result = None
-            if workspace_path.exists():
-                try:
-                    workspace_result = load_workspace_result(
-                        workspace_path,
-                        expected_audio_id=audio_id,
-                        expected_config_digest=config_digest,
-                        expected_provider=provider,
-                        expected_duration=audio["duration"],
-                    )
-                except ResultValidationError:
-                    logger.warning(
-                        "Workspace result invalid: rebuilding from pipeline state."
-                    )
-            if workspace_result is None:
-                if samples is None:
-                    samples = decoder(audio_path)
-                    if len(samples) != sample_count:
-                        input_path.unlink(missing_ok=True)
-                        raise ValueError(
-                            "Decoded audio changed; input cache invalidated. Retry transcription."
-                        )
-                workspace_result = _transcribe_to_workspace(
-                    samples,
-                    workspace_path,
-                    audio=audio,
-                    request=canonical_request,
-                    config_digest=config_digest,
-                    engine=engine,
-                )
-            manifest = publish_result(
-                result_dir,
-                audio=audio,
-                request=request,
-                replace_existing=True,
-                previous_manifest=previous_manifest,
-                existing_bundle_checked=True,
-                workspace_result=workspace_result,
-            ).resolve()
-            return TranscribeOutcome(manifest)
+def _print_report(report: BatchReport, log_path: Path) -> int:
+    print(json.dumps(report))
+    counts = report["counts"]
+    if report["error"]:
+        print(f"Batch stopped: {counts['unprocessed']} unprocessed", file=sys.stderr)
+    if report["error"] or counts["failed"] or counts["no_speech"]:
+        print(f"Full log: {log_path}", file=sys.stderr)
+    if report["error"] or counts["failed"]:
+        return 1
+    return EXIT_CODE_NO_SPEECH if counts["no_speech"] == len(report["items"]) else 0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Transcribe a local audio file.")
+    parser = argparse.ArgumentParser(
+        description="Transcribe a local audio file or folder."
+    )
     parser.add_argument("audio_path", type=Path)
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Include subfolders of an input directory.",
+    )
     parser.add_argument("--provider", choices=SUPPORTED_PROVIDERS)
     add_execution_arguments(parser)
     add_data_dir_argument(parser)
     parser.add_argument("--results-dir", type=Path)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.recursive and not args.audio_path.is_dir():
+        parser.error("--recursive requires a directory")
+    return args
 
 
 def _format_elapsed(seconds: float) -> str:
@@ -304,12 +82,28 @@ def main(argv: list[str] | None = None) -> int:
     session = LoggingSession(startup_path).start()
     try:
         with session, filtered_log_messages():
+            results_dir = (args.results_dir or paths.results_dir).resolve()
+            if args.audio_path.is_dir():
+                root = args.audio_path.absolute()
+                report = run_folder(
+                    root,
+                    recursive=args.recursive,
+                    provider=args.provider,
+                    batch_size=args.batch_size,
+                    cpu_threads=args.cpu_threads,
+                    results_dir=results_dir,
+                    log_path=startup_path,
+                    progress=lambda i, total, path, status, seconds: _progress(
+                        i, total, path.relative_to(root), status, seconds
+                    ),
+                )
+                return _print_report(report, startup_path)
             outcome = run_transcribe(
                 args.audio_path,
                 provider=args.provider,
                 batch_size=args.batch_size,
                 cpu_threads=args.cpu_threads,
-                results_dir=(args.results_dir or paths.results_dir).resolve(),
+                results_dir=results_dir,
                 log_path=startup_path,
             )
     except NoSpeechDetectedError as exc:

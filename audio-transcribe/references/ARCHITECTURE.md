@@ -5,19 +5,25 @@
 ## 控制流与数据流
 
 ```text
-本地音频 -> SHA-256 与 ready Provider -> 解析缓存
-  -> resolved request 与 config_digest -> 完整公共结果复用或 workspace 恢复
+本地音频 -> ready Provider 与 resolved request -> 逐文件 SHA-256 与解析缓存
+  -> config_digest -> 完整公共结果复用或 workspace 恢复
   -> 按需整段推理 -> alignment 校验与修复 -> 全文语种检测 -> 句子分段
   -> 候选 bundle 验证 -> 正文发布 -> manifest 最后发布
 ```
 
 源码、模型和 `.venv` 独立于运行数据目录。CLI 日志始终位于 `<data-dir>/.cache/logs/`，不随结果搬迁。Python API 可以显式指定日志；未指定时保留结果目录内的 `transcribe.log`。路径配置见[运行目录](ERROR-HANDLING.md#运行目录与写入失败)。
 
+目录 CLI 先收集候选路径，按绝对路径的 `casefold()` 排序，同值时按原路径排序。一次命令只解析一次 Provider 和执行配置，随后逐项进入单文件流程。首次需要推理时才加载 Runtime，后续文件复用实例。每次调用重新设置随机种子、切片和时间偏移，切片批次不跨文件。全命中或只需快照恢复时不加载模型。
+
+目录、递归选项及处理顺序不参与结果身份。每项独立加锁、验收和发布，汇总只记录本轮各路径的处理结果，中断后仍按单文件缓存规则恢复。
+
 ## 模块边界
 
 | 模块 | 职责 |
 | --- | --- |
-| `scripts/transcribe.py` | 音频身份、请求解析、完整结果复用及恢复编排 |
+| `scripts/transcribe.py` | CLI 参数、进度显示、结果输出和退出码 |
+| `scripts/pipeline.py` | Provider 与请求解析、按需加载 Runtime、单文件身份、结果复用、恢复与发布 |
+| `scripts/batch.py` | 目录扫描、顺序调度、进度回调、共享故障识别与结构化汇总 |
 | `scripts/input_cache.py` | 可再生的解码长度缓存 |
 | `scripts/asr/errors.py` | 无可识别语音的共享异常 |
 | `scripts/asr/cohere.py` | 模型加载、原生切片、生成、词级对齐及跨片时间偏移 |

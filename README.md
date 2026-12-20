@@ -8,7 +8,7 @@ English version: [README.en.md](README.en.md)
 
 | 名称 | 用途 |
 | --- | --- |
-| `audio-transcribe` | 使用 Cohere Transcribe 2 或 Nano 将本地音频转写为可复用的转写产物。 |
+| `audio-transcribe` | 使用 Cohere Transcribe 2 或 Nano 转写本地单个音频或整个文件夹，逐文件生成带时间戳的文字稿。 |
 | `bili-audiosummary` | 基于原生字幕或外部转写产物，准备并恢复 Bilibili 音频总结任务。 |
 | `subtitle-creator` | 从本地音频创建 JSON／SRT 字幕，并可选地校正文本。 |
 | `article-format-correction` | 在保留含义、结构和作者表达风格的前提下，校正 Markdown 文章格式。 |
