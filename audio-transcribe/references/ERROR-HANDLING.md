@@ -52,7 +52,7 @@ uv run --no-sync python -m scripts.setup.install_model --model cohere-nano
 uv run --no-sync python -m scripts.setup.install_model --model cohere
 ```
 
-完整版要求 BF16 可用的 CUDA 设备。`provider:cohere:cuda` 提示异常时，先区分 CPU build、驱动和设备能力。Transformers 暂时固定在修复中文对齐的上游提交，运行时检查安装来源，正式版切换见[迁移记录](../docs/active/cohere-transcribe-2.md)。
+完整版要求 BF16 可用的 CUDA 设备。`provider:cohere:cuda` 提示异常时，先区分 CPU build、驱动和设备能力。Transformers 暂时固定在修复中文对齐的上游提交，运行时检查安装来源，切换条件见[正式版验收](../docs/active/transformers-release.md)。
 
 安装校验检查 `.model_identity.json` 是否与固定模型身份匹配，以及固定清单中的单文件权重、配置和分词器文件是否存在且非空；模型加载仍负责识别文件内容是否可用。
 
