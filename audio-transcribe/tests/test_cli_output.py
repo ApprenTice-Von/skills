@@ -116,7 +116,7 @@ def test_main_skips_no_speech_without_publishing_manifest(
     audio.write_bytes(b"fixture audio")
     data_dir = tmp_path / "runtime"
     original = transcribe.run_transcribe
-    args = [str(audio), "--data-dir", str(data_dir), "--provider", "cohere"]
+    args = [str(audio), "--data-dir", str(data_dir), "--provider", "cohere-nano"]
     message = "No recognizable speech remained after transcription."
 
     def engine(*_args):
