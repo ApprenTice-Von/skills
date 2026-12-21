@@ -6,7 +6,7 @@
 
 生成阶段已经出现非法 UTF-8 或长串重复。解码时，一个坏字节又可能使同一串内的合法汉字丢失。随后，对齐器可能跳过损坏的字符，也可能因标签太多而无法分配时间。三个环节各有独立的复现和验收条件。
 
-建议优先验证生成时的 UTF-8 约束，同时独立向 Tokenizers 讨论解码兼容性。重复循环另做模型实验。继续严格校验字符覆盖，不根据下一项猜字，不通过删除重复文本或放宽时间戳条件发布结果。
+Transformers 主线复测确认，原始 token 可组成非法 UTF-8 字节串，解码后的 U+FFFD 又会被对齐器跳过。优先试验生成约束，跟踪 Tokenizers 现有修复提案。重复循环另做模型实验。继续严格校验字符覆盖，不根据下一项猜字，不通过删除重复文本或放宽时间戳条件发布结果。
 
 ## 样本与环境
 
@@ -42,7 +42,7 @@
 对以下两条另行截取生成 ID，确认重新解码的异常片正文与首次调查一致。其余样本仅确认正文含替换字符，尚未逐条验证原始字节。
 
 - BV1DM411J7SC 第 2、5、6 片均有 EOS。分别出现缺少续字节、多余续字节和不完整字符。下节前三组字节来自这三片。
-- BV1E8411A7ec 第 1 片长度达到 512 token，无 EOS，尾部循环生成 420 个非法字节 token，正文仅前段有 63 个时间戳项。日志中的“奶”来自后续项，不能用它填补 420 个替换字符。
+- BV1E8411A7ec 第 1 片长度达到 512 token，无 EOS。尾部连续 420 个字节 token 组成的串无法整体通过 UTF-8 校验，正文仅前段有 63 个时间戳项。替换字符数不能当成坏字节数。日志中的“奶”来自后续项，不能用它填补 420 个替换字符。
 
 [Transformers PR #51946](https://github.com/huggingface/transformers/pull/51946) 处理合法 byte fallback 字符在时间戳分词时被拆散的问题。本次捕获的字节在完整解码前已不合法。
 
@@ -97,6 +97,31 @@ for text in ("\ufffd", "奶", "\ufffd奶", "好" * 9):
 
 单独的 U+FFFD 返回空项、零未对齐词和空错误。“奶”和“�奶”都只给“奶”打时间戳，错误字段相同。分词器将替换字符规范化为空白，上游错误字段只反映参与对齐的标签。是否需要另外诊断这种输入，须先与维护者确认。最后一组 9 个“好”有 8 次相邻重复，所需 17 帧超过拆帧后的 16 帧，返回 9 个未对齐词。
 
+## Transformers 主线复测
+
+2026-12-21，GitHub API 与浅克隆的 `main` 均指向 [a2b1f58c0](https://github.com/huggingface/transformers/commit/a2b1f58c0e9a3d1762799cdb9b7a511976db0309)。仅在验证进程将检出的 `src` 放在导入路径首位，核对已加载的 Transformers 模块路径。沿用上述本地依赖和权重，未替换生产环境。两版均标记为 `5.28.0.dev0`，须按提交区分。
+
+### 同一批生成 ID 与对齐结果
+
+选取短异常和长循环各一个文件，各自全部 8 片和 12 片分别成批。沿用原生切点与每文件种子，直接调用 `apply_transcription_request(language=None)`、`generate(return_alignment_logits=True)`。从返回的原始 ID 逐项取 token，按连续的 `<0xNN>` 分组并严格解码 UTF-8。另用同一次生成的 `sequences` 整句解码，将正文和 CPU 上的对齐分数传入 `align_word_timestamps`。长度计入提示和首个 EOS，排除其后填充。
+
+| 文件与片号 | 长度 | EOS | 严格解码失败的字节串 | 正文 U+FFFD | 时间戳项 |
+| --- | ---: | --- | --- | ---: | ---: |
+| BV1DM411J7SC 第 2 片 | 350 | 有 | E5 8A E5 BC 83 | 5 | 228 |
+| BV1DM411J7SC 第 5 片 | 314 | 有 | E6 83 9C 9C | 4 | 205 |
+| BV1DM411J7SC 第 6 片 | 343 | 有 | E8 87 | 2 | 227 |
+| BV1E8411A7ec 第 1 片 | 512 | 无 | 420 字节，包含非法续接 | 420 | 63 |
+
+四片的 `row["text"]` 均保留解码正文，时间戳项中的 U+FFFD 均为零，`unaligned_words=[]`、`alignment_error=None`。逐片调用 `source_character_owners` 均失败。前三片已有 EOS，排除仅因长度上限截断而损坏的解释。本次未比较其他模型或数值精度，不能将成因归到某一版 Transformers。
+
+再次运行 BV1E8411A7ec 的完整批次，420 字节串首次解码错误起于偏移 381（从 0 开始），此前 381 字节可严格解出 127 个字符。整串用 Python `errors="replace"` 解出 142 个字符，含 119 个“奶”和 5 个 U+FFFD。可见整串替换掩盖了已经出现的重复循环。此处为容错解码对照，未运行 Tokenizers #2627。
+
+### 隔离对齐器
+
+主线重跑复现二，并加入尾部和中间位置。单独的 U+FFFD 得到空列表，前缀和后缀各带一个 U+FFFD 的“奶”均只返回一个“奶”。“奶�奶”和“奶， 奶”均返回两个“奶”。合法对照“弃”正常保留。上述情况均无错误，9 个“好”的容量负例仍报错。
+
+[上游接口说明](https://github.com/huggingface/transformers/blob/a2b1f58c0e9a3d1762799cdb9b7a511976db0309/src/transformers/models/cohere_asr_v2/processing_cohere_asr_v2.py#L447-L454)允许省略无 CTC 标签的词。因此可以确认字符覆盖缺口，尚不能认定违反上游契约。优先讨论是否为损坏的输入单独提供诊断，保留正常标点和空白的处理。
+
 ## 重复文本为什么不能靠零时长清理
 
 [固定版本的对齐器](https://github.com/huggingface/transformers/blob/7e9e270f4cc745639346a7a334924d672c1866fd/src/transformers/models/cohere_asr_v2/processing_cohere_asr_v2.py)需要每个 CTC 标签至少一帧，相邻同标签间还要一帧空白。最多允许每帧拆二。下表列出四条原日志各自首个失败片，需求为标签数加相邻重复数。
@@ -119,14 +144,21 @@ for text in ("\ufffd", "奶", "\ufffd奶", "好" * 9):
 
 批次组成也改变了。尚未控制单片推理的差异，未核对人工参考稿，不能将通过率当作准确率或整文件恢复率。
 
-## 上游拆分与验证顺序
+## 上游查重与验证顺序
 
-每条候选改动从对应上游独立分支开始，附自身的复现、测试和兼容性说明。先核对当前主线和已有议题。按 [Transformers 贡献指南](https://github.com/huggingface/transformers/blob/main/CONTRIBUTING.md)区分已有议题和可独立提交的小修复。以上复现基于项目固定版本，尚未证明上游主线需要同样的改动。公开材料优先使用合成输入和公开 checkpoint，去除个人路径、视频标识和原始音频。
+以下为调查时的状态，提交前重新核对。
+
+- Tokenizers [#2625](https://github.com/huggingface/tokenizers/issues/2625) 与复现一一致。开放的 [#2627](https://github.com/huggingface/tokenizers/pull/2627) 提议保留合法字符，每个坏字节仍输出一个替换字符，与表中 Python 容错列的替换数量可能不同。[#2697](https://github.com/huggingface/tokenizers/pull/2697) 和 [#2748](https://github.com/huggingface/tokenizers/pull/2748) 已因重复关闭。不另开同类 PR。
+- Transformers [#51851](https://github.com/huggingface/transformers/issues/51851) 已由 #51946 修复。另有 [#52195](https://github.com/huggingface/transformers/issues/52195) 报告离线按仓库 ID 加载时误用根分词器。本地按模型目录加载，主词表和对齐词表分别为 16384 和 14716，未复现该误载。[#51929](https://github.com/huggingface/transformers/pull/51929) 关注对齐头的 FP32 初始化，不能据此解释解码前已有的坏字节。
+- 重复停止条件已有 [#32902](https://github.com/huggingface/transformers/issues/32902)。相关 [#47271 的维护者回复](https://github.com/huggingface/transformers/pull/47271#issuecomment-6304293575) 建议使用自定义停止条件或 Hub 生成实现。该 PR 已关闭。UTF-8 约束与重复停止是两个独立需求，可先通过自定义接口评估，暂不假定上游会接受内置策略。
+- 在 Transformers 和 Cohere [完整版](https://huggingface.co/CohereLabs/cohere-transcribe-2.0/discussions)、[Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/discussions) 的公开记录中，尚未找到直接覆盖本次非法字节生成、U+FFFD 对齐诊断或 V2 带时间戳多束生成的提案。
+
+需要上游改动时按仓库和行为独立评审，附各自的复现、测试和兼容性说明。按 [Transformers 贡献指南](https://github.com/huggingface/transformers/blob/main/CONTRIBUTING.md)区分已有议题和可独立提交的小修复。公开材料优先使用合成输入和公开 checkpoint，去除个人路径、视频标识和原始音频。
 
 | 候选 | 单独讨论的行为 | 进入 PR 前需要的证据 |
 | --- | --- | --- |
 | Transformers：生成约束 | 在选择 token 前约束 UTF-8 续字节、合法码点、EOS 与剩余长度。先试可选的 Cohere 解码约束 | 用可控分数复现非法候选，覆盖截断、批内独立状态和合法多字节序列。比较正常输入的生成 ID、识别质量与开销，检查循环是否转为合法字符重复 |
-| Tokenizers：解码容错 | 保留坏字节两侧合法字符。先讨论默认行为、可选模式与流式解码兼容性 | 复现一加前后缀、连续坏字节、流式与整串对照。验证合法输入和既有默认输出兼容性 |
+| Tokenizers：验证 #2627 | 在现有 PR 上验证复现一，区分合法字符保留与非法字节修复 | 检查前后缀、连续坏字节、流式与整串对照。仅在有新增证据时考虑补充反馈 |
 | Transformers：对齐诊断 | 确认 U+FFFD 被忽略是否符合接口约定，再决定诊断或文档变更 | 复现二加正常标点、空白和合法 byte fallback 对照。不能把无标签标点一概视作失败 |
 | Transformers：带时间戳的 beam search | 固定版本限制单束生成。只有对照证明多束有效，才研究解除限制 | 验证每段音频与候选序列、对齐头输出的对应关系，覆盖单束回归、显存和速度。独立于 UTF-8 约束 |
 
