@@ -1,12 +1,20 @@
 # Cohere Transcribe 2 生成异常与时间戳调查
 
-2026-12-21，基于 `a4932f2`。本文记录调查证据和待验证方案，不改变[生产验收规则](../../references/DEVELOPMENT.md#alignment-接受与修复)。上游议题尚未提交。
+2026-12-21，基于 `a4932f2`。本文记录调查证据和待验证方案，不改变[生产验收规则](../../references/DEVELOPMENT.md#alignment-接受与修复)。已向 Cohere 提交[讨论 #25](https://huggingface.co/CohereLabs/cohere-transcribe-2.0/discussions/25)。截至当日，讨论开放，尚无回复。
 
 ## 先看结论
 
 生成阶段已经出现非法 UTF-8 或长串重复。解码时，一个坏字节又可能使同一串内的合法汉字丢失。随后，对齐器可能跳过损坏的字符，也可能因标签太多而无法分配时间。三个环节各有独立的复现和验收条件。
 
-Transformers 主线复测确认，原始 token 可组成非法 UTF-8 字节串，解码后的 U+FFFD 又会被对齐器跳过。优先试验生成约束，跟踪 Tokenizers 现有修复提案。重复循环另做模型实验。继续严格校验字符覆盖，不根据下一项猜字，不通过删除重复文本或放宽时间戳条件发布结果。
+在 130 片对照中，Tokenizers #2627 将替换字符从 2849 个减少到 848 个，仍有 14 片含坏字节。UTF-8 约束消除了全部 49 串非法字节，但会改变后续文字。整文件通过验收的数量从 0/9 增至 5/9，但其中 4 个文件仍有共 5 片命中长重复筛查，最长 125 字。剩下的 1 个文件也未经听校。现阶段不能把通过验收的 5 个文件计为成功恢复。
+
+## 本地兜底边界（待讨论）
+
+保留现有字符覆盖和时间戳要求。优先考虑只对异常片做一次有限重试，正常片沿用首轮结果。重试方式和循环判据尚未确定。仍有损坏、明显失控的循环或无法对齐时，报告片号和时间范围，停止发布该文件。不得删字、跳片、伪造时间戳或改判无语音。若修改输出行为，按[身份与缓存](../../references/ARCHITECTURE.md#身份与缓存)同步生产和 benchmark 配置。
+
+**一次性评估。** 实现完成后，在隔离目录对原 40 条音频跑一遍并记录结果。对原 9 条失败样本听校恢复片段和接缝，分别统计通过验收、听校可用、残余循环和明确失败的文件数。对原 27 条成功和 4 条无语音样本核对误触发、正文、时间戳和状态变化，记录重试开销。这批音频只在本地评估，不纳入回归测试或 benchmark 数据集。
+
+**长期回归。** 保留 Huihui 合成短句作为独立样本，验证处理能在有限次数内结束。允许明确报错，不能把循环文本当作成功结果。
 
 ## 样本与环境
 
@@ -114,7 +122,7 @@ for text in ("\ufffd", "奶", "\ufffd奶", "好" * 9):
 
 四片的 `row["text"]` 均保留解码正文，时间戳项中的 U+FFFD 均为零，`unaligned_words=[]`、`alignment_error=None`。逐片调用 `source_character_owners` 均失败。前三片已有 EOS，排除仅因长度上限截断而损坏的解释。本次未比较其他模型或数值精度，不能将成因归到某一版 Transformers。
 
-再次运行 BV1E8411A7ec 的完整批次，420 字节串首次解码错误起于偏移 381（从 0 开始），此前 381 字节可严格解出 127 个字符。整串用 Python `errors="replace"` 解出 142 个字符，含 119 个“奶”和 5 个 U+FFFD。可见整串替换掩盖了已经出现的重复循环。此处为容错解码对照，未运行 Tokenizers #2627。
+再次运行 BV1E8411A7ec 的完整批次，420 字节串首次解码错误起于偏移 381（从 0 开始），此前 381 字节可严格解出 127 个字符。整串用 Python `errors="replace"` 解出 142 个字符，含 119 个“奶”和 5 个 U+FFFD。可见整串替换掩盖了已经出现的重复循环。Python 按损坏子序列替换，#2627 按坏字节替换，同一片在下文的 PR 回放中有 9 个 U+FFFD。
 
 ### 隔离对齐器
 
@@ -144,6 +152,73 @@ for text in ("\ufffd", "奶", "\ufffd奶", "好" * 9):
 
 批次组成也改变了。尚未控制单片推理的差异，未核对人工参考稿，不能将通过率当作准确率或整文件恢复率。
 
+## Huihui 合成语音复现
+
+实际视频音频的再分发授权未确认，因此使用[合成短句](../../benchmark/fixtures/huihui.wav)公开复现。已核对讨论附件与仓库文件的 SHA-256 一致。合成参数、原文和摘要见[短音频回归样本](../../benchmark/README.md#短音频回归样本)。
+
+### 重复与非法字节的先后顺序
+
+在 [Transformers 8baeebb3](https://github.com/huggingface/transformers/commit/8baeebb3a58b8f6798141dbc0cfd1eca3352c7d6) 上使用原权重、CUDA BF16、单条输入、自动语言和默认贪心生成。关闭时间戳后，生成 ID 与此前开启 `return_alignment_logits=True` 时完全一致。指定中文也复现了下述现象。
+
+连续 505 个字节 token 中，前 315 个字节为 105 组 `E5 98 BB`（“嘻”）。从偏移 315 开始出现 `E5 98 E5 98 E5 98 BB`，偏移 317 的 `E5` 不能作为续字节。首次损坏发生在序列第 325 个 token，早于 512 token 上限。重复先于损坏出现，不能据此断定两者有共同根因。
+
+同一权重另用 [fast-gpu-asr 9f7e555](https://github.com/SoundsGoodAI/fast-gpu-asr/tree/9f7e555c0714e3aafadec54b25c2e69d9136e224/src/fast_gpu_asr/export/model/cohere) 的 PyTorch 特征提取、编码器和解码器逐步取最高分，不经过 Transformers。自动语言下两套实现前 371 个 token 一致，第 372 个开始出现差异。指定中文时全部 512 个 token 一致。四组均复现相同的首次损坏且无 EOS。独立解码器在第 325 步将 `E5` 排在合法的 `BB` 前面，自动语言下两者 logits 为 14.875 和 13.875，指定中文时为 14.75 和 13.9375。结果见原机 `tmp/official-compare/hui-*.json`。
+
+### 合成短句的三组对照
+
+重新推理后逐项核对生成 ID。默认组与 [Tokenizers #2627](https://github.com/huggingface/tokenizers/pull/2627) 组共用同一份 ID 和对齐分数。PR [9a73536](https://github.com/huggingface/tokenizers/commit/9a73536364750f1a3edddc3d2247cf48b4d29304) 构建为 1.0.0rc6.dev0，超出本次 Transformers 的依赖范围，故在独立进程用它加载同一份 tokenizer.json 解码，再交回原环境对齐。第三组使用下节的生成约束和原版解码器。
+
+| 样本 | 默认生成 | 仅换 #2627 解码 | UTF-8 约束生成 |
+| --- | --- | --- | --- |
+| 合成短句 | 505 个 U+FFFD | 107 个“嘻”和 184 个 U+FFFD | 169 字，开头连续 124 个“嘻” |
+
+合成短句三组都在 512 token 处耗尽长度，没有可用时间戳。默认组未报错，#2627 组和约束组分别有 107 和 169 个未对齐项。原机 `tmp/tk2627/transcripts.txt` 和 `aligned.json` 保存正文与对齐结果。
+
+## 九文件生成对照与解码回放
+
+2026-12-21，在较新的 Transformers [8baeebb3](https://github.com/huggingface/transformers/commit/8baeebb3a58b8f6798141dbc0cfd1eca3352c7d6) 上对上述 9 个失败文件各跑两次。两组使用相同的完整版权重、音频字节、原生切点、批次、随机种子与默认单束贪心生成。唯一改动是在实验组传入自定义 `LogitsProcessor`，不加重复惩罚，不强制 EOS。按文件摘要和分片采样数配对，直接校验生成 ID 中连续的字节串。原机临时目录 `tmp/utf8-8baeebb3/` 中的 `constraint.py`、`run.py`、`compare.py` 和 `comparison.csv` 未纳入版本控制。
+
+另将默认组 ID 交给 #2627 回放，明细见原机 `tmp/tk2627/replay.csv`。11 片正文发生变化，原先没有非法字节的 116 片均未改变。此轮仅回放解码，没有重跑 PR 组的对齐与整文件验收。
+
+| 指标 | 默认生成 | 仅换 #2627 解码 | UTF-8 约束生成 |
+| --- | ---: | ---: | ---: |
+| 非法 UTF-8 字节串 | 49 | 49 | 0 |
+| 正文含 U+FFFD 的分片 | 14 | 14 | 0 |
+| 正文 U+FFFD 数量 | 2849 | 848 | 0 |
+| 到达上限且无 EOS 的分片 | 32 | 32 | 32 |
+
+默认生成和约束生成分别有 97 片和 111 片通过对齐与字符覆盖检查，整文件验收从 0/9 变为 5/9。两组都有 16 片 CTC 容量不足、3 片词边界优化失败。
+
+默认生成与约束生成之间，116 片的 token ID、正文与对齐结果完全相同。另 14 片首次分歧处的默认候选均违反字节或剩余长度约束。3 片局部异常仍正常结束，另外 11 片仍耗尽生成长度。整文件验收按生产方式累计采样偏移、拼接正文并调用 `accept_transcription`，未发布 bundle。未对照人工参考稿，不能据此推断识别准确率。
+
+### 区分已有循环和新增循环
+
+筛查连续重复至少 4 次、总长至少 16 个汉字、单元长度 1 至 8 字的精确重复，不跨标点。仅用于诊断，无法覆盖不规则重复或判定真实语音。对上述 14 片，默认正文命中 3 片。对默认 ID 中的连续字节串逐串用 Python 容错解码，保留合法部分后命中 8 片。约束正文命中 9 片。对全部 130 片，三种口径依次命中 23、28、29 片。
+
+下表比较两组首个分歧之前的共同 token 前缀与约束后全文。数字为最长重复片段的汉字数，0 表示未达筛查条件。
+
+| 文件与片号 | 重复单元 | 共同前缀 | 约束后 |
+| --- | --- | ---: | ---: |
+| BV1E8411A7ec 第 1 片 | 奶 | 107 | 107 |
+| BV1Uj411X7Nq 第 3 片 | 软 | 107 | 107 |
+| BV1ZX4y167ST 第 8 片 | 哇 | 107 | 124 |
+| BV1ZX4y167ST 第 15 片 | 喂 | 113 | 125 |
+| BV1584y1V7uM 第 11 片 | 蹬 | 57 | 76 |
+| BV1BF41127Pb 第 7 片 | 瘦了 | 142 | 156 |
+| BV1BF41127Pb 第 15 片 | 捡我 | 84 | 84 |
+| BV1BF41127Pb 第 24 片 | 飞上去 | 36 | 36 |
+| BV1qM4y1H7dg 第 2 片 | 坝 | 0 | 28 |
+
+前八片在干预前就已重复，部分循环随后延长。最后一片的默认容错解码也未命中，约束后新增 28 个连续的“坝”。以上九片均通过逐片对齐与覆盖检查。编码有效不能替代生成质量检查。
+
+### 建议的修复边界
+
+仅针对已验证的 Cohere Transcribe 2.0 完整版，先讨论由 Processor 根据实际 tokenizer 构建可选约束，再由调用方显式传入 `generate`。核对解码链包含 `ByteFallback` 和 256 个独立、非特殊的字节 ID。不能仅凭 token 名称推广到其他 tokenizer。Nano 配置相似，尚未做同等推理验证。
+
+每批新建处理器，逐行跟踪字符边界和未完成的 UTF-8 序列。边界处允许普通 token、EOS 与合法起始字节。字符未完成时只允许规定范围内的续字节，防止过长编码、代理码点和超出 U+10FFFF 的值。剩余预算不足时屏蔽无法写完的首字节。8 种状态与 256 个候选字节的 2048 个组合已对照合法 Unicode 前缀核验。合法字节 `EF BF BD` 本身可表示 U+FFFD，不能承诺输出永远不含该字符。
+
+原型只验证了每步追加一个 token 的贪心生成。提交前还需处理外部停止、其他约束屏蔽全部候选和不支持的生成模式，补充默认行为不变的回归验证。多束、通用生成接口改动、重复抑制及解码器容错分别评估。
+
 ## 上游查重与验证顺序
 
 以下为调查时的状态，提交前重新核对。
@@ -151,17 +226,13 @@ for text in ("\ufffd", "奶", "\ufffd奶", "好" * 9):
 - Tokenizers [#2625](https://github.com/huggingface/tokenizers/issues/2625) 与复现一一致。开放的 [#2627](https://github.com/huggingface/tokenizers/pull/2627) 提议保留合法字符，每个坏字节仍输出一个替换字符，与表中 Python 容错列的替换数量可能不同。[#2697](https://github.com/huggingface/tokenizers/pull/2697) 和 [#2748](https://github.com/huggingface/tokenizers/pull/2748) 已因重复关闭。不另开同类 PR。
 - Transformers [#51851](https://github.com/huggingface/transformers/issues/51851) 已由 #51946 修复。另有 [#52195](https://github.com/huggingface/transformers/issues/52195) 报告离线按仓库 ID 加载时误用根分词器。本地按模型目录加载，主词表和对齐词表分别为 16384 和 14716，未复现该误载。[#51929](https://github.com/huggingface/transformers/pull/51929) 关注对齐头的 FP32 初始化，不能据此解释解码前已有的坏字节。
 - 重复停止条件已有 [#32902](https://github.com/huggingface/transformers/issues/32902)。相关 [#47271 的维护者回复](https://github.com/huggingface/transformers/pull/47271#issuecomment-6304293575) 建议使用自定义停止条件或 Hub 生成实现。该 PR 已关闭。UTF-8 约束与重复停止是两个独立需求，可先通过自定义接口评估，暂不假定上游会接受内置策略。
-- 在 Transformers 和 Cohere [完整版](https://huggingface.co/CohereLabs/cohere-transcribe-2.0/discussions)、[Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/discussions) 的公开记录中，尚未找到直接覆盖本次非法字节生成、U+FFFD 对齐诊断或 V2 带时间戳多束生成的提案。
+- Cohere 讨论 #25 已报告合成短句的重复和非法字节，并询问推荐解码策略。继续单独评估对齐诊断。
 
-需要上游改动时按仓库和行为独立评审，附各自的复现、测试和兼容性说明。按 [Transformers 贡献指南](https://github.com/huggingface/transformers/blob/main/CONTRIBUTING.md)区分已有议题和可独立提交的小修复。公开材料优先使用合成输入和公开 checkpoint，去除个人路径、视频标识和原始音频。
+现有证据不足以认定 Transformers 实现有误。若模型作者建议支持可选约束，再向 Transformers 提 Feature Request。按[贡献指南](https://github.com/huggingface/transformers/blob/main/CONTRIBUTING.md)，自行提出的 Issue 获得 `triaged` 或 `contributions-welcome` 标签后再提交关联 PR。
 
 | 候选 | 单独讨论的行为 | 进入 PR 前需要的证据 |
 | --- | --- | --- |
-| Transformers：生成约束 | 在选择 token 前约束 UTF-8 续字节、合法码点、EOS 与剩余长度。先试可选的 Cohere 解码约束 | 用可控分数复现非法候选，覆盖截断、批内独立状态和合法多字节序列。比较正常输入的生成 ID、识别质量与开销，检查循环是否转为合法字符重复 |
-| Tokenizers：验证 #2627 | 在现有 PR 上验证复现一，区分合法字符保留与非法字节修复 | 检查前后缀、连续坏字节、流式与整串对照。仅在有新增证据时考虑补充反馈 |
+| Transformers：生成约束 | 仅讨论上述可选方案，默认关闭 | 用可控分数覆盖截断、批内独立状态和合法多字节序列。在独立正常样本上比较生成 ID、识别质量与开销 |
+| Tokenizers：跟踪 #2627 | 已验证能保留合法字符，仍会留下替换字符 | 若需反馈，另查流式解码与整串解码的一致性 |
 | Transformers：对齐诊断 | 确认 U+FFFD 被忽略是否符合接口约定，再决定诊断或文档变更 | 复现二加正常标点、空白和合法 byte fallback 对照。不能把无标签标点一概视作失败 |
 | Transformers：带时间戳的 beam search | 固定版本限制单束生成。只有对照证明多束有效，才研究解除限制 | 验证每段音频与候选序列、对齐头输出的对应关系，覆盖单束回归、显存和速度。独立于 UTF-8 约束 |
-
-重复循环先作为模型行为向 Cohere 调查。固定同一音频、切点、精度和种子，先比较原批次与单片，再分别改变解码策略和切点。记录 EOS、非法字节、重复长度、标签容量和耗时，人工核听真实重复、语气词和切点附近内容。抽查原成功样本，避免只在失败集上调参。
-
-本仓库后续可独立评估逐片诊断和有限重试。保留正常片及真实采样偏移，重试耗尽仍失败时停止发布。若修改输出行为，按[身份与缓存](../../references/ARCHITECTURE.md#身份与缓存)同步生产和 benchmark 配置。
