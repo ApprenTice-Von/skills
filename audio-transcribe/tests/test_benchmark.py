@@ -653,9 +653,11 @@ def test_cohere_batches_and_offsets(monkeypatch, tmp_path):
             dict(row, **failure),
             empty,
             row,
-        ]
+        ][: len(batch)]
         result = model.transcribe(tmp_path / "sample.wav")
         assert result["status"] == "succeeded"
+        assert result["batch_count"] == 2
+        assert result["alignment_errors"] == 1
         assert result["text"] == "你好你好"
         assert result["transcript_acceptance"] == "alignment_error"
     model.runtime.infer = lambda batch: [empty] * len(batch)

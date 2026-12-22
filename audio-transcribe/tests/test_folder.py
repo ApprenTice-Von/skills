@@ -272,3 +272,26 @@ def test_wrapped_windows_disk_full_and_cpu_error():
     assert not batch._shared_failure(
         RuntimeError("CUDA error: device-side assert triggered"), cuda=False
     )
+
+
+def test_alignment_failure_has_readable_reason_and_batch_continues(folder, monkeypatch):
+    from scripts.asr.alignment import AlignmentContractError
+
+    src, _, run = folder
+    audio(src / "a.wav", 1)
+    audio(src / "b.wav", 2)
+    original = pipeline.run_file
+
+    def run_file(path, *args):
+        if path.name == "a.wav":
+            raise AlignmentContractError("第 1 片拆分重试后仍异常")
+        return original(path, *args)
+
+    monkeypatch.setattr(pipeline, "run_file", run_file)
+    report = run(1)
+    failed, success = report["items"]
+    assert report["error"] is None
+    assert failed["status"] == "failed" and "manifest" not in failed
+    assert "未发布结果" in failed["reason"] and "拆分重试" in failed["reason"]
+    assert "AlignmentContractError" not in failed["reason"]
+    assert success["status"] == "published"

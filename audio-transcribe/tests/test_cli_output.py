@@ -245,3 +245,23 @@ def test_benchmark_freezes_execution_arguments():
         assert (run["batch_size"], run["cpu_threads"]) == (3, 5)
     with pytest.raises(ValueError, match="differs"):
         benchmark.resolve_config(benchmark.parse_args(["--batch-size", "4"]), config)
+
+
+def test_known_alignment_failure_is_explained(tmp_path, monkeypatch, capsys):
+    from scripts.asr.alignment import AlignmentContractError
+
+    def fail(*args, **kwargs):
+        raise AlignmentContractError("Cohere 第 2 片拆分重试后仍异常")
+
+    monkeypatch.setattr(transcribe, "run_transcribe", fail)
+    assert transcribe.main(["audio.wav", "--data-dir", str(tmp_path)]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert (
+        "audio.wav" in output.err
+        and "未发布结果" in output.err
+        and "第 2 片" in output.err
+    )
+    log = Path(output.err.split("Full log: ")[1].strip()).read_text(encoding="utf8")
+    assert "拆分重试" in log
+    assert "Traceback" not in log + output.err
