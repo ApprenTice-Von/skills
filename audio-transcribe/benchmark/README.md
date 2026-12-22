@@ -93,6 +93,8 @@ worker 启动必须在 30 秒内返回协议握手。warmup 和正式 run 的响
 
 正式 wall time 从读取 WAV 头前计到收到 worker 响应，包含实际转写、诊断和转写验收，不含模型预热和报告评分。`provider_stage_seconds` 从原生切片完成计到正文拼接完成，不含后续诊断统计与整段验收。
 
+两个模型均与生产共用[异常分片重试](../references/ARCHITECTURE.md#cohere-异常分片重试)。计时和 `batch_count` 包含重试，切点和片数按替换后的子片统计。未解决的原始片计入 `alignment_errors`，诊断保留候选文本，`transcript_acceptance` 标为 `alignment_error`。
+
 默认每段音频由两个模型各测一次，分别列在各自的表格中。Markdown 的 Runs 列记录该模型、语言、时长组合的成功次数。只有一次成功时直接显示实测值；多次成功时标注 median，耗时、RTF、参考错误率和标点数分别取中位数。需要评估波动时，用新报告路径筛选对应组合并增加重复次数。
 
 JSON 保留冻结 config、原始 run、失败、预热、session、环境、模型 revision、wall/Provider stage 和 RTF。报告级 `reference_set` 固定 manifest、音频和规范化 reference 摘要；每个正式 run 记录 `audio_sha256`，每个成功 run 记录以 reference 为分母的 `reference_comparison`。报告与 reference manifest 都只支持当前结构，不包含内部 schema 版本。“测试设备”中的物理内存和 GPU 总显存仅表示硬件容量。

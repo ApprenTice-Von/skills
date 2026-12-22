@@ -24,6 +24,9 @@ ALIGNMENT_POLICY: Final = {
 class AlignmentContractError(RuntimeError):
     """Provider text and timestamp items violate the alignment contract."""
 
+    def user_message(self) -> str:
+        return f"转写与时间戳未通过校验，本次未发布结果。{self}"
+
 
 class AlignmentEndOutOfBoundsError(AlignmentContractError):
     """An otherwise valid alignment item extends past the audio end."""
