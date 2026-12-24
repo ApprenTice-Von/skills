@@ -6,7 +6,7 @@
 
 ## 已确认的边界决策
 
-- `audio-transcribe`：在隔离环境实测无用后移除 `librosa` / `soundfile` 及其间接依赖；`benchmark/` 移除旧切分与旧模型残留，**保留核心 CER/WER 计算与耗时/RTF 等基本测量**（是否进一步裁剪硬件指纹、持久 RPC worker 与重型参考文本校验层列于文末待确认项）。
+- `audio-transcribe`：在隔离环境实测无用后移除 `librosa` / `soundfile` 及其间接依赖；`benchmark/` 保留核心 CER/WER 计算、耗时/RTF/显存测量与公版样本/固定参考文本，移除旧切分、旧模型残留及重型外围脚手架。
 - `bili-audiosummary`：移除 `.superseded` 旧总结事务归档与文件锁（`job_lock`）。
 - `subtitle-creator`：放宽当前“严格等长且固定标点才能切分”的保守限制。
 
@@ -33,8 +33,9 @@
 3. **清理死代码、重复对齐扫描与碎片化 setup 模块**
    - 删除 `TranscriptWord`、`CleanupReport.validate()`、`AlignmentEndOutOfBoundsError`、`load_verified_result`、旧 `k2` 残留；将 15 行 `model_artifacts.py` 合并至 `model_identity.py`。
    - 消除紧邻重复 `validate_alignment` 扫描与 Cohere 永不触发的 `probability` 聚合；合并 `scripts/setup/` 5 个模块为单脚本并在进程内直接调用 `snapshot_download`。
-4. **清理 `benchmark/` 明确残留并精简测试套件**
-   - 移除 `benchmark/report.py` 中早已淘汰旧字段的显式拒绝残留与旧切分/旧模型相关痕迹；保留核心 CER/WER 计算与耗时/RTF 测量。
+4. **瘦身 `benchmark/` 并精简测试套件**
+   - **保留核心测量**：完整保留 `metrics.py` 的 CER/WER 归一化与评分、`cohere.py` 的耗时/RTF/显存统计、`prepare_audio.py` 的 4/16/64 分钟样本制备、固定 `references/` 文本及简明 JSON/Markdown 报告输出。
+   - **移除外围脚手架与残留**：删除旧切分/旧模型报告字段残留、跨机硬件指纹锁（`winreg`/`GlobalMemoryStatusEx`/`nvidia-smi`）、自定义 `@@benchmark-worker@@` 持久 RPC 进程协议（改为按模型顺序进程内加载/释放或轻量单次调用）、467 行断点续跑强反序列化校验器、324 行参考文本深度审计层及 851 行配套参考文本测试；将 `TranscriptionTrace` 非异常诊断分支从生产推理代码 `scripts/asr/cohere.py` 中解耦。
    - 精简 `tests/`（删除白盒调用次数计数、日志顺序 hook、静态 `pyproject.toml` 镜像、全 Mock setup 测试及随 `workspace` 移除失效的变异测试）。
    - 备注：`packages/audio-transcribe-contract` 内 `_validate_shape` 与手写校验重复及 `vad_parameters: {}` 留待下次合同升级一并清理。
 
@@ -76,7 +77,6 @@
 
 ## 待确认项
 
-- **`audio-transcribe/benchmark/` 瘦身粒度**：已确定保留核心 CER/WER 计算与耗时/RTF 测量、移除旧切分/旧模型残留；待确认是否进一步将重型外围设施（硬件指纹跨机阻断、自定义 `@@benchmark-worker@@` 持久 RPC 进程协议、324 行参考文本审计层与 851 行配套测试）简化为轻量进程内评测脚本。
 - **`article-format-correction` Step 9 占位符边界**：待确认行内代码/公式与全角标点间的多余空格（如 `` `Python` 。``）是否需要纳入检查。
 
 ## 验证与常驻文档同步
