@@ -28,7 +28,9 @@ class Issue:
 
 
 CJK_CHAR = r"\u4e00-\u9fff\u3400-\u4dbf"
-CJK_RE = re.compile(f"[{CJK_CHAR}]")
+# Placeholders preserve column offsets while distinguishing inline content from structural syntax.
+STRUCTURAL_PLACEHOLDER = "\u0000"
+CONTENT_PLACEHOLDER = "\u0001"
 
 # Rules checked on prose text (after masking code, math, links/URLs, HTML).
 SPACE_CJK_LATIN_RE = re.compile(
@@ -59,11 +61,9 @@ REF_DEF_RE = re.compile(
     r"^[ ]{0,3}\[(?P<label>[^\]\n]+)\]:[ \t]*(?P<target><[^>\n]+>|\S+)(?:[ \t]+.*)?$"
 )
 
-# Inline math: single $ ... $ (not $$ ... $$ and not escaped \$).
-INLINE_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\$)(?P<body>[^$\n]+?)(?<!\\)\$(?!\$)")
-
 # URLs & HTML tags to mask before prose checks.
 URL_RE = re.compile(r"https?://[^\s<>)\]]+")
+BARE_URL_TAIL_RE = re.compile(r"://[^\s<>)\]]+")
 HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?/?>")
 
 PROPER_NOUNS: dict[str, str] = {
@@ -88,7 +88,11 @@ PROPER_NOUNS: dict[str, str] = {
 }
 
 # Only flag clearly wrong casing forms when the exact token is not already canonical.
-PROPER_NOUN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z][A-Za-z0-9.]*)(?![A-Za-z0-9_./-])")
+# Allow internal dots (e.g. Node.js, github.com) while allowing sentence-ending periods (e.g. github.).
+PROPER_NOUN_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)*)"
+    r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_/-])"
+)
 
 UNIDIOMATIC_ABBR: dict[str, tuple[str, Severity]] = {
     "Ts": ("TypeScript", "warning"),
@@ -138,8 +142,30 @@ def _collect_fenced_lines(
     return fenced_lines, issues
 
 
+def _is_unescaped(text: str, index: int) -> bool:
+    backslashes = 0
+    pos = index - 1
+    while pos >= 0 and text[pos] == "\\":
+        backslashes += 1
+        pos -= 1
+    return backslashes % 2 == 0
+
+
+def _find_unescaped_double_dollars(text: str) -> list[int]:
+    positions: list[int] = []
+    i = 0
+    n = len(text)
+    while i + 1 < n:
+        if text[i] == "$" and text[i + 1] == "$" and _is_unescaped(text, i):
+            positions.append(i)
+            i += 2
+            continue
+        i += 1
+    return positions
+
+
 def _collect_display_math_lines(lines: list[str], fenced_lines: set[int], offset: int) -> set[int]:
-    """Return 1-based line numbers inside $$ ... $$ display math blocks."""
+    """Return 1-based line numbers occupied purely by $$ ... $$ display math blocks."""
     math_lines: set[int] = set()
     in_block = False
     for idx in range(offset, len(lines)):
@@ -147,12 +173,22 @@ def _collect_display_math_lines(lines: list[str], fenced_lines: set[int], offset
         if line_no in fenced_lines:
             continue
         stripped = lines[idx].strip()
+        if in_block:
+            math_lines.add(line_no)
+            if stripped == "$$" or (
+                stripped.endswith("$$") and _is_unescaped(stripped, len(stripped) - 2)
+            ):
+                in_block = False
+            continue
         if stripped.startswith("$$"):
-            math_lines.add(line_no)
-            if stripped == "$$" or not stripped.endswith("$$") or len(stripped) == 2:
-                in_block = not in_block
-        elif in_block:
-            math_lines.add(line_no)
+            positions = _find_unescaped_double_dollars(stripped)
+            if len(positions) == 1:
+                math_lines.add(line_no)
+                in_block = True
+            elif len(positions) == 2 and positions[1] + 2 == len(stripped):
+                math_lines.add(line_no)
+            elif len(positions) % 2 == 1:
+                in_block = True
     return math_lines
 
 
@@ -260,10 +296,9 @@ def _check_tables(
     return issues
 
 
-def _mask_inline_code(line: str) -> tuple[str, list[tuple[int, int]]]:
-    """Replace inline code spans with spaces of equal length so column indices stay exact."""
+def _mask_inline_code(line: str) -> str:
+    """Replace inline code spans with content placeholders of equal length so column offsets stay exact."""
     chars = list(line)
-    spans: list[tuple[int, int]] = []
     i = 0
     n = len(line)
     while i < n:
@@ -285,15 +320,14 @@ def _mask_inline_code(line: str) -> tuple[str, list[tuple[int, int]]]:
                 close_pos = line.find("`" * ticks, after)
             if close_pos != -1:
                 end = close_pos + ticks
-                spans.append((i, end))
                 for k in range(i, end):
-                    chars[k] = "\u0000"
+                    chars[k] = CONTENT_PLACEHOLDER
                 i = end
                 continue
             i = j
             continue
         i += 1
-    return "".join(chars), spans
+    return "".join(chars)
 
 
 def _is_likely_currency(line: str, start: int, end: int) -> bool:
@@ -312,6 +346,14 @@ class _InlineLinkSpan:
     dest_start: int
     dest_end: int
     raw_dest: str
+
+
+@dataclass(frozen=True)
+class _MathSpan:
+    start: int
+    end: int
+    body: str
+    is_display: bool
 
 
 def _parse_unbracketed_spaced_target(
@@ -400,6 +442,98 @@ def _parse_inline_link_target(state: StateInline, open_paren: int) -> _InlineLin
     return _parse_unbracketed_spaced_target(src, open_paren, dest_start, maximum)
 
 
+def _bare_url_rule(state: StateInline, silent: bool) -> bool:
+    """Consume bare http(s)://... URLs before math scanning so `$` in URLs cannot open math."""
+    pos = state.pos
+    src = state.src
+    if src[pos] != ":" or not src.startswith("://", pos):
+        return False
+
+    scheme_start = -1
+    if pos >= 5 and src[pos - 5 : pos] == "https":
+        scheme_start = pos - 5
+    elif pos >= 4 and src[pos - 4 : pos] == "http":
+        scheme_start = pos - 4
+    else:
+        return False
+
+    if scheme_start > 0:
+        prev = src[scheme_start - 1]
+        if prev.isascii() and (prev.isalnum() or prev == "_"):
+            return False
+
+    match = BARE_URL_TAIL_RE.match(src, pos, state.posMax)
+    if match is None:
+        return False
+    state.pos = match.end()
+    return True
+
+
+def _inline_math_rule(state: StateInline, silent: bool) -> bool:
+    """Parse `$...$` and inline `$$...$$` left-to-right so math and links never interfere."""
+    pos = state.pos
+    src = state.src
+    maximum = state.posMax
+    if src[pos] != "$" or not _is_unescaped(src, pos):
+        return False
+
+    base = state.env.get("base_offset", 0)
+
+    # Inline single-line display math `$$...$$`
+    if pos + 1 < maximum and src[pos + 1] == "$":
+        search = pos + 2
+        while search + 1 < maximum:
+            close_pos = src.find("$$", search, maximum)
+            if close_pos == -1:
+                return False
+            if _is_unescaped(src, close_pos):
+                if close_pos == pos + 2:
+                    return False
+                body = src[pos + 2 : close_pos]
+                if not silent:
+                    state.env["math_spans"].append(
+                        _MathSpan(
+                            start=base + pos,
+                            end=base + close_pos + 2,
+                            body=body,
+                            is_display=True,
+                        )
+                    )
+                state.pos = close_pos + 2
+                return True
+            search = close_pos + 2
+        return False
+
+    # Single-dollar inline math `$...$`
+    search = pos + 1
+    while search < maximum:
+        close_pos = src.find("$", search, maximum)
+        if close_pos == -1:
+            return False
+        if not _is_unescaped(src, close_pos):
+            search = close_pos + 1
+            continue
+        if close_pos + 1 < maximum and src[close_pos + 1] == "$":
+            # Adjacent `$$` cannot close a single-dollar span.
+            return False
+        end = close_pos + 1
+        if close_pos == pos + 1 or _is_likely_currency(src, pos, end):
+            return False
+        body = src[pos + 1 : close_pos]
+        if not silent:
+            state.env["math_spans"].append(
+                _MathSpan(
+                    start=base + pos,
+                    end=base + end,
+                    body=body,
+                    is_display=False,
+                )
+            )
+        state.pos = end
+        return True
+    return False
+
+
 def _inline_link_rule(state: StateInline, silent: bool) -> bool:
     if state.src[state.pos] != "[":
         return False
@@ -456,6 +590,7 @@ def _inline_image_rule(state: StateInline, silent: bool) -> bool:
                 )
                 nested_env = {
                     "inline_links": state.env["inline_links"],
+                    "math_spans": state.env["math_spans"],
                     "base_offset": base + label_start,
                 }
                 state.md.inline.parse(state.src[label_start:label_end], state.md, nested_env, [])
@@ -464,30 +599,35 @@ def _inline_image_rule(state: StateInline, silent: bool) -> bool:
     return _md_image(state, silent)
 
 
-def _build_inline_link_parser() -> MarkdownIt:
+def _build_inline_parser() -> MarkdownIt:
     parser = MarkdownIt()
+    parser.inline.ruler.after("backticks", "bare_url", _bare_url_rule)
+    parser.inline.ruler.after("bare_url", "math_inline", _inline_math_rule)
     parser.inline.ruler.at("link", _inline_link_rule)
     parser.inline.ruler.at("image", _inline_image_rule)
     return parser
 
 
-_INLINE_LINK_PARSER = _build_inline_link_parser()
+_INLINE_PARSER = _build_inline_parser()
 
 
-def _extract_inline_links(line: str) -> list[_InlineLinkSpan]:
-    env: dict[str, object] = {"inline_links": [], "base_offset": 0}
-    _INLINE_LINK_PARSER.parseInline(line, env)
+def _extract_inline_spans(line: str) -> tuple[list[_InlineLinkSpan], list[_MathSpan]]:
+    env: dict[str, object] = {"inline_links": [], "math_spans": [], "base_offset": 0}
+    _INLINE_PARSER.parseInline(line, env)
     links = env["inline_links"]
+    math_spans = env["math_spans"]
     assert isinstance(links, list)
+    assert isinstance(math_spans, list)
     links.sort(key=lambda item: item.paren_start)
-    return links
+    math_spans.sort(key=lambda item: item.start)
+    return links, math_spans
 
 
 def _check_line(line: str, line_no: int, display_path: str) -> list[Issue]:
     issues: list[Issue] = []
 
     # Step 1: mask inline code spans (preserving string length & column offsets).
-    no_code, _ = _mask_inline_code(line)
+    no_code = _mask_inline_code(line)
 
     # Step 2: check reference definition link target angle brackets.
     ref_match = REF_DEF_RE.match(no_code)
@@ -508,9 +648,13 @@ def _check_line(line: str, line_no: int, display_path: str) -> list[Issue]:
             )
         return issues
 
-    # Step 3: check inline links/images angle brackets via MarkdownIt, and mask link targets.
+    # Step 3: parse inline links/images and math spans together in a single left-to-right pass
+    # so `$dp[i](j)$` is never misparsed as a link, `$` inside URLs/link targets cannot open math,
+    # and math inside link/image labels is still checked and masked.
+    link_spans, math_spans = _extract_inline_spans(line)
     masked_chars = list(no_code)
-    for span in _extract_inline_links(line):
+
+    for span in link_spans:
         dest = span.raw_dest
         if dest and not (dest.startswith("<") and dest.endswith(">")):
             col = span.dest_start + 1
@@ -527,39 +671,37 @@ def _check_line(line: str, line_no: int, display_path: str) -> list[Issue]:
             )
         # Mask the `(inner)` part so URLs / file paths inside links are not checked as prose.
         for k in range(span.paren_start, span.paren_end):
-            masked_chars[k] = "\u0000"
+            masked_chars[k] = CONTENT_PLACEHOLDER
 
-    after_links = "".join(masked_chars)
-
-    # Step 4: check inline math delimiter spaces, then mask inline math spans.
-    math_chars = list(after_links)
-    for m in INLINE_MATH_RE.finditer(after_links):
-        if _is_likely_currency(after_links, m.start(), m.end()):
-            continue
-        body = m.group("body")
-        if body.startswith((" ", "\t")) or body.endswith((" ", "\t")):
+    for mspan in math_spans:
+        if not mspan.is_display and (
+            mspan.body.startswith((" ", "\t")) or mspan.body.endswith((" ", "\t"))
+        ):
             issues.append(
                 Issue(
                     path=display_path,
                     line=line_no,
-                    column=m.start() + 1,
+                    column=mspan.start + 1,
                     severity="error",
                     rule="math-delimiter-space",
                     message="行内公式定界符 `$` 与公式内容之间不得有空格",
-                    snippet=f"{m.group(0)} → ${body.strip()}$",
+                    snippet=f"${mspan.body}$ → ${mspan.body.strip()}$",
                 )
             )
-        for k in range(m.start(), m.end()):
-            math_chars[k] = "\u0000"
+        for k in range(mspan.start, mspan.end):
+            masked_chars[k] = CONTENT_PLACEHOLDER
 
-    prose = "".join(math_chars)
+    prose = "".join(masked_chars)
 
-    # Step 5: mask bare URLs and HTML tags.
+    # Step 5: mask bare URLs (content) and HTML tags (structural).
+    # Mask HTML tags after URLs so tags containing URL attributes remain structural placeholders.
     prose_chars = list(prose)
-    for pattern in (URL_RE, HTML_TAG_RE):
-        for m in pattern.finditer(prose):
-            for k in range(m.start(), m.end()):
-                prose_chars[k] = "\u0000"
+    for m in URL_RE.finditer(prose):
+        for k in range(m.start(), m.end()):
+            prose_chars[k] = CONTENT_PLACEHOLDER
+    for m in HTML_TAG_RE.finditer(prose):
+        for k in range(m.start(), m.end()):
+            prose_chars[k] = STRUCTURAL_PLACEHOLDER
     prose = "".join(prose_chars)
 
     # Step 6: forbidden punctuation & full-width space.
@@ -614,12 +756,12 @@ def _check_line(line: str, line_no: int, display_path: str) -> list[Issue]:
     # Strip Markdown structural prefixes (list markers, headings, blockquotes) before checking.
     prefix_match = re.match(r"^[ \t]*(?:[>#*+-]+[ \t]+|\d+\.[ \t]+)+", prose)
     prefix_len = prefix_match.end() if prefix_match else 0
-    body_for_fw = ("\u0000" * prefix_len) + prose[prefix_len:]
+    body_for_fw = (STRUCTURAL_PLACEHOLDER * prefix_len) + prose[prefix_len:]
 
     for m in FULLWIDTH_SPACE_BEFORE_RE.finditer(body_for_fw):
-        # Skip if preceding non-space char is a placeholder for code/math/link or table pipe.
+        # Skip only structural boundaries (leading Markdown prefixes, HTML tags, table pipes).
         prev_idx = m.start() - 1
-        if prev_idx >= 0 and body_for_fw[prev_idx] in ("\u0000", "|"):
+        if prev_idx >= 0 and body_for_fw[prev_idx] in (STRUCTURAL_PLACEHOLDER, "|"):
             continue
         issues.append(
             Issue(
@@ -634,7 +776,7 @@ def _check_line(line: str, line_no: int, display_path: str) -> list[Issue]:
         )
     for m in FULLWIDTH_SPACE_AFTER_RE.finditer(body_for_fw):
         next_idx = m.end()
-        if next_idx < len(body_for_fw) and body_for_fw[next_idx] in ("\u0000", "|"):
+        if next_idx < len(body_for_fw) and body_for_fw[next_idx] in (STRUCTURAL_PLACEHOLDER, "|"):
             continue
         issues.append(
             Issue(

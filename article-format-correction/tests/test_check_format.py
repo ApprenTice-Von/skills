@@ -55,6 +55,45 @@ def test_fullwidth_and_forbidden_punctuation() -> None:
     assert rules.count("no-space-fullwidth") == 2
 
 
+def test_fullwidth_spacing_flags_inline_content_and_exempts_structure() -> None:
+    bad_doc = """`Python` 。
+「 `Python` 」
+$x$ ， $y$
+[示例](<https://example.com>) 。
+![图](<./fig.png>) 。
+参考 https://example.com 。
+见： https://example.com
+"""
+    issues = check_text(bad_doc)
+    assert [(i.line, i.rule) for i in issues] == [
+        (1, "no-space-fullwidth"),
+        (2, "no-space-fullwidth"),
+        (2, "no-space-fullwidth"),
+        (3, "no-space-fullwidth"),
+        (3, "no-space-fullwidth"),
+        (4, "no-space-fullwidth"),
+        (5, "no-space-fullwidth"),
+        (6, "no-space-fullwidth"),
+        (7, "no-space-fullwidth"),
+    ]
+
+    clean_doc = """# 「标题」
+
+- 「列表项」
+> 「引用」
+1. 「有序条目」
+
+| 列一 | 列二 |
+| --- | --- |
+| 「值」 | `Python`。 |
+
+<span> 「标签内容」 </span>
+<a href="https://example.com"> 「链接」 </a>
+「`Python`」、$x$，$y$、[示例](<https://example.com>)。
+"""
+    assert check_text(clean_doc) == []
+
+
 def test_halfwidth_punct_in_cjk() -> None:
     issues = check_text("第一项,第二项;第三项!还有(括号)和英文句 Hello, world.")
     rules = [i.rule for i in issues]
@@ -99,6 +138,49 @@ def test_link_angle_brackets_handles_parens_and_escaped_brackets() -> None:
     ]
 
 
+def test_inline_math_links_and_dollar_urls_do_not_interfere() -> None:
+    clean_doc = """状态转移为 $dp[i](j) = dp[i-1](k)$，不应误报链接。
+参考 [链接一](<https://example.com/$1>) 和 [链接二](<https://example.com/$2>) 以及 [公式 $dp[i](j)$](<https://example.com/$3>)。
+裸链接 https://example.com/$1 和参考https://example.com/$2 也不应被误判为公式。
+相对路径 [脚本](<./$1.sh>) 与 [脚本二](<./$2.sh>) 同样互不干扰。
+图片 ![公式 $x+1$](<./fig/$1.png>) 中的公式与路径也不干扰。
+价格 $100 与公式 $dp[i](j)$ 同行不互相干扰。
+"""
+    assert check_text(clean_doc) == []
+
+    bad_doc = """参考 [a](https://example.com/$1) 和 [b](https://example.com/$2)。
+点击 [公式 $ x + 1 $](https://example.com/$3) 查看详情。
+"""
+    issues = check_text(bad_doc)
+    assert [(i.line, i.rule, i.snippet) for i in issues] == [
+        (1, "link-angle-brackets", "(https://example.com/$1) → (<https://example.com/$1>)"),
+        (1, "link-angle-brackets", "(https://example.com/$2) → (<https://example.com/$2>)"),
+        (2, "math-delimiter-space", "$ x + 1 $ → $x + 1$"),
+        (2, "link-angle-brackets", "(https://example.com/$3) → (<https://example.com/$3>)"),
+    ]
+
+
+def test_display_math_closing_at_line_end_and_same_line_prose() -> None:
+    doc = """$$
+dp_i = dp_{i-1} + dp_{i-2} $$
+块后使用Python需要检查。
+
+$$dp[i](j)$$ 同行使用Python也要检查。
+$$a$$ 使用Python $$b$$ 同样检查。
+后续行使用Python不应被吞掉。
+"""
+    issues = check_text(doc)
+    assert [(i.line, i.rule) for i in issues] == [
+        (3, "space-cjk-latin"),
+        (3, "space-cjk-latin"),
+        (5, "space-cjk-latin"),
+        (5, "space-cjk-latin"),
+        (6, "space-cjk-latin"),
+        (7, "space-cjk-latin"),
+        (7, "space-cjk-latin"),
+    ]
+
+
 def test_math_delimiter_space_and_currency_exemption() -> None:
     doc = "公式 $ x + 1 $ 有空格，但价格 $100 和 $200 不是公式，正确公式是 $x+1$。"
     issues = check_text(doc)
@@ -115,6 +197,22 @@ def test_proper_nouns_and_unidiomatic_abbr() -> None:
     assert ("proper-noun-case", "error", "markdown") in by_rule
     assert ("unidiomatic-abbr", "warning", "Ts") in by_rule
     assert ("unidiomatic-abbr", "warning", "h5") in by_rule
+
+
+def test_proper_nouns_sentence_end_period_and_path_boundaries() -> None:
+    bad_doc = "I use github. I also like python. Try node.js."
+    issues = check_text(bad_doc)
+    assert [(i.rule, i.snippet) for i in issues] == [
+        ("proper-noun-case", "github"),
+        ("proper-noun-case", "python"),
+        ("proper-noun-case", "node.js"),
+    ]
+
+    clean_doc = (
+        "Node.js works well. Visit github.com or open python.py, "
+        "./github, github/repo, obj.python, and my-github."
+    )
+    assert check_text(clean_doc) == []
 
 
 def test_unclosed_code_fence_and_table_column_mismatch() -> None:
