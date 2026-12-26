@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from math import ceil
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -73,15 +74,15 @@ class Cohere:
         items: list[AlignmentItem] = []
         chunk_end_samples: list[int] = []
         chunk_end_items: list[int] = []
-        batch_count = 0
+        batch_count = ceil(len(parts) / size)
         alignment_errors = 0
         unaligned_words = 0
         offset = 0
-        for batch_start in range(0, len(parts), size):
-            batch_count += 1
-            batch = parts[batch_start : batch_start + size]
-            for part, row in zip(batch, self.runtime.infer(batch), strict=True):
-                alignment_errors += int(bool(row["alignment_error"]))
+        for resolved, error in self.runtime.infer_chunks(parts):
+            if len(resolved) > 1:
+                batch_count += ceil(len(resolved) / size)
+            alignment_errors += int(error is not None)
+            for part, row in resolved:
                 unaligned_words += len(row["unaligned_words"])
                 texts.append(row["text"])
                 for word in row["chunks"]:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+from collections.abc import Iterator
 from importlib.metadata import distribution
 from pathlib import Path
 from typing import Any
@@ -12,8 +14,13 @@ from scripts.asr.alignment import (
     AlignedTranscript,
     AlignmentContractError,
     AlignmentItem,
+    source_character_owners,
 )
 from scripts.asr.decode import SAMPLE_RATE
+from scripts.process_logging import get_logger
+
+logger = get_logger(__name__)
+_LOOP = re.compile(r"(.{1,8}?)\1{7,}")
 
 COMMIT = "7e9e270f4cc745639346a7a334924d672c1866fd"
 MODELS = {
@@ -75,7 +82,63 @@ def execution_policy(
         "batch_size": batch_size or (16 if gpu else 8),
         "cpu_threads": cpu_threads or min(4 if gpu else 24, os.cpu_count() or 1),
         "seed": 0,
+        "chunk_retry": {
+            "mode": "bisect_once_min_energy",
+            "center_percent": [40, 60],
+            "window_samples": 1280,
+            "step_samples": 160,
+            "triggers": [
+                "replacement_character",
+                "alignment",
+                "coverage",
+                "no_eos_loop",
+            ],
+            "loop_pattern": _LOOP.pattern,
+        },
     }
+
+
+def _chunk_error(row: dict[str, Any]) -> str | None:
+    if "\ufffd" in row["text"]:
+        return "转写含替换字符 U+FFFD"
+    if error := row["alignment_error"]:
+        logger.debug("Cohere 对齐诊断：%s", error)
+        if "frames are too few for" in str(error):
+            return "音频帧数不足，无法为生成的文字分配时间戳"
+        if str(error).startswith("Infeasible word boundary"):
+            return "无法按原文顺序确定词的时间边界"
+        return "模型未能完成时间戳对齐"
+    if row["unaligned_words"]:
+        return f"有 {len(row['unaligned_words'])} 个文字项未对齐"
+    if row.get("no_eos") and _LOOP.search(row["text"]):
+        return "生成未正常结束且出现连续重复"
+    try:
+        source_character_owners(
+            AlignedTranscript(
+                row["text"],
+                tuple(AlignmentItem(w["text"], *w["timestamp"]) for w in row["chunks"]),
+            )
+        )
+    except AlignmentContractError as exc:
+        logger.debug("Cohere 分片字符覆盖校验失败：%s", exc)
+        return "转写文字与时间戳不匹配"
+    return None
+
+
+def _bisect(part: Any, policy: dict[str, Any]) -> list[Any]:
+    import numpy as np
+
+    low, high = policy["center_percent"]
+    half = policy["window_samples"] // 2
+    centers = range(
+        max(half, len(part) * low // 100),
+        min(len(part) - half + 1, len(part) * high // 100),
+        policy["step_samples"],
+    )
+    if not centers:
+        return []
+    cut = min(centers, key=lambda i: float(np.mean(part[i - half : i + half] ** 2)))
+    return [part[:cut], part[cut:]]
 
 
 class CohereRuntime:
@@ -123,9 +186,13 @@ class CohereRuntime:
             texts = processor.decode(generated.sequences, skip_special_tokens=True)
             logits = generated.alignment_logits
             cpu_logits = type(logits)(**{k: v.cpu() for k, v in logits.items()})
-            return processor.align_word_timestamps(
+            rows = processor.align_word_timestamps(
                 texts, cpu_logits, attention_mask, language=None
             )
+            eos = self.model.generation_config.eos_token_id
+            for row, ids in zip(rows, generated.sequences.tolist(), strict=True):
+                row["no_eos"] = eos not in ids
+            return rows
 
     def split(self, samples: Any) -> list[Any]:
         import torch
@@ -144,22 +211,70 @@ class CohereRuntime:
             raise ValueError("Cohere 原生切片未覆盖全部采样")
         return parts
 
+    def _batches(self, parts: list[Any]) -> Iterator[tuple[Any, dict[str, Any]]]:
+        size = self.config["batch_size"]
+        for start in range(0, len(parts), size):
+            batch = parts[start : start + size]
+            yield from zip(batch, self.infer(batch), strict=True)
+
+    def _resolve_chunk(
+        self,
+        part: Any,
+        row: dict[str, Any],
+        number: int,
+        offset: int,
+    ) -> tuple[list[tuple[Any, dict[str, Any]]], str | None]:
+        reason = _chunk_error(row)
+        if not reason:
+            return [(part, row)], None
+
+        detail = (
+            f"Cohere 第 {number} 片（{offset / SAMPLE_RATE:.2f}–"
+            f"{(offset + len(part)) / SAMPLE_RATE:.2f} 秒）：{reason}"
+        )
+        result = [(part, row)]
+        children = _bisect(part, self.config["chunk_retry"])
+        if children:
+            logger.info(
+                "%s，拆分重试一次，切点 %.3f 秒",
+                detail,
+                (offset + len(children[0])) / SAMPLE_RATE,
+            )
+            result = list(self._batches(children))
+            for index, (_, child) in enumerate(result, 1):
+                failure = _chunk_error(child)
+                if failure:
+                    detail += f"。拆分重试后第 {index} 个子片仍异常：{failure}"
+                    break
+            else:
+                if any(child["chunks"] for _, child in result):
+                    return result, None
+                detail += "。拆分重试后没有可用的时间戳"
+        else:
+            detail += "。片段过短，无法拆分重试"
+        return result, detail
+
+    def infer_chunks(
+        self, parts: list[Any]
+    ) -> Iterator[tuple[list[tuple[Any, dict[str, Any]]], str | None]]:
+        """逐原始片返回最终分片及未解决的对齐错误。"""
+        offset = 0
+        for number, (part, row) in enumerate(self._batches(parts), 1):
+            yield self._resolve_chunk(part, row, number, offset)
+            offset += len(part)
+
     def transcribe(self, samples: Any) -> AlignedTranscript:
         import torch
 
         torch.manual_seed(self.config["seed"])
         parts = self.split(samples)
-        size = self.config["batch_size"]
         texts: list[str] = []
         items: list[AlignmentItem] = []
         offset = 0
-        for start in range(0, len(parts), size):
-            batch = parts[start : start + size]
-            for part, row in zip(batch, self.infer(batch), strict=True):
-                if row["alignment_error"] or row["unaligned_words"]:
-                    raise AlignmentContractError(
-                        f"Cohere 第 {len(texts) + 1} 片有未对齐文字"
-                    )
+        for resolved, error in self.infer_chunks(parts):
+            if error:
+                raise AlignmentContractError(error)
+            for part, row in resolved:
                 texts.append(row["text"])
                 for word in row["chunks"]:
                     word_start, word_end = word["timestamp"]

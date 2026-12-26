@@ -6,6 +6,7 @@ from time import perf_counter
 from typing import Callable, NotRequired, TypedDict
 
 from scripts import pipeline
+from scripts.asr.alignment import AlignmentContractError
 from scripts.asr.errors import NoSpeechDetectedError
 from scripts.process_logging import get_logger
 
@@ -122,6 +123,9 @@ def run_folder(
                 )
             except NoSpeechDetectedError as exc:
                 item.update(status="no_speech", reason=str(exc))
+            except AlignmentContractError as exc:
+                logger.error("%s: %s", path, exc)
+                item.update(status="failed", reason=exc.user_message())
             except Exception as exc:
                 logger.exception("Transcription failed for %s", path)
                 reason = f"{type(exc).__name__}: {exc}"

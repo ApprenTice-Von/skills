@@ -7,6 +7,7 @@
 默认优先使用 Cohere Transcribe 2（CUDA），其次使用 Nano（CPU）。模型自动识别语音。转写保留模型输出的简繁写法、全角字符和上标等字符形式。Lingua 在本地根据转写全文判断主要语种，无法判断时标为 `und`。
 
 - 输入音频必须已存在于本地；本 Skill 不下载媒体，也不修改其他 Skill 的结果。
+- Cohere 完整版和 Nano 都会对[异常分片拆分重试一次](references/ARCHITECTURE.md#cohere-异常分片重试)。仍无法对齐时报告失败，目录转写继续处理其余文件。
 - 公共结果由 `manifest.json` 和 `transcript.json` 组成，可一起复制或移动，无需携带日志或原音频。`manifest.json` 是唯一公开入口，只读且必须通过 `audio_transcribe_contract.load_result()` 验证后读取。
 - 公共格式版本、兼容边界和损坏恢复方式见[架构说明](references/ARCHITECTURE.md#公共-contract-与发布)。
 - 本地模型必须通过安装身份和基本文件结构校验，详见[模型安装](references/ERROR-HANDLING.md#模型安装)。

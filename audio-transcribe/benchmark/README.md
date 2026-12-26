@@ -20,6 +20,12 @@ uv run --no-sync python -m benchmark.prepare_audio --pin-sha256
 
 工具使用项目打包的 FFmpeg 生成 16 kHz 单声道 PCM WAV，再用 benchmark 专用 Silero VAD 为 4、16、64 分钟的嵌套前缀选择截点。每档从音频开头累计，达到目标时若处于静音就直接切分，若仍在说话就顺延到该段语音结束。实际时长记录在 `samples.json` 的 `actual_seconds`，RTF 按 WAV 实际时长计算。默认 300 秒范围内没有安全边界则停止，可用 `--lookahead-seconds` 增大范围。生成文件和原始音频位于被忽略的 `benchmark/data/`。
 
+## 短音频回归样本
+
+[huihui.wav](fixtures/huihui.wav) 是 [Cohere 讨论 #25](https://huggingface.co/CohereLabs/cohere-transcribe-2.0/discussions/25) 的合成音频附件。Windows SAPI 的 Microsoft Huihui Desktop 以 Rate 9 朗读“淅淅沥沥，叮叮咚咚，噼里啪啦，稀里哗啦，叽叽喳喳。”文件为 16 kHz 单声道 16 位 PCM，共 40440 个样本，时长 2.5275 秒。SHA-256 为 `afea63bb5ab4e89ceef79185107fa8cb89e9597bdca7f7b35640247c917704ff`。复测直接读取仓库中的固定 WAV。
+
+该样本用于观察重复循环、非法 UTF-8 和重试耗尽时的处理，详见[调查记录](../docs/active/cohere-generation-investigation.md#huihui-合成语音复现)。当前 benchmark 命令不运行该样本。它独立于长音频矩阵，不计入 RTF 或 CER/WER 汇总。
+
 ## 固定 Reference
 
 提交到 [references/](references/) 的六个 UTF-8 文本片段为中英文 4、16、64 分钟样本提供累积 reference。`manifest.json` 记录作品、作者、朗读者、音频和固定底本 URL 以及各档相对路径。运行期只读这些文件并按请求的档位构造累积参考文本，不生成、修复或改写 reference。
@@ -78,6 +84,8 @@ runner 按 Provider 顺序在进程内加载模型（不启动持久子进程 RP
 ## 计时与报告
 
 正式 wall time 与 RTF 由主 runner（`benchmark/runner.py`）直接计时：从读取 WAV 时长开始到 `Cohere.transcribe()` 返回结束，包含实际转写、诊断和转写验收，不含模型预热和报告评分；`rtf = wall_seconds / audio_seconds`。`provider_stage_seconds` 从原生切片完成计到正文拼接完成，不含后续诊断统计与整段验收。
+
+两个模型均与生产共用[异常分片重试](../references/ARCHITECTURE.md#cohere-异常分片重试)。计时和 `batch_count` 包含重试，切点和片数按替换后的子片统计。未解决的原始片计入 `alignment_errors`，诊断保留候选文本，`transcript_acceptance` 标为 `alignment_error`。
 
 默认每段音频由两个模型各测一次，分别列在各自的表格中。Markdown 的 Runs 列记录该模型、语言、时长组合的成功次数。只有一次成功时直接显示实测值；多次成功时标注 median，耗时、RTF、参考错误率和标点数分别取中位数。需要评估波动时，用新报告路径筛选对应组合并增加重复次数。
 

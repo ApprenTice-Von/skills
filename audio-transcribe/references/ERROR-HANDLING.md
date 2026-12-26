@@ -92,7 +92,8 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 ## Alignment 与空结果
 
 - 完整转写必须包含非空文本和 timestamp item。若没有可识别语音，Python API 抛出 `NoSpeechDetectedError`，本次不发布 manifest。
-- 若时间戳、probability 或字符归属校验最终失败，停止转写并保留错误。检查 Provider 和依赖，不修改产物或放宽校验。
+- Cohere 完整版和 Nano 都会自动对[异常分片重试一次](ARCHITECTURE.md#cohere-异常分片重试)。无法拆分或重试失败时，查看原始片号、时间范围、触发原因和子片诊断。帧数不足可能由模型循环生成过多文字引起，词边界失败表示无法按顺序放置时间边界。可按提示检查对应音频或向用户报告失败，无需反复运行相同命令。
+- 若时间戳、probability 或字符归属校验最终失败，单文件返回 `1`，目录模式记为 `failed` 并继续下一项。Python API 抛出 `AlignmentContractError`。不将异常改判无语音，不修改产物或放宽校验。
 - 保留由标点驱动的分段行为。如果句子输出看起来有误，检查 alignment item 和 segmentation 规则，不得手动编辑已发布的 `transcript.json`。
 - alignment 验证失败时，不得发布 `manifest.json`。
 
@@ -114,7 +115,7 @@ manifest 或正文缺失、损坏时，重新解码并转写，随后先原子�
 
 ## 目录汇总与退出码
 
-目录模式在 stderr 逐文件输出序号、总数、相对路径和状态。开始时显示 `processing`，结束时显示最终状态及耗时。stdout 最后输出一个 JSON 对象。`counts` 给出各状态的路径数，`items` 按处理顺序列出绝对路径 `path` 和 `status`，顶层 `error` 记录整批停止的原因，未提前停止时为 `null`。
+目录模式在 stderr 逐文件输出序号、总数、相对路径和状态。开始时显示 `processing`，结束时显示最终状态及耗时，汇总时列出失败路径和原因。stdout 最后输出一个 JSON 对象。`counts` 给出各状态的路径数，`items` 按处理顺序列出绝对路径 `path` 和 `status`，顶层 `error` 记录整批停止的原因，未提前停止时为 `null`。
 
 顶层 `elapsed_seconds` 从开始扫描计到汇总完成，含配置解析。每项的同名字段记录从处理该文件到返回结果或失败的秒数，包含按需加载模型的时间。未处理项为 `null`。
 

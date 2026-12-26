@@ -33,7 +33,7 @@ uv run --no-sync python -m scripts.transcribe "<local-audio-path>"
 
 批量转写时从 stderr 跟踪进度，单独解析 stdout 的 [JSON 汇总](references/ERROR-HANDLING.md#目录汇总与退出码)。按 `items` 中的 `path` 对应输入。即使退出码为 `1`，也要逐个读取成功项的 `manifest`，分别报告无语音、失败和未处理项及原因。
 
-选定 Provider 后，加载、推理、对齐或发布失败时报告原因，不静默切换模型。
+选定 Provider 后，加载、推理、对齐或发布失败时报告原因，不静默切换模型。Cohere 完整版和 Nano 会自动拆分异常分片并重试一次。若仍失败，报告片号、时间范围和原因，按[对齐失败](references/ERROR-HANDLING.md#alignment-与空结果)处理，不得当作无语音跳过。
 
 ## 读取与校验
 

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
+from scripts.asr.alignment import AlignmentContractError
 from scripts.asr.cohere import add_execution_arguments
 from scripts.asr.errors import NoSpeechDetectedError as NoSpeechDetectedError
 from scripts.batch import BatchReport, run_folder
@@ -19,6 +20,7 @@ from scripts.process_logging import (
     configure_file_logging,
     create_timestamped_log_path,
     filesystem_cli,
+    get_logger,
 )
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 
@@ -53,6 +55,12 @@ def _progress(
 def _print_report(report: BatchReport, log_path: Path) -> int:
     print(json.dumps(report))
     counts = report["counts"]
+    for item in report["items"]:
+        if item["status"] == "failed" and "reason" in item:
+            print(
+                f"Transcription failed: {item['path']} — {item['reason']}",
+                file=sys.stderr,
+            )
     if report["error"]:
         print(f"Batch stopped: {counts['unprocessed']} unprocessed", file=sys.stderr)
     if report["error"] or counts["failed"] or counts["no_speech"]:
@@ -126,6 +134,15 @@ def main(argv: list[str] | None = None) -> int:
                     results_dir=results_dir,
                     log_path=startup_path,
                 )
+        except AlignmentContractError as exc:
+            get_logger(__name__).error("%s: %s", args.audio_path, exc)
+            print(
+                f"Transcription failed: {args.audio_path} — {exc.user_message()}",
+                file=sys.stderr,
+            )
+            if startup_path.is_file():
+                print(f"Full log: {startup_path}", file=sys.stderr)
+            return 1
         except NoSpeechDetectedError as exc:
             print(f"Transcription skipped (no speech): {exc}", file=sys.stderr)
             if startup_path.is_file():
