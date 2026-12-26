@@ -82,6 +82,8 @@ uv run --no-sync python -m scripts.orchestrator run-agy --profile opus --effort 
 ```
 
 - 长提示词或含多行代码块时，使用 `--prompt-file <path>` 或 `--prompt -`（stdin）传入，避免 PowerShell 转义问题。
+- 冷门或进阶上游 CLI 参数（如 Codex 的 `--ephemeral`、`--skip-git-repo-check`、`--json`、`--output-schema`，或 `agy` 的 `--sandbox`、`--add-dir`、`--output-format`、`--continue` 等）统一放在 `-- ` 之后原样透传，例如 `run-codex ... -- --skip-git-repo-check` 或 `run-agy ... -- --sandbox --output-format json`。
+- `run-codex --review` 为原生只读审查模式，显式传入 `--sandbox`、`--image` 或 `-- --output-schema` 会直接以退出码 `2` 拒绝。
 - 详细 CLI 参数、原始命令及 `$imagegen`、会话续接等进阶用法，按需查阅：[Codex CLI 参考](references/codex-cli.md)、[Antigravity CLI 参考](references/antigravity-cli.md)。
 
 ### 3. 退出码约定

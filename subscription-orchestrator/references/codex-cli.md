@@ -11,7 +11,7 @@
 
 ## 推荐调用方式（通过封装脚本）
 
-优先通过本 Skill 的 `run-codex` 调用，自动处理 stdin 传参、防递归护栏、剔除 `OPENAI_API_KEY` 和限额退出码识别：
+优先通过本 Skill 的 `run-codex` 调用，自动处理 stdin 传参、防递归护栏、统一剔除全部计费 API Key（`OPENAI_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY`）和限额退出码识别；冷门上游参数通过 `-- <extra_args>` 原样透传：
 
 ```powershell
 # 只读分析或诊断（默认 gpt-6.3-astra、low、read-only）
@@ -51,11 +51,11 @@ uv run --no-sync python -m scripts.orchestrator run-codex --dry-run --sandbox wo
 
 ## 实操注意事项
 
-- **`codex exec review` 参数差异**：`codex exec review` 是 Codex 原生只读代码审查命令，会自动收集指定范围的 Git diff 进行评审，不接受 `-s`/`--sandbox`、`-C`/`--cd` 和 `--output-schema`；切换目录必须通过子进程 `cwd` 实现（`run-codex --review --cwd` 已自动处理，传入 `--output-schema` 会直接以退出码 `2` 拦截）。
+- **`codex exec review` 参数差异**：`codex exec review` 是 Codex 原生只读代码审查命令，会自动收集指定范围的 Git diff 进行评审，不接受 `-s`/`--sandbox`、`-i`/`--image`、`-C`/`--cd` 和 `--output-schema`；切换目录必须通过子进程 `cwd` 实现（`run-codex --review --cwd` 已自动处理，显式传入 `--sandbox`、`--image` 或 `-- --output-schema` 会直接以退出码 `2` 拦截）。
 - **Windows 多行提示词**：不要在 PowerShell 中把含引号或换行的长文本直接拼进命令行参数，统一通过 stdin（`-`）或 `--prompt-file` 传递。
 - **图像生成（`$imagegen`）**：Codex 内置 `$imagegen` Skill 使用 ChatGPT Plus / Codex 订阅额度，需要 `--sandbox workspace-write` 才能将图片写入本地文件；支持配合 `-i` 输入参考图进行编辑或衍生生成。
 - **浏览器与桌面操控**：Codex 本地客户端已支持浏览器操控与电脑操控（`browser_use` / `computer_use`），可直接操作各类订阅 Web 服务。
-- **非 Git 目录**：在非 Git 仓库执行时需追加 `--skip-git-repo-check`。
+- **非 Git 目录与进阶参数**：在非 Git 仓库执行或需要 `--ephemeral`、`--json`、`-o`、`--output-schema` 等上游选项时，通过 `-- ` 透传，例如 `run-codex ... -- --skip-git-repo-check`。
 - **额度与计费**：
   - ChatGPT Work 与 Codex 共享 Agent 额度；剩余额度面板见 `https://chatgpt.com/codex/settings/usage`（交互式终端中可用 `/status`）。
   - OpenAI API 独立计费，不包含在 ChatGPT Plus 中；切勿通过设置 `OPENAI_API_KEY` 绕过订阅限额。

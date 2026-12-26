@@ -15,6 +15,11 @@ from pathlib import Path
 from typing import Literal
 
 ToolName = Literal["codex", "agy"]
+ProbeStatus = Literal["ready", "not_installed", "unauthenticated", "error"]
+ProbeRunner = Callable[
+    [Sequence[str], int, Mapping[str, str] | None],
+    tuple[int, str, str],
+]
 
 EXIT_OK = 0
 EXIT_EXEC_ERROR = 1
@@ -23,6 +28,7 @@ EXIT_QUOTA_EXHAUSTED = 3
 
 DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
 DEFAULT_CODEX_EFFORT = "low"
+DEFAULT_CODEX_SANDBOX = "read-only"
 CODEX_TARGET_MODELS: tuple[str, ...] = (DEFAULT_CODEX_MODEL,)
 CODEX_MODEL_ALIASES: dict[str, str] = {
     "astra": DEFAULT_CODEX_MODEL,
@@ -32,9 +38,13 @@ CODEX_MODEL_ALIASES: dict[str, str] = {
 CODEX_EFFORTS = ("low", "medium", "high", "xhigh")
 NEON_EFFORTS = ("low", "medium", "high", "xhigh")
 OPUS_EFFORTS = ("low", "medium", "high")
-AGY_EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
+AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AGY_EFFORT_SUFFIXES = AGY_EFFORTS
 
 LONG_PROMPT_THRESHOLD = 8000
+QUOTA_TAIL_LINES = 25
+QUOTA_TAIL_CHARS = 4000
+TIMEOUT_OUTPUT_MAX_CHARS = 2000
 
 ANTI_RECURSION_GUARD = (
     "[Orchestrator Guard] You are running as a delegated child harness. "
@@ -43,16 +53,62 @@ ANTI_RECURSION_GUARD = (
     "your current workspace permissions."
 )
 
+# Tightened patterns to recognize genuine CLI/API quota or rate-limit failures
+# without false positives from code, line numbers, or prose mentioning "429",
+# bare "rate limit", or bare "quota exceeded".
 QUOTA_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b429\b", re.IGNORECASE),
-    re.compile(r"rate[\s_-]*limit", re.IGNORECASE),
-    re.compile(r"usage[\s_-]*limit", re.IGNORECASE),
-    re.compile(r"quota[\s_-]*(exceeded|exhausted|reached|limit)", re.IGNORECASE),
-    re.compile(r"insufficient[\s_-]*quota", re.IGNORECASE),
-    re.compile(r"resource[\s_-]*exhausted", re.IGNORECASE),
-    re.compile(r"too many requests", re.IGNORECASE),
-    re.compile(r"credits?[\s_-]*(exhausted|depleted|insufficient)", re.IGNORECASE),
-    re.compile(r"(hit|reached)\s+(your\s+)?(usage|message|rate)\s+limit", re.IGNORECASE),
+    re.compile(
+        r"\b(?:http(?:/\d(?:\.\d)?)?|status(?:[\s_-]*code)?|error|err|code)\s*[:=#]?\s*429\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b429\b[^\n]{0,30}\btoo many requests\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:http|status|error|err)\b[^\n]{0,40}\btoo many requests\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bresource_exhausted\b", re.IGNORECASE),
+    re.compile(r"\binsufficient_quota\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:error|err|failed|denied|429|http|status|code)\b[^\n]{0,40}"
+        r"\brate[\s_-]*limit(?:ed|[\s_-]*(?:exceeded|reached|error))?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\brate\s+limit\s+(?:exceeded|reached)\s+(?:for|on)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:error\s*:\s*)?(?:rate|usage)\s+limit\s+(?:exceeded|reached)\b",
+        re.IGNORECASE | re.MULTILINE,
+    ),
+    re.compile(
+        r"\b(?:you\s+(?:have\s+|'ve\s+)?(?:hit|reached|exceeded)|"
+        r"(?:exceeded|reached|hit)\s+your)\s+"
+        r"(?:the\s+)?(?:(?:daily|weekly|hourly|five[- ]hour|current|api|usage|message|rate)\s+){1,2}"
+        r"limit\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:error|err|failed|denied|429|resource_exhausted)\b[^\n]{0,40}"
+        r"\bquota[\s_-]*(?:exceeded|exhausted|reached)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:your|current|subscription|plan|model|daily|weekly|hourly)\s+quota\s+"
+        r"(?:is\s+|has\s+been\s+)?(?:exceeded|exhausted|depleted|reached)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:exceeded|exhausted|reached)\s+(?:your\s+|the\s+)?"
+        r"(?:current\s+|daily\s+|weekly\s+|monthly\s+)?quota\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:(?:your|account|subscription|ai)\s+credits?\s+"
+        r"(?:are\s+|have\s+been\s+)?(?:exhausted|depleted)|"
+        r"insufficient\s+(?:ai\s+)?credits?)\b",
+        re.IGNORECASE,
+    ),
 )
 
 BILLING_ENV_KEYS = ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
@@ -83,7 +139,7 @@ class AgyQuotaEntry:
 @dataclass(frozen=True)
 class HarnessProbe:
     name: str
-    status: Literal["ready", "not_installed", "unauthenticated", "error"]
+    status: ProbeStatus
     executable: str | None
     version: str | None
     auth_summary: str | None
@@ -100,30 +156,50 @@ class ProbeReport:
     nested_child_env: bool
 
 
+def _get_env_ci(env_map: Mapping[str, str], key: str) -> str | None:
+    if key in env_map:
+        return env_map[key]
+    target = key.lower()
+    for k, v in env_map.items():
+        if k.lower() == target:
+            return v
+    return None
+
+
 def find_executable(
     tool: ToolName,
     *,
     env: Mapping[str, str] | None = None,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
     home: Path | None = None,
 ) -> Path | None:
-    """Locate `codex` or `agy`, checking PATH first and then common install paths."""
+    """Locate `codex` or `agy`, checking explicit override, PATH, and common install paths."""
     env_map = os.environ if env is None else env
     user_home = Path.home() if home is None else home
 
-    env_override = env_map.get(f"ORCHESTRATOR_{tool.upper()}_BIN")
+    override_key = f"ORCHESTRATOR_{tool.upper()}_BIN"
+    env_override = (_get_env_ci(env_map, override_key) or "").strip()
     if env_override:
         override_path = Path(env_override)
-        if override_path.is_file():
-            return override_path
+        if not override_path.is_file():
+            raise OrchestratorError(
+                f"{override_key} points to a non-existent file: {override_path}",
+                EXIT_USAGE_OR_POLICY,
+            )
+        return override_path
 
-    found = which(tool)
+    if which is None or which is shutil.which:
+        path_val = _get_env_ci(env_map, "PATH")
+        search_path = path_val if env is None else (path_val or "")
+        found = shutil.which(tool, path=search_path)
+    else:
+        found = which(tool)
     if found:
         return Path(found)
 
     candidates: list[Path] = []
-    local_app_data = env_map.get("LOCALAPPDATA")
-    app_data = env_map.get("APPDATA")
+    local_app_data = _get_env_ci(env_map, "LOCALAPPDATA")
+    app_data = _get_env_ci(env_map, "APPDATA")
 
     if tool == "agy":
         if local_app_data:
@@ -227,12 +303,28 @@ def load_codex_models_cache(cache_path: Path) -> dict[str, list[str]]:
 
 
 def detect_billing_risk_env(env: Mapping[str, str]) -> list[str]:
-    """Return API key environment variable names that are currently non-empty."""
-    return [key for key in BILLING_ENV_KEYS if env.get(key, "").strip()]
+    """Return canonical billing API key names that are currently non-empty (case-insensitive)."""
+    lower_non_empty = {k.lower() for k, v in env.items() if v.strip()}
+    return [key for key in BILLING_ENV_KEYS if key.lower() in lower_non_empty]
 
 
-def classify_quota_error(text: str) -> str | None:
-    """Return the matched quota/rate-limit snippet if output indicates exhausted quota."""
+def _tail_segment(
+    text: str,
+    *,
+    max_lines: int = QUOTA_TAIL_LINES,
+    max_chars: int = QUOTA_TAIL_CHARS,
+) -> str:
+    if not text:
+        return ""
+    tail = "\n".join(text.splitlines()[-max_lines:])
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return tail
+
+
+def _match_quota_pattern(text: str) -> str | None:
+    if not text:
+        return None
     for pattern in QUOTA_PATTERNS:
         match = pattern.search(text)
         if match:
@@ -240,13 +332,30 @@ def classify_quota_error(text: str) -> str | None:
     return None
 
 
+def classify_quota_error(stderr: str = "", *, stdout: str = "") -> str | None:
+    """Return the matched quota/rate-limit snippet if failure output indicates exhausted quota.
+
+    Prioritizes `stderr` (tail segment first, then full `stderr`) and falls back to the tail
+    error segment of `stdout` so genuine stdout-reported quota errors are still detected without
+    false positives from earlier body output.
+    """
+    if stderr:
+        hit = _match_quota_pattern(_tail_segment(stderr)) or _match_quota_pattern(stderr)
+        if hit is not None:
+            return hit
+    if stdout:
+        return _match_quota_pattern(_tail_segment(stdout))
+    return None
+
+
 def build_child_env(
     base_env: Mapping[str, str],
     *,
-    strip_keys: Sequence[str],
+    strip_keys: Sequence[str] = BILLING_ENV_KEYS,
 ) -> dict[str, str]:
-    """Create a child environment with paid-API keys stripped and child marker set."""
-    env = {k: v for k, v in base_env.items() if k not in strip_keys}
+    """Create a child environment with paid-API keys stripped (case-insensitively) and child marker set."""
+    blocked = {key.lower() for key in strip_keys}
+    env = {k: v for k, v in base_env.items() if k.lower() not in blocked}
     env["ORCHESTRATOR_CHILD_HARNESS"] = "1"
     return env
 
@@ -300,26 +409,39 @@ def resolve_agy_model(profile_or_model: str, effort: str) -> tuple[str, bool]:
     return (raw, not has_effort_suffix)
 
 
+def _has_cli_flag(args: Sequence[str], *flags: str) -> bool:
+    for arg in args:
+        if arg in flags or any(arg.startswith(f"{flag}=") for flag in flags):
+            return True
+    return False
+
+
+def _normalize_extra_args(raw_extra: Sequence[str]) -> list[str]:
+    if not raw_extra:
+        return []
+    if raw_extra[0] != "--":
+        raise OrchestratorError(
+            f"Unexpected arguments without '--' pass-through separator: {' '.join(raw_extra)}",
+            EXIT_USAGE_OR_POLICY,
+        )
+    return list(raw_extra[1:])
+
+
 def build_codex_command(
     executable: Path,
     *,
     prompt: str | None,
     model: str = DEFAULT_CODEX_MODEL,
     effort: str = DEFAULT_CODEX_EFFORT,
-    sandbox: str = "read-only",
+    sandbox: str | None = None,
     cwd: Path | None = None,
     review: bool = False,
     uncommitted: bool = False,
     base: str | None = None,
     commit: str | None = None,
-    title: str | None = None,
     images: Sequence[Path] = (),
-    output_file: Path | None = None,
-    output_schema: Path | None = None,
-    ephemeral: bool = False,
-    skip_git_repo_check: bool = False,
-    json_output: bool = False,
     include_guard: bool = True,
+    extra_args: Sequence[str] = (),
 ) -> tuple[list[str], str | None]:
     """Construct a Codex CLI command and optional stdin payload."""
     resolved_model = resolve_codex_model(model)
@@ -331,7 +453,17 @@ def build_codex_command(
 
     cmd: list[str] = [str(executable), "exec"]
     if review:
-        if output_schema is not None:
+        if sandbox is not None or _has_cli_flag(extra_args, "-s", "--sandbox"):
+            raise OrchestratorError(
+                "`codex exec review` does not support `--sandbox`.",
+                EXIT_USAGE_OR_POLICY,
+            )
+        if images or _has_cli_flag(extra_args, "-i", "--image"):
+            raise OrchestratorError(
+                "`codex exec review` does not support `--image`.",
+                EXIT_USAGE_OR_POLICY,
+            )
+        if _has_cli_flag(extra_args, "--output-schema"):
             raise OrchestratorError(
                 "`codex exec review` does not support `--output-schema`.",
                 EXIT_USAGE_OR_POLICY,
@@ -344,16 +476,7 @@ def build_codex_command(
             cmd.extend(["--base", base])
         if commit:
             cmd.extend(["--commit", commit])
-        if title:
-            cmd.extend(["--title", title])
-        if ephemeral:
-            cmd.append("--ephemeral")
-        if skip_git_repo_check:
-            cmd.append("--skip-git-repo-check")
-        if json_output:
-            cmd.append("--json")
-        if output_file:
-            cmd.extend(["-o", str(output_file)])
+        cmd.extend(extra_args)
 
         if prompt is not None and prompt.strip():
             stdin_payload = decorate_prompt(prompt, include_guard=include_guard)
@@ -364,24 +487,23 @@ def build_codex_command(
             cmd.append("--uncommitted")
         return (cmd, None)
 
+    if uncommitted or base or commit:
+        raise OrchestratorError(
+            "`--uncommitted`, `--base`, and `--commit` require `--review`.",
+            EXIT_USAGE_OR_POLICY,
+        )
     if prompt is None:
         raise OrchestratorError("Codex exec requires a prompt.", EXIT_USAGE_OR_POLICY)
 
-    cmd.extend(["-m", resolved_model, "-c", f"model_reasoning_effort={effort}", "-s", sandbox])
+    resolved_sandbox = DEFAULT_CODEX_SANDBOX if sandbox is None else sandbox
+    cmd.extend(
+        ["-m", resolved_model, "-c", f"model_reasoning_effort={effort}", "-s", resolved_sandbox]
+    )
     if cwd is not None:
         cmd.extend(["-C", str(cwd)])
     for image_path in images:
         cmd.extend(["-i", str(image_path)])
-    if ephemeral:
-        cmd.append("--ephemeral")
-    if skip_git_repo_check:
-        cmd.append("--skip-git-repo-check")
-    if json_output:
-        cmd.append("--json")
-    if output_file:
-        cmd.extend(["-o", str(output_file)])
-    if output_schema:
-        cmd.extend(["--output-schema", str(output_schema)])
+    cmd.extend(extra_args)
     cmd.append("-")
 
     stdin_payload = decorate_prompt(prompt, include_guard=include_guard)
@@ -424,9 +546,8 @@ def build_codex_imagegen_command(
     model: str = DEFAULT_CODEX_MODEL,
     effort: str = DEFAULT_CODEX_EFFORT,
     cwd: Path | None = None,
-    ephemeral: bool = False,
-    skip_git_repo_check: bool = False,
     include_guard: bool = True,
+    extra_args: Sequence[str] = (),
 ) -> tuple[list[str], str | None]:
     """Construct a Codex CLI `$imagegen` command using `workspace-write`."""
     formatted_prompt = format_imagegen_prompt(
@@ -444,9 +565,8 @@ def build_codex_imagegen_command(
         sandbox="workspace-write",
         cwd=cwd,
         images=ref_images,
-        ephemeral=ephemeral,
-        skip_git_repo_check=skip_git_repo_check,
         include_guard=False,
+        extra_args=extra_args,
     )
 
 
@@ -457,15 +577,8 @@ def build_agy_command(
     profile_or_model: str = "neon",
     effort: str = "high",
     mode: str = "accept-edits",
-    add_dirs: Sequence[Path] = (),
-    output_format: str = "text",
-    json_schema: Path | None = None,
-    print_timeout: str | None = None,
-    sandbox: bool = False,
-    continue_last: bool = False,
-    conversation_id: str | None = None,
-    disable_slash_commands: bool = False,
     include_guard: bool = True,
+    extra_args: Sequence[str] = (),
 ) -> tuple[list[str], str | None]:
     """Construct an Antigravity CLI (`agy`) command."""
     model_slug, pass_effort_flag = resolve_agy_model(profile_or_model, effort)
@@ -486,26 +599,27 @@ def build_agy_command(
         model_slug,
         "--mode",
         mode,
-        "--output-format",
-        output_format,
     ]
     if pass_effort_flag:
         cmd.extend(["--effort", effort])
-    for extra_dir in add_dirs:
-        cmd.extend(["--add-dir", str(extra_dir)])
-    if json_schema:
-        cmd.extend(["--json-schema", str(json_schema)])
-    if print_timeout:
-        cmd.extend(["--print-timeout", print_timeout])
-    if sandbox:
-        cmd.append("--sandbox")
-    if continue_last:
-        cmd.append("--continue")
-    if conversation_id:
-        cmd.extend(["--conversation", conversation_id])
-    if disable_slash_commands:
-        cmd.append("--disable-slash-commands")
+    cmd.extend(extra_args)
     return (cmd, stdin_payload)
+
+
+def _coerce_timeout_output(
+    data: str | bytes | None,
+    *,
+    max_chars: int = TIMEOUT_OUTPUT_MAX_CHARS,
+) -> str:
+    """Decode and truncate partial stdout/stderr attached to subprocess.TimeoutExpired."""
+    if data is None:
+        return ""
+    text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+    text = text.strip()
+    if len(text) <= max_chars:
+        return text
+    omitted = len(text) - max_chars
+    return f"...[truncated {omitted} chars]\n{text[-max_chars:]}"
 
 
 def _run_capture(
@@ -526,33 +640,34 @@ def _run_capture(
             check=False,
         )
         return (completed.returncode, completed.stdout.strip(), completed.stderr.strip())
-    except subprocess.TimeoutExpired:
-        return (124, "", f"command timed out after {timeout}s")
+    except subprocess.TimeoutExpired as exc:
+        partial_out = _coerce_timeout_output(exc.stdout)
+        partial_err = _coerce_timeout_output(exc.stderr)
+        timeout_note = f"command timed out after {timeout}s"
+        err_msg = f"{timeout_note}: {partial_err}" if partial_err else timeout_note
+        return (124, partial_out, err_msg)
     except OSError as exc:
         return (127, "", str(exc))
 
 
-def probe_codex(
+def _prepare_probe(
+    tool: ToolName,
     *,
-    env: Mapping[str, str] | None = None,
-    home: Path | None = None,
-    runner: Callable[[Sequence[str], int, Mapping[str, str] | None], tuple[int, str, str]]
-    | None = None,
-) -> HarnessProbe:
-    """Probe Codex CLI installation, ChatGPT subscription login, and cached target model."""
+    env: Mapping[str, str] | None,
+    home: Path | None,
+    not_installed_note: str,
+    runner: ProbeRunner | None,
+) -> tuple[
+    Mapping[str, str],
+    Path,
+    Path | None,
+    str | None,
+    list[str],
+    ProbeRunner,
+    HarnessProbe | None,
+]:
     env_map = os.environ if env is None else env
     user_home = Path.home() if home is None else home
-    exe = find_executable("codex", env=env_map, home=user_home)
-    if exe is None:
-        return HarnessProbe(
-            name="codex",
-            status="not_installed",
-            executable=None,
-            version=None,
-            auth_summary=None,
-            target_models={},
-            notes=["Codex CLI not found on PATH or standard Windows/POSIX locations."],
-        )
 
     def _exec(
         cmd: Sequence[str], timeout: int, run_env: Mapping[str, str] | None
@@ -561,16 +676,56 @@ def probe_codex(
             return runner(cmd, timeout, run_env)
         return _run_capture(cmd, timeout=timeout, env=run_env)
 
+    exe = find_executable(tool, env=env_map, home=user_home)
+    if exe is None:
+        return (
+            env_map,
+            user_home,
+            None,
+            None,
+            [],
+            _exec,
+            HarnessProbe(
+                name=tool,
+                status="not_installed",
+                executable=None,
+                version=None,
+                auth_summary=None,
+                target_models={},
+                notes=[not_installed_note],
+            ),
+        )
+
     notes: list[str] = []
     ver_rc, ver_out, ver_err = _exec([str(exe), "--version"], 10, None)
     version = ver_out.splitlines()[0].strip() if ver_rc == 0 and ver_out else None
     if ver_rc != 0 and ver_err:
         notes.append(f"version check failed: {ver_err}")
+    return (env_map, user_home, exe, version, notes, _exec, None)
 
-    safe_env = build_child_env(env_map, strip_keys=("OPENAI_API_KEY",))
+
+def probe_codex(
+    *,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    runner: ProbeRunner | None = None,
+) -> HarnessProbe:
+    """Probe Codex CLI installation, ChatGPT subscription login, and cached target model."""
+    env_map, user_home, exe, version, notes, _exec, missing = _prepare_probe(
+        "codex",
+        env=env,
+        home=home,
+        not_installed_note="Codex CLI not found on PATH or standard Windows/POSIX locations.",
+        runner=runner,
+    )
+    if missing is not None or exe is None:
+        assert missing is not None
+        return missing
+
+    safe_env = build_child_env(env_map)
     auth_rc, auth_out, auth_err = _exec([str(exe), "login", "status"], 10, safe_env)
     auth_text = auth_out or auth_err
-    status: Literal["ready", "not_installed", "unauthenticated", "error"]
+    status: ProbeStatus
     if auth_rc == 0 and "chatgpt" in auth_text.lower():
         status = "ready"
     elif auth_rc == 0:
@@ -581,7 +736,7 @@ def probe_codex(
         if auth_text:
             notes.append(f"login status: {auth_text}")
 
-    codex_home = Path(env_map.get("CODEX_HOME", str(user_home / ".codex")))
+    codex_home = Path(_get_env_ci(env_map, "CODEX_HOME") or str(user_home / ".codex"))
     cached_models = load_codex_models_cache(codex_home / "models_cache.json")
     target_models: dict[str, list[str]] = {}
     missing_targets: list[str] = []
@@ -612,36 +767,21 @@ def probe_agy(
     env: Mapping[str, str] | None = None,
     home: Path | None = None,
     skip_network: bool = False,
-    runner: Callable[[Sequence[str], int, Mapping[str, str] | None], tuple[int, str, str]]
-    | None = None,
+    runner: ProbeRunner | None = None,
 ) -> HarnessProbe:
     """Probe Antigravity CLI (`agy`) installation, auth, models, and live quota usage."""
-    env_map = os.environ if env is None else env
-    user_home = Path.home() if home is None else home
-    exe = find_executable("agy", env=env_map, home=user_home)
-    if exe is None:
-        return HarnessProbe(
-            name="agy",
-            status="not_installed",
-            executable=None,
-            version=None,
-            auth_summary=None,
-            target_models={},
-            notes=["Antigravity CLI (`agy`) not found on PATH or standard install locations."],
-        )
-
-    def _exec(
-        cmd: Sequence[str], timeout: int, run_env: Mapping[str, str] | None
-    ) -> tuple[int, str, str]:
-        if runner is not None:
-            return runner(cmd, timeout, run_env)
-        return _run_capture(cmd, timeout=timeout, env=run_env)
-
-    notes: list[str] = []
-    ver_rc, ver_out, ver_err = _exec([str(exe), "--version"], 10, None)
-    version = ver_out.splitlines()[0].strip() if ver_rc == 0 and ver_out else None
-    if ver_rc != 0 and ver_err:
-        notes.append(f"version check failed: {ver_err}")
+    env_map, user_home, exe, version, notes, _exec, missing = _prepare_probe(
+        "agy",
+        env=env,
+        home=home,
+        not_installed_note=(
+            "Antigravity CLI (`agy`) not found on PATH or standard install locations."
+        ),
+        runner=runner,
+    )
+    if missing is not None or exe is None:
+        assert missing is not None
+        return missing
 
     if skip_network:
         cli_dir = user_home / ".gemini" / "antigravity-cli"
@@ -658,7 +798,7 @@ def probe_agy(
             notes=notes,
         )
 
-    safe_env = build_child_env(env_map, strip_keys=("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+    safe_env = build_child_env(env_map)
     mod_rc, mod_out, mod_err = _exec([str(exe), "models"], 20, safe_env)
     combined = "\n".join(part for part in (mod_out, mod_err) if part)
     models = parse_agy_models(combined)
@@ -671,8 +811,9 @@ def probe_agy(
     if opus_slugs:
         target_models["opus"] = opus_slugs
 
+    status: ProbeStatus
     if mod_rc == 0 and models:
-        status: Literal["ready", "not_installed", "unauthenticated", "error"] = "ready"
+        status = "ready"
         auth_summary = f"authenticated ({len(models)} models available)"
     elif any(token in combined.lower() for token in ("login", "auth", "sign in", "credential")):
         status = "unauthenticated"
@@ -739,7 +880,7 @@ def format_probe_text(report: ProbeReport) -> str:
         lines.append(
             "WARN billing_risk_env: "
             + ", ".join(report.billing_risk_env)
-            + " (stripped automatically by run-codex / run-agy to avoid paid API billing)"
+            + " (stripped automatically by run-codex / codex-imagegen / run-agy to avoid paid API billing)"
         )
     if report.nested_child_env:
         lines.append(
@@ -812,11 +953,19 @@ def _execute_delegated(
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        partial_out = _coerce_timeout_output(exc.stdout)
+        partial_err = _coerce_timeout_output(exc.stderr)
+        if partial_out:
+            sys.stdout.write(partial_out)
+            if not partial_out.endswith("\n"):
+                sys.stdout.write("\n")
         print(
             f"[orchestrator] {tool_label} timed out after {timeout}s.",
             file=sys.stderr,
         )
+        if partial_err:
+            print(partial_err, file=sys.stderr)
         return EXIT_EXEC_ERROR
     except OSError as exc:
         print(f"[orchestrator] Failed to launch {tool_label}: {exc}", file=sys.stderr)
@@ -827,24 +976,50 @@ def _execute_delegated(
         if not completed.stdout.endswith("\n"):
             sys.stdout.write("\n")
 
-    combined = f"{completed.stdout}\n{completed.stderr}"
-    quota_hit = classify_quota_error(combined)
-    if completed.returncode != 0 and quota_hit is not None:
-        print(
-            f"[orchestrator] QUOTA_EXHAUSTED ({tool_label}): detected '{quota_hit}'. "
-            "Stop using this harness for the remainder of the task and fall back.",
-            file=sys.stderr,
-        )
-        if completed.stderr.strip():
-            print(completed.stderr.strip(), file=sys.stderr)
-        return EXIT_QUOTA_EXHAUSTED
-
     if completed.returncode != 0:
+        quota_hit = classify_quota_error(completed.stderr, stdout=completed.stdout)
+        if quota_hit is not None:
+            print(
+                f"[orchestrator] QUOTA_EXHAUSTED ({tool_label}): detected '{quota_hit}'. "
+                "Stop using this harness for the remainder of the task and fall back.",
+                file=sys.stderr,
+            )
+            if completed.stderr.strip():
+                print(completed.stderr.strip(), file=sys.stderr)
+            return EXIT_QUOTA_EXHAUSTED
         if completed.stderr.strip():
             print(completed.stderr.strip(), file=sys.stderr)
         return EXIT_EXEC_ERROR
 
     return EXIT_OK
+
+
+def _add_common_delegation_args(parser: argparse.ArgumentParser, *, prompt_help: str) -> None:
+    parser.add_argument("--prompt", help=prompt_help)
+    parser.add_argument("--prompt-file", type=Path, help="Read prompt from a UTF-8 file.")
+    parser.add_argument("--cwd", type=Path, help="Working directory for the delegated task.")
+    parser.add_argument("--timeout", type=int, help="Optional subprocess timeout in seconds.")
+    parser.add_argument("--no-guard", action="store_true", help="Omit anti-recursion prompt guard.")
+    parser.add_argument("--dry-run", action="store_true", help="Print resolved command only.")
+    parser.add_argument(
+        "extra_args",
+        nargs=argparse.REMAINDER,
+        help="Optional upstream CLI flags forwarded verbatim after `--`.",
+    )
+
+
+def _add_codex_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_CODEX_MODEL,
+        help="Codex model slug or alias ('astra' -> gpt-6.3-astra; default: gpt-6.3-astra).",
+    )
+    parser.add_argument(
+        "--effort",
+        choices=CODEX_EFFORTS,
+        default=DEFAULT_CODEX_EFFORT,
+        help="Reasoning effort (default: low).",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -870,53 +1045,24 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     codex_p = sub.add_parser("run-codex", help="Delegate a task or code review to Codex CLI.")
-    codex_p.add_argument("--prompt", help="Task prompt text, or '-' to read from stdin.")
-    codex_p.add_argument("--prompt-file", type=Path, help="Read task prompt from a UTF-8 file.")
-    codex_p.add_argument(
-        "--model",
-        default=DEFAULT_CODEX_MODEL,
-        help="Codex model slug or alias ('astra' -> gpt-6.3-astra; default: gpt-6.3-astra).",
-    )
-    codex_p.add_argument(
-        "--effort",
-        choices=CODEX_EFFORTS,
-        default=DEFAULT_CODEX_EFFORT,
-        help="Reasoning effort (default: low).",
-    )
+    _add_codex_model_args(codex_p)
     codex_p.add_argument(
         "--sandbox",
         choices=("read-only", "workspace-write", "danger-full-access"),
-        default="read-only",
-        help="Sandbox mode for `codex exec` (default: read-only).",
+        default=None,
+        help="Sandbox mode for `codex exec` (default: read-only; not supported with --review).",
     )
-    codex_p.add_argument("--cwd", type=Path, help="Working directory for the delegated task.")
     codex_p.add_argument("--review", action="store_true", help="Run `codex exec review`.")
     codex_p.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes.")
     codex_p.add_argument("--base", help="Review changes against base branch.")
     codex_p.add_argument("--commit", help="Review changes in a specific commit SHA.")
-    codex_p.add_argument("--title", help="Optional title for review summary.")
     codex_p.add_argument("--image", type=Path, action="append", default=[], help="Attach image(s).")
-    codex_p.add_argument("-o", "--output-file", type=Path, help="Write final message to file.")
-    codex_p.add_argument("--output-schema", type=Path, help="Enforce JSON schema output.")
-    codex_p.add_argument("--ephemeral", action="store_true", help="Do not persist session.")
-    codex_p.add_argument(
-        "--skip-git-repo-check",
-        action="store_true",
-        help="Allow running outside a Git repository.",
-    )
-    codex_p.add_argument("--json", action="store_true", dest="json_output", help="Emit JSONL.")
-    codex_p.add_argument("--timeout", type=int, help="Optional timeout in seconds.")
-    codex_p.add_argument(
-        "--no-guard", action="store_true", help="Omit anti-recursion prompt guard."
-    )
-    codex_p.add_argument("--dry-run", action="store_true", help="Print resolved command only.")
+    _add_common_delegation_args(codex_p, prompt_help="Task prompt text, or '-' to read from stdin.")
 
     img_p = sub.add_parser(
         "codex-imagegen",
         help="Generate or edit local image files via Codex built-in `$imagegen` skill.",
     )
-    img_p.add_argument("--prompt", help="Image description text, or '-' to read from stdin.")
-    img_p.add_argument("--prompt-file", type=Path, help="Read image prompt from a UTF-8 file.")
     img_p.add_argument(
         "-o",
         "--output",
@@ -933,31 +1079,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Attach reference image(s) for style consistency or editing.",
     )
     img_p.add_argument("--size", help="Optional target size or aspect hint (e.g. 512x512, 16:9).")
-    img_p.add_argument(
-        "--model",
-        default=DEFAULT_CODEX_MODEL,
-        help="Codex model slug or alias ('astra'; default: gpt-6.3-astra).",
+    _add_codex_model_args(img_p)
+    _add_common_delegation_args(
+        img_p, prompt_help="Image description text, or '-' to read from stdin."
     )
-    img_p.add_argument(
-        "--effort",
-        choices=CODEX_EFFORTS,
-        default=DEFAULT_CODEX_EFFORT,
-        help="Reasoning effort (default: low).",
-    )
-    img_p.add_argument("--cwd", type=Path, help="Working directory for the delegated task.")
-    img_p.add_argument("--ephemeral", action="store_true", help="Do not persist session.")
-    img_p.add_argument(
-        "--skip-git-repo-check",
-        action="store_true",
-        help="Allow running outside a Git repository.",
-    )
-    img_p.add_argument("--timeout", type=int, help="Optional timeout in seconds.")
-    img_p.add_argument("--no-guard", action="store_true", help="Omit anti-recursion prompt guard.")
-    img_p.add_argument("--dry-run", action="store_true", help="Print resolved command only.")
 
     agy_p = sub.add_parser("run-agy", help="Delegate a task to Antigravity CLI (`agy`).")
-    agy_p.add_argument("--prompt", help="Task prompt text, or '-' to read from stdin.")
-    agy_p.add_argument("--prompt-file", type=Path, help="Read task prompt from a UTF-8 file.")
     agy_p.add_argument(
         "--profile",
         default="neon",
@@ -965,9 +1092,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     agy_p.add_argument(
         "--effort",
-        choices=("low", "medium", "high", "xhigh", "max"),
+        choices=AGY_EFFORTS,
         default="high",
-        help="Reasoning effort (default: high; Opus 5.5 supports low|medium|high).",
+        help="Reasoning effort (default: high; Opus 5.5 supports low|medium|high; custom slugs may use max).",
     )
     agy_p.add_argument(
         "--mode",
@@ -975,32 +1102,119 @@ def _build_parser() -> argparse.ArgumentParser:
         default="accept-edits",
         help="Execution mode (default: accept-edits; use 'plan' for read-only tasks).",
     )
-    agy_p.add_argument("--cwd", type=Path, help="Working directory for the delegated task.")
-    agy_p.add_argument(
-        "--add-dir", type=Path, action="append", default=[], help="Extra workspace dir."
-    )
-    agy_p.add_argument(
-        "--output-format",
-        choices=("text", "json", "stream-json"),
-        default="text",
-        help="Output format (default: text).",
-    )
-    agy_p.add_argument("--json-schema", type=Path, help="Enforce JSON schema output.")
-    agy_p.add_argument("--print-timeout", help="Optional agy --print-timeout (e.g. 5m).")
-    agy_p.add_argument("--timeout", type=int, help="Optional subprocess timeout in seconds.")
-    agy_p.add_argument("--sandbox", action="store_true", help="Enable agy terminal sandbox.")
-    agy_p.add_argument(
-        "--continue", dest="continue_last", action="store_true", help="Continue last chat."
-    )
-    agy_p.add_argument("--conversation", help="Resume a specific conversation ID.")
-    agy_p.add_argument(
-        "--disable-slash-commands",
-        action="store_true",
-        help="Disable slash command and skill expansion in print mode.",
-    )
-    agy_p.add_argument("--no-guard", action="store_true", help="Omit anti-recursion prompt guard.")
-    agy_p.add_argument("--dry-run", action="store_true", help="Print resolved command only.")
+    _add_common_delegation_args(agy_p, prompt_help="Task prompt text, or '-' to read from stdin.")
     return parser
+
+
+def _require_executable(tool: ToolName) -> Path:
+    exe = find_executable(tool)
+    if exe is None:
+        hint = (
+            "Codex CLI not found. Install Codex CLI or check PATH before delegating."
+            if tool == "codex"
+            else "Antigravity CLI (`agy`) not found. Check PATH or %LOCALAPPDATA%\\agy\\bin."
+        )
+        raise OrchestratorError(hint, EXIT_USAGE_OR_POLICY)
+    return exe
+
+
+def _cmd_probe(args: argparse.Namespace) -> int:
+    report = ProbeReport(
+        codex=probe_codex(),
+        agy=probe_agy(skip_network=args.fast),
+        billing_risk_env=detect_billing_risk_env(os.environ),
+        nested_child_env=os.environ.get("ORCHESTRATOR_CHILD_HARNESS") == "1",
+    )
+    if args.format == "json":
+        print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+    else:
+        print(format_probe_text(report))
+    any_ready = report.codex.status == "ready" or report.agy.status == "ready"
+    return EXIT_OK if any_ready else EXIT_EXEC_ERROR
+
+
+def _cmd_delegated(args: argparse.Namespace) -> int:
+    extra_args = _normalize_extra_args(args.extra_args)
+    child_env = build_child_env(os.environ)
+
+    if args.command == "run-codex":
+        exe = _require_executable("codex")
+        prompt = _read_prompt(args.prompt, args.prompt_file, required=not args.review)
+        cmd, stdin_payload = build_codex_command(
+            exe,
+            prompt=prompt,
+            model=args.model,
+            effort=args.effort,
+            sandbox=args.sandbox,
+            cwd=args.cwd,
+            review=args.review,
+            uncommitted=args.uncommitted,
+            base=args.base,
+            commit=args.commit,
+            images=args.image,
+            include_guard=not args.no_guard,
+            extra_args=extra_args,
+        )
+        return _execute_delegated(
+            "codex",
+            cmd,
+            stdin_payload=stdin_payload,
+            cwd=args.cwd if args.review else None,
+            child_env=child_env,
+            timeout=args.timeout,
+            dry_run=args.dry_run,
+        )
+
+    if args.command == "codex-imagegen":
+        exe = _require_executable("codex")
+        prompt = _read_prompt(args.prompt, args.prompt_file, required=True)
+        assert prompt is not None
+        cmd, stdin_payload = build_codex_imagegen_command(
+            exe,
+            prompt=prompt,
+            output=args.output,
+            ref_images=args.ref_image,
+            size=args.size,
+            model=args.model,
+            effort=args.effort,
+            cwd=args.cwd,
+            include_guard=not args.no_guard,
+            extra_args=extra_args,
+        )
+        return _execute_delegated(
+            "codex",
+            cmd,
+            stdin_payload=stdin_payload,
+            cwd=None,
+            child_env=child_env,
+            timeout=args.timeout,
+            dry_run=args.dry_run,
+        )
+
+    if args.command == "run-agy":
+        exe = _require_executable("agy")
+        prompt = _read_prompt(args.prompt, args.prompt_file, required=True)
+        assert prompt is not None
+        cmd, stdin_payload = build_agy_command(
+            exe,
+            prompt=prompt,
+            profile_or_model=args.profile,
+            effort=args.effort,
+            mode=args.mode,
+            include_guard=not args.no_guard,
+            extra_args=extra_args,
+        )
+        return _execute_delegated(
+            "agy",
+            cmd,
+            stdin_payload=stdin_payload,
+            cwd=args.cwd,
+            child_env=child_env,
+            timeout=args.timeout,
+            dry_run=args.dry_run,
+        )
+
+    return EXIT_USAGE_OR_POLICY
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1009,135 +1223,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "probe":
-            report = ProbeReport(
-                codex=probe_codex(),
-                agy=probe_agy(skip_network=args.fast),
-                billing_risk_env=detect_billing_risk_env(os.environ),
-                nested_child_env=os.environ.get("ORCHESTRATOR_CHILD_HARNESS") == "1",
-            )
-            if args.format == "json":
-                print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
-            else:
-                print(format_probe_text(report))
-            any_ready = report.codex.status == "ready" or report.agy.status == "ready"
-            return EXIT_OK if any_ready else EXIT_EXEC_ERROR
-
-        if args.command == "run-codex":
-            exe = find_executable("codex")
-            if exe is None:
-                raise OrchestratorError(
-                    "Codex CLI not found. Install Codex CLI or check PATH before delegating.",
-                    EXIT_USAGE_OR_POLICY,
-                )
-            prompt = _read_prompt(args.prompt, args.prompt_file, required=not args.review)
-            cmd, stdin_payload = build_codex_command(
-                exe,
-                prompt=prompt,
-                model=args.model,
-                effort=args.effort,
-                sandbox=args.sandbox,
-                cwd=args.cwd,
-                review=args.review,
-                uncommitted=args.uncommitted,
-                base=args.base,
-                commit=args.commit,
-                title=args.title,
-                images=args.image,
-                output_file=args.output_file,
-                output_schema=args.output_schema,
-                ephemeral=args.ephemeral,
-                skip_git_repo_check=args.skip_git_repo_check,
-                json_output=args.json_output,
-                include_guard=not args.no_guard,
-            )
-            child_env = build_child_env(os.environ, strip_keys=("OPENAI_API_KEY",))
-            return _execute_delegated(
-                "codex",
-                cmd,
-                stdin_payload=stdin_payload,
-                cwd=args.cwd if args.review else None,
-                child_env=child_env,
-                timeout=args.timeout,
-                dry_run=args.dry_run,
-            )
-
-        if args.command == "codex-imagegen":
-            exe = find_executable("codex")
-            if exe is None:
-                raise OrchestratorError(
-                    "Codex CLI not found. Install Codex CLI or check PATH before delegating.",
-                    EXIT_USAGE_OR_POLICY,
-                )
-            prompt = _read_prompt(args.prompt, args.prompt_file, required=True)
-            assert prompt is not None
-            cmd, stdin_payload = build_codex_imagegen_command(
-                exe,
-                prompt=prompt,
-                output=args.output,
-                ref_images=args.ref_image,
-                size=args.size,
-                model=args.model,
-                effort=args.effort,
-                cwd=args.cwd,
-                ephemeral=args.ephemeral,
-                skip_git_repo_check=args.skip_git_repo_check,
-                include_guard=not args.no_guard,
-            )
-            child_env = build_child_env(os.environ, strip_keys=("OPENAI_API_KEY",))
-            return _execute_delegated(
-                "codex",
-                cmd,
-                stdin_payload=stdin_payload,
-                cwd=None,
-                child_env=child_env,
-                timeout=args.timeout,
-                dry_run=args.dry_run,
-            )
-
-        if args.command == "run-agy":
-            exe = find_executable("agy")
-            if exe is None:
-                raise OrchestratorError(
-                    "Antigravity CLI (`agy`) not found. Check PATH or %LOCALAPPDATA%\\agy\\bin.",
-                    EXIT_USAGE_OR_POLICY,
-                )
-            prompt = _read_prompt(args.prompt, args.prompt_file, required=True)
-            assert prompt is not None
-            cmd, stdin_payload = build_agy_command(
-                exe,
-                prompt=prompt,
-                profile_or_model=args.profile,
-                effort=args.effort,
-                mode=args.mode,
-                add_dirs=args.add_dir,
-                output_format=args.output_format,
-                json_schema=args.json_schema,
-                print_timeout=args.print_timeout,
-                sandbox=args.sandbox,
-                continue_last=args.continue_last,
-                conversation_id=args.conversation,
-                disable_slash_commands=args.disable_slash_commands,
-                include_guard=not args.no_guard,
-            )
-            child_env = build_child_env(
-                os.environ,
-                strip_keys=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-            )
-            return _execute_delegated(
-                "agy",
-                cmd,
-                stdin_payload=stdin_payload,
-                cwd=args.cwd,
-                child_env=child_env,
-                timeout=args.timeout,
-                dry_run=args.dry_run,
-            )
-
+            return _cmd_probe(args)
+        return _cmd_delegated(args)
     except OrchestratorError as exc:
         print(f"[orchestrator] {exc}", file=sys.stderr)
         return exc.exit_code
-
-    return EXIT_USAGE_OR_POLICY
 
 
 if __name__ == "__main__":
