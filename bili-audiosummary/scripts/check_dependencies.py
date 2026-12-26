@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import platform
 import shutil
@@ -10,20 +11,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from scripts.contract_check import check_contract
 from scripts.dependency_policy import CORE_IMPORTS
 from scripts.process_logging import (
-    LoggingSession,
     create_timestamped_log_path,
-    detail,
     error,
+    file_logging,
     filesystem_cli,
     get_logger,
-    publish_check_report,
+    report_failure,
     result,
     warning,
 )
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
+from scripts.utils import resolve_ffmpeg_binaries, write_json_atomic
 
 SKILL_NAME = "bili-audiosummary"
 
@@ -60,15 +60,47 @@ def _run(command: list[str]) -> tuple[int, str, str]:
         return 1, "", str(exc)
 
 
+def _contract_check() -> dict[str, str]:
+    fix = "uv sync --python 3.12; rerun the dependency checker"
+    expected = (
+        "load_result, TranscriptionResult, ResultValidationError, "
+        "PUBLIC_SCHEMA_VERSION=6"
+    )
+    try:
+        contract = importlib.import_module("audio_transcribe_contract")
+        if not callable(getattr(contract, "load_result", None)):
+            raise TypeError("Missing callable load_result")
+        if not isinstance(getattr(contract, "TranscriptionResult", None), type):
+            raise TypeError("Missing TranscriptionResult type")
+        error_type = getattr(contract, "ResultValidationError", None)
+        if not isinstance(error_type, type) or not issubclass(error_type, Exception):
+            raise TypeError("Missing ResultValidationError exception type")
+        if (
+            type(getattr(contract, "PUBLIC_SCHEMA_VERSION", None)) is not int
+            or contract.PUBLIC_SCHEMA_VERSION != 6
+        ):
+            raise ValueError(
+                "Unsupported PUBLIC_SCHEMA_VERSION; consumer requires public schema 6"
+            )
+    except Exception as exc:  # noqa: BLE001 - 将公共合同包导入故障转成失败检查项
+        message = f"{type(exc).__name__}: {exc}"
+        return _item("contract:api", "fail", expected, message, message, fix)
+    return _item(
+        "contract:api",
+        "pass",
+        expected,
+        "Public contract capabilities are available.",
+        "Public contract capabilities are available.",
+    )
+
+
 def _ffmpeg_checks() -> list[dict[str, str]]:
     try:
-        import ffmpeg_binaries as ffmpeg
-
-        ffmpeg.init()
-        location = Path(str(ffmpeg.FFMPEG_PATH))
-        directory = location.parent if location.is_file() else location
-        paths = [directory / "ffmpeg.exe", directory / "ffprobe.exe"]
-    except Exception as exc:
+        resolved = resolve_ffmpeg_binaries()
+        if resolved is None:
+            raise RuntimeError("ffmpeg_binaries is unavailable")
+        directory, ffmpeg_exe, ffprobe_exe = resolved
+    except Exception as exc:  # noqa: BLE001 - 依赖自检将初始化故障转为失败项
         return [
             _item(
                 "ffmpeg-binaries",
@@ -88,7 +120,9 @@ def _ffmpeg_checks() -> list[dict[str, str]]:
             "Packaged binary directory resolved.",
         )
     ]
-    for name, path in zip(("ffmpeg", "ffprobe"), paths, strict=True):
+    for name, path in zip(
+        ("ffmpeg", "ffprobe"), (ffmpeg_exe, ffprobe_exe), strict=True
+    ):
         if not path.is_file():
             results.append(
                 _item(
@@ -242,7 +276,7 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
             "Run audio-transcribe\\scripts\\check_dependencies.bat before external transcription.",
         )
     )
-    items.extend(check_contract(root))
+    items.append(_contract_check())
     failed = [item for item in items if item["status"] == "fail"]
     return {
         "skill": SKILL_NAME,
@@ -253,7 +287,6 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
         "uv": {"path": uv or "", "version": uv_version},
         "overall_status": "not_ready" if failed else "ready",
         "checks": items,
-        "providers": {},
         "logs": {},
     }
 
@@ -269,13 +302,22 @@ def main(argv: list[str] | None = None) -> int:
     root = (args.root or Path(__file__).resolve().parents[1]).resolve()
     paths = RuntimePaths.resolve(args.data_dir, root=root)
     paths.configure_uv(os.environ)
-    logs_dir = paths.logs_dir
-    log_path = create_timestamped_log_path(logs_dir, "dependency-check")
+    log_path = create_timestamped_log_path(paths.logs_dir, "dependency-check")
     json_path = log_path.with_suffix(".json")
     logger = get_logger(__name__)
-    with LoggingSession(log_path):
+    with file_logging(log_path) as active_log:
         report = run_check(root)
-        publish_check_report(report, json_path, log_path)
+        report["logs"] = {"report": str(json_path), "log": str(active_log)}
+        try:
+            write_json_atomic(json_path, report)
+        except OSError as exc:
+            report_failure(
+                OSError(
+                    f"publish check report: {type(exc).__name__}: {exc} (path: {json_path})"
+                ),
+                active_log,
+            )
+            return 1
 
         result(logger, "Dependency check: %s", report["skill"])
         result(logger, "Overall: %s", report["overall_status"])
@@ -283,15 +325,15 @@ def main(argv: list[str] | None = None) -> int:
         for check in report["checks"]:
             line = f"[{check['status'].upper()}] {check['id']}: {check['message']}"
             if check["status"] == "pass":
-                detail(logger, line)
+                logger.info("%s", line)
             elif check["status"] == "warn":
-                warning(logger, line)
+                warning(logger, "%s", line)
             else:
-                error(logger, line)
+                error(logger, "%s", line)
         if passed:
             result(logger, "[PASS] Dependencies OK (%d checks passed)", passed)
         result(logger, "JSON report: %s", json_path)
-        result(logger, "Log: %s", log_path)
+        result(logger, "Log: %s", active_log)
     return (
         2
         if any(

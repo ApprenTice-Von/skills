@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import re
 import shutil
 import sys
 from pathlib import Path
@@ -9,16 +8,20 @@ from typing import NoReturn
 
 from scripts.config import SKILL_ROOT
 from scripts.process_logging import (
-    LoggingSession,
     create_timestamped_log_path,
+    file_logging,
     filesystem_cli,
     get_logger,
+    report_failure,
     result,
 )
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
-from scripts.summary_job import JOB_FILENAME, JobValidationError
+from scripts.summary_job import (
+    JOB_FILENAME,
+    JobValidationError,
+    require_configured_job_path,
+)
 
-VIDEO_ID_PATTERN = re.compile(r"BV[0-9A-Za-z]+(?:_p[1-9][0-9]*)?")
 logger = get_logger(__name__)
 
 
@@ -27,32 +30,13 @@ class ArgumentParser(argparse.ArgumentParser):
         raise JobValidationError(message)
 
 
-def _is_junction(path: Path) -> bool:
-    return bool(getattr(path, "is_junction", lambda: False)())
-
-
 def remove_summary_job(
     job_path: Path, *, results_dir: Path | None = None
 ) -> tuple[Path, bool]:
-    if not job_path.is_absolute():
-        raise JobValidationError("summary job path must be absolute")
-    if job_path.name != JOB_FILENAME:
-        raise JobValidationError(f"summary job path must end with {JOB_FILENAME}")
+    resolved_results_dir = (results_dir or RuntimePaths.resolve().results_dir).resolve()
+    require_configured_job_path(job_path, resolved_results_dir)
 
-    job_dir = job_path.parent
-    if job_dir.is_symlink() or _is_junction(job_dir):
-        raise JobValidationError("summary job directory must not be a link or junction")
-
-    results_dir = (results_dir or RuntimePaths.resolve().results_dir).resolve()
-    resolved_job_dir = job_dir.resolve()
-    if (
-        resolved_job_dir.parent != results_dir
-        or VIDEO_ID_PATTERN.fullmatch(resolved_job_dir.name) is None
-    ):
-        raise JobValidationError(
-            "summary job directory is outside the currently configured results directory"
-        )
-
+    resolved_job_dir = job_path.parent.resolve()
     if not resolved_job_dir.exists():
         return resolved_job_dir / JOB_FILENAME, False
     if not resolved_job_dir.is_dir():
@@ -78,13 +62,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     paths = RuntimePaths.resolve(args.data_dir, root=SKILL_ROOT)
     log_path = create_timestamped_log_path(paths.logs_dir, "remove")
-    with LoggingSession(log_path) as session:
+    with file_logging(log_path) as active_log:
         try:
             job_path, removed = remove_summary_job(
                 Path(args.summary_job_path), results_dir=paths.results_dir
             )
         except (OSError, JobValidationError, TypeError, ValueError) as exc:
-            session.report_failure(exc)
+            report_failure(exc, active_log)
             return 1
         label = "removed_summary_job" if removed else "summary_job_absent"
         result(logger, "%s: %s", label, job_path)

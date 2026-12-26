@@ -15,6 +15,36 @@ def _safe_line(value: Any, *, limit: int = 1024) -> str:
     return " ".join(text.split())[:limit]
 
 
+def _is_cjk(char: str) -> bool:
+    code = ord(char)
+    return (
+        0x3000 <= code <= 0x30FF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7AF
+        or 0xF900 <= code <= 0xFAFF
+        or 0xFF00 <= code <= 0xFFEF
+    )
+
+
+def _is_non_cjk_word_char(char: str) -> bool:
+    category = unicodedata.category(char)
+    return (category.startswith("L") or category.startswith("N")) and not _is_cjk(char)
+
+
+def join_text(left: str, right: str) -> str:
+    if not left:
+        return right
+    if not right:
+        return left
+    prev_ch, next_ch = left[-1], right[0]
+    if _is_non_cjk_word_char(prev_ch) and _is_non_cjk_word_char(next_ch):
+        return f"{left} {right}"
+    if prev_ch in ",.;:!?)]}" and _is_non_cjk_word_char(next_ch):
+        return f"{left} {right}"
+    return f"{left}{right}"
+
+
 def format_timestamp(seconds: float) -> str:
     total_seconds = max(0, int(seconds))
     hours = total_seconds // 3600
@@ -23,21 +53,11 @@ def format_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
-def write_markdown_from_json(
-    json_path: Path,
-    markdown_path: Path,
-) -> None:
-    payload = read_json(json_path)
-    write_markdown(markdown_path, payload)
-
-
-def _merged_segments(segments: Any) -> list[tuple[float, float, str]]:
+def validate_segments(segments: Any) -> list[tuple[float, float, str]]:
     if not isinstance(segments, list) or not segments:
         raise ValueError("transcript segments must be a non-empty array")
 
-    merged: list[tuple[float, float, str]] = []
-    current_start = current_end = 0.0
-    current_text = ""
+    validated: list[tuple[float, float, str]] = []
     previous_end = 0.0
     for expected_id, segment in enumerate(segments):
         if not isinstance(segment, dict) or segment.get("id") != expected_id:
@@ -51,27 +71,43 @@ def _merged_segments(segments: Any) -> list[tuple[float, float, str]]:
             or not isinstance(end, (int, float))
             or not math.isfinite(start)
             or not math.isfinite(end)
+            or start < 0
             or start < previous_end
             or end <= start
         ):
             raise ValueError("transcript segment timestamps are invalid")
         text = segment.get("text")
-        if not isinstance(text, str) or not (text := _safe_line(text)):
+        if not isinstance(text, str) or not (cleaned := _safe_line(text)):
             raise ValueError("transcript segment text must be non-empty")
+        validated.append((float(start), float(end), cleaned))
+        previous_end = float(end)
+    return validated
 
+
+def write_markdown_from_json(
+    json_path: Path,
+    markdown_path: Path,
+) -> None:
+    payload = read_json(json_path)
+    write_markdown(markdown_path, payload)
+
+
+def _merged_segments(segments: Any) -> list[tuple[float, float, str]]:
+    validated = validate_segments(segments)
+
+    merged: list[tuple[float, float, str]] = []
+    current_start = current_end = 0.0
+    current_text = ""
+    for start, end, text in validated:
         if current_text and start - current_end > 5:
             merged.append((current_start, current_end, current_text))
             current_text = ""
         if not current_text:
-            current_start = float(start)
+            current_start = start
             current_text = text
         else:
-            separator = (
-                "" if unicodedata.category(current_text[-1]).startswith("P") else " "
-            )
-            current_text += separator + text
-        current_end = float(end)
-        previous_end = current_end
+            current_text = join_text(current_text, text)
+        current_end = end
         if current_text[-1] in STRONG_ENDINGS or len(current_text) > 64:
             merged.append((current_start, current_end, current_text))
             current_text = ""

@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+import scripts.complete_summary as complete_summary
 import scripts.continue_summary as continue_summary
 from scripts.summary_job import JobValidationError
 from scripts.transcription_input import TranscriptionInput, TranscriptionInputError
@@ -25,7 +26,7 @@ def make_needs_job(root: Path) -> tuple[Path, Path]:
                 "title": "测试视频",
                 "url": "https://www.bilibili.com/video/BVTEST/",
                 "uploader": "测试作者",
-                "summary_language": None,
+                "summary_language": "zh",
             },
             "resources": {
                 "fetch_manifest": "resource/fetch_manifest.json",
@@ -67,9 +68,10 @@ def test_continue_imports_job_local_snapshot(
 
     assert job["status"] == "prompt_ready"
     assert job["transcript"] == {"source": "audio_transcribe", "path": "transcript.md"}
+    assert job["video"]["summary_language"] == "zh"
     assert "transcription_manifest" not in job
     markdown = (job_path.parent / "transcript.md").read_text(encoding="utf-8")
-    assert "[00:00:00 - 00:00:02] 转写文本 结束。" in markdown
+    assert "[00:00:00 - 00:00:02] 转写文本结束。" in markdown
     prompt = (job_path.parent / job["prompt"]["path"]).read_text(encoding="utf-8")
     assert "[读取转写数据](transcript.md)" in prompt
 
@@ -154,7 +156,7 @@ def test_continue_reuses_local_snapshot_without_reading_upstream(
     assert continue_summary.continue_summary(job_path) == first
 
 
-def test_continue_main_moves_success_log_and_keeps_stdout_contract(
+def test_continue_main_keeps_log_in_cache_and_stdout_contract(
     workspace_tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys,
@@ -162,7 +164,6 @@ def test_continue_main_moves_success_log_and_keeps_stdout_contract(
     job_path, audio_path = make_needs_job(workspace_tmp_path)
     manifest_path = (workspace_tmp_path / "manifest.json").resolve()
     manifest_path.write_text("opaque", encoding="utf-8")
-    monkeypatch.setattr(continue_summary, "SKILL_ROOT", workspace_tmp_path)
     monkeypatch.setattr(
         continue_summary,
         "load_transcription",
@@ -193,7 +194,6 @@ def test_continue_main_keeps_failure_log_in_cache(
     job_path, _audio_path = make_needs_job(workspace_tmp_path)
     manifest_path = (workspace_tmp_path / "manifest.json").resolve()
     manifest_path.write_text("opaque", encoding="utf-8")
-    monkeypatch.setattr(continue_summary, "SKILL_ROOT", workspace_tmp_path)
     monkeypatch.setattr(
         continue_summary,
         "load_transcription",
@@ -215,7 +215,7 @@ def test_continue_main_keeps_failure_log_in_cache(
     assert "Traceback (most recent call last)" in logs[0].read_text(encoding="utf-8")
 
 
-def test_explicit_manifest_reimports_and_preserves_previous_summary(
+def test_explicit_manifest_reimports_and_deletes_previous_summary(
     workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_path, audio_path = make_needs_job(workspace_tmp_path)
@@ -234,12 +234,13 @@ def test_explicit_manifest_reimports_and_preserves_previous_summary(
     assert updated["status"] == "prompt_ready"
     assert "新的转写" in (job_path.parent / "transcript.md").read_text(encoding="utf-8")
     assert not summary.exists()
-    archived = list(job_path.parent.glob("*.superseded-*.md"))
-    assert [path.read_text(encoding="utf-8") for path in archived] == ["user summary"]
+    assert not list(job_path.parent.glob("*.superseded-*.md"))
     assert audio_path.is_file()
+    _, validation = complete_summary.complete_summary(job_path)
+    assert not validation.ok
 
 
-def test_language_change_preserves_transcript_and_archives_both_summary_paths(
+def test_language_change_preserves_transcript_and_deletes_old_summaries(
     workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_path, audio_path = make_needs_job(workspace_tmp_path)
@@ -253,23 +254,20 @@ def test_language_change_preserves_transcript_and_archives_both_summary_paths(
     )
     transcript_path = job_path.parent / "transcript.md"
     before = transcript_path.read_bytes()
-    (job_path.parent / job["prompt"]["summary_path"]).write_text(
-        "old zh", encoding="utf-8"
-    )
-    (job_path.parent / "BVTEST_summary_en.md").write_text(
-        "existing en", encoding="utf-8"
-    )
+    old_zh = job_path.parent / job["prompt"]["summary_path"]
+    old_zh.write_text("old zh", encoding="utf-8")
+    existing_en = job_path.parent / "BVTEST_summary_en.md"
+    existing_en.write_text("existing en", encoding="utf-8")
 
     updated = continue_summary.continue_summary(job_path, summary_language="en")
 
     assert updated["status"] == "prompt_ready"
+    assert updated["video"]["summary_language"] == "en"
     assert updated["prompt"]["summary_path"] == "BVTEST_summary_en.md"
     assert transcript_path.read_bytes() == before
-    assert not (job_path.parent / "BVTEST_summary_en.md").exists()
-    assert sorted(
-        path.read_text(encoding="utf-8")
-        for path in job_path.parent.glob("*.superseded-*.md")
-    ) == ["existing en", "old zh"]
+    assert not old_zh.exists()
+    assert not existing_en.exists()
+    assert not list(job_path.parent.glob("*.superseded-*.md"))
 
 
 @pytest.mark.parametrize(
@@ -295,9 +293,7 @@ def test_reimport_keeps_summary_language_when_transcript_language_changes(
     job = continue_summary.continue_summary(job_path, manifest)
 
     assert job["prompt"]["summary_path"] == f"BVTEST_summary_{expected}.md"
-    assert job["video"]["summary_language"] == (
-        explicit_language.lower() if explicit_language else None
-    )
+    assert job["video"]["summary_language"] == expected
 
 
 @pytest.mark.parametrize(
@@ -309,8 +305,6 @@ def test_default_summary_is_chinese_regardless_of_transcript_language(
 ):
     from dataclasses import replace
 
-    from scripts.complete_summary import complete_summary
-
     job_path, audio = make_needs_job(workspace_tmp_path)
     payload = replace(
         transcription(continue_summary._file_sha256(audio)), language=language
@@ -319,11 +313,11 @@ def test_default_summary_is_chinese_regardless_of_transcript_language(
     job = continue_summary.continue_summary(
         job_path, (workspace_tmp_path / "manifest.json").resolve()
     )
-    assert job["video"]["summary_language"] is None
+    assert job["video"]["summary_language"] == "zh"
     assert job["prompt"]["summary_path"] == "BVTEST_summary_zh.md"
     summary = job_path.parent / job["prompt"]["summary_path"]
     summary.write_text("中文总结。", encoding="utf-8")
-    completed, validation = complete_summary(job_path)
+    completed, validation = complete_summary.complete_summary(job_path)
     assert validation.ok
     prompt = job_path.parent / job["prompt"]["path"]
     prompt.unlink()
@@ -336,15 +330,14 @@ def test_default_summary_is_chinese_regardless_of_transcript_language(
     assert continue_summary.continue_summary(job_path) == completed
     assert summary.read_text(encoding="utf-8") == "中文总结。"
     assert "总结语言：中文（zh）。" in prompt.read_text(encoding="utf-8")
-    assert not list(job_path.parent.glob("*.superseded-*.md"))
 
     regenerated = continue_summary.continue_summary(job_path, regenerate_summary=True)
     assert regenerated == {**completed, "status": "prompt_ready"}
     assert not summary.exists()
-    assert len(list(job_path.parent.glob("*.superseded-*.md"))) == 1
+    assert not list(job_path.parent.glob("*.superseded-*.md"))
 
 
-def test_switch_language_with_cli_archives_completed_summary(
+def test_switch_language_with_cli_deletes_completed_summary(
     workspace_tmp_path, monkeypatch
 ):
     job_path, summary = completed_job_with_summary(workspace_tmp_path, monkeypatch)
@@ -358,7 +351,7 @@ def test_switch_language_with_cli_archives_completed_summary(
     assert switched["prompt"]["summary_path"] == "BVTEST_summary_ru.md"
     assert (job_path.parent / "transcript.md").read_bytes() == transcript
     assert not summary.exists()
-    assert len(list(job_path.parent.glob("*.superseded-*.md"))) == 1
+    assert not list(job_path.parent.glob("*.superseded-*.md"))
     assert continue_summary.continue_summary(job_path) == switched
 
 
@@ -375,38 +368,37 @@ def test_invalid_summary_language_does_not_modify_job(
 
 
 @pytest.mark.parametrize("language", ["en", "fr"])
-def test_existing_summary_language_survives_restore_and_reimport(
+def test_persisted_summary_language_survives_restore_and_reimport(
     workspace_tmp_path, monkeypatch, language
 ):
     job_path, summary = completed_job_with_summary(workspace_tmp_path, monkeypatch)
     job = read_json(job_path)
     previous_summary = summary.with_name(f"BVTEST_summary_{language}.md")
     summary.rename(previous_summary)
+    job["video"]["summary_language"] = language
     job["prompt"]["summary_path"] = previous_summary.name
-    assert job["video"]["summary_language"] is None
     write_json(job_path, job)
 
     assert continue_summary.continue_summary(job_path) == job
     assert previous_summary.read_text(encoding="utf-8") == "existing user summary"
-    assert not list(job_path.parent.glob("*.superseded-*.md"))
 
     imported = continue_summary.continue_summary(
         job_path, (workspace_tmp_path / "manifest.json").resolve()
     )
+    assert imported["video"]["summary_language"] == language
     assert imported["prompt"]["summary_path"] == previous_summary.name
     assert imported["status"] == "prompt_ready"
-    assert len(list(job_path.parent.glob("*.superseded-*.md"))) == 1
+    assert not previous_summary.exists()
 
 
-@pytest.mark.parametrize("explicit_language", [None, "pt-br"])
 def test_unsupported_existing_language_requires_explicit_supported_selection(
-    workspace_tmp_path, monkeypatch, explicit_language
+    workspace_tmp_path, monkeypatch
 ):
     job_path, summary = completed_job_with_summary(workspace_tmp_path, monkeypatch)
     job = read_json(job_path)
     old_summary = summary.with_name("BVTEST_summary_pt-br.md")
     summary.rename(old_summary)
-    job["video"]["summary_language"] = explicit_language
+    job["video"]["summary_language"] = "pt-br"
     job["prompt"]["summary_path"] = old_summary.name
     write_json(job_path, job)
     before = job_path.read_bytes()
@@ -418,9 +410,10 @@ def test_unsupported_existing_language_requires_explicit_supported_selection(
 
     updated = continue_summary.continue_summary(job_path, summary_language="zh")
     assert updated["status"] == "prompt_ready"
+    assert updated["video"]["summary_language"] == "zh"
     assert updated["prompt"]["summary_path"] == "BVTEST_summary_zh.md"
     assert not old_summary.exists()
-    assert len(list(job_path.parent.glob("*.superseded-*.md"))) == 1
+    assert not list(job_path.parent.glob("*.superseded-*.md"))
 
 
 @pytest.mark.parametrize("language", ["es", "pt-BR"])
@@ -453,7 +446,7 @@ def completed_job_with_summary(
 
 
 @pytest.mark.parametrize("initial_status", ["prompt_ready", "complete"])
-def test_regenerate_archives_summary_and_keeps_transcript_and_language(
+def test_regenerate_deletes_summary_and_keeps_transcript_and_language(
     workspace_tmp_path, monkeypatch, initial_status
 ):
     job_path, summary = completed_job_with_summary(workspace_tmp_path, monkeypatch)
@@ -474,13 +467,12 @@ def test_regenerate_archives_summary_and_keeps_transcript_and_language(
     assert updated == {**job, "status": "prompt_ready"}
     assert transcript_path.read_bytes() == transcript_before
     assert not summary.exists()
-    archived = list(job_path.parent.glob("*.superseded-*.md"))
-    assert len(archived) == 1
-    assert archived[0].read_text(encoding="utf-8") == "existing user summary"
+    assert not list(job_path.parent.glob("*.superseded-*.md"))
+    _, validation = complete_summary.complete_summary(job_path)
+    assert not validation.ok
     assert (
         continue_summary.continue_summary(job_path, regenerate_summary=True) == updated
     )
-    assert list(job_path.parent.glob("*.superseded-*.md")) == archived
 
 
 def test_regenerate_requires_transcript_before_mutating_job(workspace_tmp_path):
@@ -491,37 +483,6 @@ def test_regenerate_requires_transcript_before_mutating_job(workspace_tmp_path):
             job_path, summary_language="en", regenerate_summary=True
         )
     assert job_path.read_bytes() == before
-
-
-@pytest.mark.parametrize("operation", ["publish", "archive", "prompt"])
-def test_regenerate_failure_preserves_old_summary_and_input(
-    workspace_tmp_path, monkeypatch, operation
-):
-    job_path, summary = completed_job_with_summary(workspace_tmp_path, monkeypatch)
-    transcript_path = job_path.parent / "transcript.md"
-    transcript_before = transcript_path.read_bytes()
-
-    def deny(*args, **kwargs):
-        raise PermissionError("operation denied")
-
-    if operation == "publish":
-        monkeypatch.setattr(continue_summary, "publish_job", deny)
-    elif operation == "archive":
-        monkeypatch.setattr(Path, "rename", deny)
-    else:
-        monkeypatch.setattr(continue_summary, "_write_prompt", deny)
-
-    with pytest.raises(PermissionError):
-        continue_summary.continue_summary(job_path, regenerate_summary=True)
-
-    assert transcript_path.read_bytes() == transcript_before
-    assert read_json(job_path)["status"] == (
-        "complete" if operation == "publish" else "prompt_ready"
-    )
-    preserved = (
-        summary if summary.exists() else next(job_path.parent.glob("*.superseded-*.md"))
-    )
-    assert preserved.read_text(encoding="utf-8") == "existing user summary"
 
 
 @pytest.mark.parametrize("damage", ["old_version", "unknown_field", "missing_field"])
@@ -551,7 +512,7 @@ def test_incompatible_job_preserves_user_summary_and_artifacts(
     } == before
 
 
-def test_failed_invalidation_does_not_move_summary_or_change_input(
+def test_failed_invalidation_does_not_delete_summary_or_change_input(
     workspace_tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -569,34 +530,6 @@ def test_failed_invalidation_does_not_move_summary_or_change_input(
     assert read_json(job_path)["status"] == "complete"
     assert summary.read_text(encoding="utf-8") == "existing user summary"
     assert (job_path.parent / "transcript.md").read_bytes() == before
-    assert not list(job_path.parent.glob("*.superseded-*.md"))
-
-
-def test_partial_archive_failure_restores_all_summaries(
-    workspace_tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    job_path, summary = completed_job_with_summary(workspace_tmp_path, monkeypatch)
-    target = job_path.parent / "BVTEST_summary_en.md"
-    target.write_text("existing target summary", encoding="utf-8")
-    original_rename = Path.rename
-    calls = 0
-
-    def fail_second_rename(source: Path, destination: Path) -> Path:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise PermissionError("rename denied")
-        return original_rename(source, destination)
-
-    monkeypatch.setattr(Path, "rename", fail_second_rename)
-    with pytest.raises(PermissionError, match="rename denied"):
-        continue_summary.continue_summary(job_path, summary_language="en")
-
-    assert read_json(job_path)["status"] == "prompt_ready"
-    assert summary.read_text(encoding="utf-8") == "existing user summary"
-    assert target.read_text(encoding="utf-8") == "existing target summary"
-    assert not list(job_path.parent.glob("*.superseded-*.md"))
 
 
 def test_continue_rejects_video_id_that_could_escape_output_directory(

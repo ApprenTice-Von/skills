@@ -1,15 +1,10 @@
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import MutableMapping
 
-from scripts.process_logging import (
-    ProcessLogger,
-    SetupError,
-    create_timestamped_log_path,
-)
+from scripts.process_logging import SetupError, create_timestamped_log_path
 from scripts.runtime_paths import RuntimePaths
 
 PYTHON_VERSION = (3, 12)
@@ -26,7 +21,7 @@ class SetupPaths:
     venv_python: Path
 
     @classmethod
-    def from_root(cls, root: Path, data_dir: Path | None = None) -> "SetupPaths":
+    def from_root(cls, root: Path, data_dir: Path | None = None) -> SetupPaths:
         root = root.resolve()
         runtime = RuntimePaths.resolve(data_dir, root=root)
         cache_dir = runtime.data_dir / ".cache"
@@ -59,23 +54,3 @@ def assert_python_312(version: tuple[int, int, int], context: str) -> None:
         raise SetupError(
             f"{context} uses Python {version_text}; this setup requires Python 3.12."
         )
-
-
-def read_python_version(python: Path, logger: ProcessLogger) -> tuple[int, int, int]:
-    result = logger.run(
-        [
-            python,
-            "-c",
-            "import sys; print('.'.join(map(str, sys.version_info[:3])))",
-        ],
-        f"Check Python version for {python}",
-    )
-    try:
-        major, minor, patch = result.output.strip().splitlines()[-1].split(".")
-        return int(major), int(minor), int(patch)
-    except (IndexError, ValueError) as exc:
-        raise SetupError(f"Unable to read Python version from {python}.") from exc
-
-
-def current_python() -> Path:
-    return Path(sys.executable).resolve()

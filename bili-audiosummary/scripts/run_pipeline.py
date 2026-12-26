@@ -1,20 +1,25 @@
+from __future__ import annotations
+
 import argparse
-import os
 import re
 import time
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
+
+from yt_dlp.utils import DownloadError
 
 from scripts import fetch_audio, subtitle_transcript
 from scripts.config import SUMMARY_LANGUAGES
-from scripts.continue_summary import _continue_summary_unlocked
-from scripts.prepare_audio import _prepare_job_audio_unlocked
+from scripts.continue_summary import continue_summary_job
+from scripts.prepare_audio import prepare_job_audio
 from scripts.process_logging import (
-    LoggingSession,
     create_timestamped_log_path,
+    file_logging,
     filesystem_cli,
     get_logger,
+    report_failure,
     result,
     status,
 )
@@ -22,13 +27,12 @@ from scripts.runtime_options import FetchOptions, PipelineOptions
 from scripts.runtime_paths import add_data_dir_argument
 from scripts.summary_job import (
     JOB_FILENAME,
-    job_lock,
     load_job,
     publish_job,
     relative_path,
     resolve_local_path,
 )
-from scripts.summary_prompt import write_summary_prompt
+from scripts.summary_prompt import normalize_summary_language, write_summary_prompt
 from scripts.utils import (
     normalize_bilibili_video_url,
     path_to_posix,
@@ -36,6 +40,11 @@ from scripts.utils import (
 )
 
 logger = get_logger(__name__)
+PROTECTED_REDIRECT_STATUSES = {"needs_transcription", "prompt_ready", "complete"}
+
+
+class _RedirectTargetProtectedError(RuntimeError):
+    pass
 
 
 def format_duration(seconds: float) -> str:
@@ -57,7 +66,6 @@ def make_fetch_args(options: PipelineOptions) -> FetchOptions:
         output_dir=options.paths.results_dir,
         paths=options.paths,
         cookies=options.cookies,
-        playlist=False,
         skip_audio=True,
         skip_subtitles=options.skip_subtitles,
         language=options.language,
@@ -118,6 +126,7 @@ def _job_base(
     audio_files = [
         Path(path).resolve() for path in fetch_result.get("audio_files") or []
     ]
+    summary_language = normalize_summary_language(options.summary_language)
     return {
         "status": "preparing",
         "video": {
@@ -125,7 +134,7 @@ def _job_base(
             "title": str(manifest.get("title") or fetch_result["video_id"]),
             "url": str(manifest.get("url") or options.url),
             "uploader": metadata.get("uploader"),
-            "summary_language": options.summary_language,
+            "summary_language": summary_language,
         },
         "resources": {
             "fetch_manifest": relative_path(
@@ -144,14 +153,15 @@ def _job_base(
 
 
 def _video_id_from_normalized_url(normalized_url: str) -> str:
-    match = re.search(r"/video/(BV[0-9A-Za-z]+)", normalized_url)
+    parts = urlsplit(normalized_url)
+    match = re.search(r"/video/(BV[0-9A-Za-z]+)(?:/|$)", parts.path)
     if match is None:
         raise ValueError(
             "A canonical Bilibili BV video URL is required to create the summary job."
         )
 
     video_id = match.group(1)
-    page_values = parse_qs(urlsplit(normalized_url).query).get("p", [])
+    page_values = parse_qs(parts.query).get("p", [])
     if page_values:
         page = page_values[-1]
         if not re.fullmatch(r"[1-9][0-9]*", page):
@@ -172,6 +182,7 @@ def _preparing_job(
         result_dir.relative_to(results_root)
     except ValueError as exc:
         raise ValueError("Video result path escapes the results directory.") from exc
+    summary_language = normalize_summary_language(options.summary_language)
     return result_dir / JOB_FILENAME, {
         "status": "preparing",
         "video": {
@@ -179,7 +190,7 @@ def _preparing_job(
             "title": video_id,
             "url": normalized_url,
             "uploader": None,
-            "summary_language": options.summary_language,
+            "summary_language": summary_language,
         },
         "resources": {
             "fetch_manifest": "resource/fetch_manifest.json",
@@ -193,15 +204,37 @@ def _preparing_job(
     }
 
 
-def _failed_job(payload: dict[str, Any], stage: str, exc: Exception) -> dict[str, Any]:
+def _failed_message(stage: str, exc: Exception) -> str:
     safe_messages = {"No usable audio file is available for external transcription."}
-    message = (
-        str(exc)
-        if str(exc) in safe_messages
-        else "Bilibili resource preparation failed."
+    if str(exc) in safe_messages:
+        return str(exc)
+    if isinstance(exc, fetch_audio.CookieRequiredError):
+        return "Bilibili returned HTTP 412; a valid logged-in cookies.txt file is required."
+    if isinstance(exc, RuntimeError) and "ffmpeg-binaries-compat" in str(exc):
+        return (
+            "Packaged ffmpeg-binaries-compat is unavailable; "
+            "run setup_windows.bat to repair the environment."
+        )
+    if isinstance(exc, PermissionError):
+        return "Filesystem permission error during preparation; check directory permissions and full log."
+    if isinstance(exc, FileNotFoundError):
+        return "Required local file was not found during preparation; see full log."
+    if isinstance(exc, TimeoutError):
+        return "Network or I/O operation timed out during preparation; see full log."
+    if isinstance(exc, (ConnectionError, URLError)):
+        return "Network error while contacting Bilibili; see full log."
+    if isinstance(exc, DownloadError):
+        return "yt-dlp failed to fetch Bilibili resources; see full log."
+    if isinstance(exc, OSError):
+        return "Filesystem or I/O error during preparation; see full log."
+    return (
+        "Bilibili resource preparation failed."
         if stage == "fetch"
         else "Summary preparation failed."
     )
+
+
+def _failed_job(payload: dict[str, Any], stage: str, exc: Exception) -> dict[str, Any]:
     return {
         **payload,
         "status": "failed",
@@ -210,9 +243,18 @@ def _failed_job(payload: dict[str, Any], stage: str, exc: Exception) -> dict[str
         "error": {
             "stage": stage,
             "type": type(exc).__name__,
-            "message": message,
+            "message": _failed_message(stage, exc),
         },
     }
+
+
+def _cleanup_empty_preparing_dir(preparing_job_path: Path) -> None:
+    if preparing_job_path.is_file():
+        preparing_job_path.unlink()
+    try:
+        preparing_job_path.parent.rmdir()
+    except OSError:
+        pass
 
 
 def parse_args() -> argparse.Namespace:
@@ -243,20 +285,17 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _run_pipeline_unlocked(
+def _run_pipeline_impl(
     options: PipelineOptions,
+    preparing_job_path: Path,
+    job: dict[str, Any],
 ) -> dict[str, Any]:
     pipeline_started_at = time.perf_counter()
     fetch_args = make_fetch_args(options)
-    job_path, job = _preparing_job(options)
-    preparing_job_path = job_path
+    job_path = preparing_job_path
     if job_path.exists():
         existing_job = load_job(job_path)
-        if existing_job["status"] in {
-            "needs_transcription",
-            "prompt_ready",
-            "complete",
-        }:
+        if existing_job["status"] in PROTECTED_REDIRECT_STATUSES:
             transcript = existing_job["transcript"]
             if transcript is not None and transcript["source"] == "bilibili_subtitle":
                 if options.skip_subtitles:
@@ -282,7 +321,7 @@ def _run_pipeline_unlocked(
                     logger,
                     "Existing transcription retained; subtitle selection does not apply.",
                 )
-            existing_job = _continue_summary_unlocked(
+            existing_job = continue_summary_job(
                 job_path, summary_language=options.summary_language
             )
             result(logger, "Summary Job: %s", path_to_posix(job_path))
@@ -290,13 +329,26 @@ def _run_pipeline_unlocked(
                 "fetch": None,
                 "job": existing_job,
                 "job_path": job_path,
-                "log_path": None,
             }
     publish_job(job_path, job)
+
+    def _guard_redirect_target(_video_id: str, target_dir: Path) -> None:
+        target_job_path = target_dir / JOB_FILENAME
+        if target_job_path != preparing_job_path and target_job_path.exists():
+            existing = load_job(target_job_path)
+            if existing["status"] in PROTECTED_REDIRECT_STATUSES:
+                _cleanup_empty_preparing_dir(preparing_job_path)
+                raise _RedirectTargetProtectedError(
+                    f"Refusing to overwrite existing {existing['status']} job: {target_job_path}"
+                )
+
+    fetch_args.before_write = _guard_redirect_target
 
     fetch_started_at = time.perf_counter()
     try:
         fetch_result = fetch_audio.run_fetch(fetch_args)
+    except _RedirectTargetProtectedError:
+        raise
     except Exception as exc:
         publish_job(job_path, _failed_job(job, "fetch", exc))
         raise
@@ -308,17 +360,18 @@ def _run_pipeline_unlocked(
 
     result_dir = Path(fetch_result["paths"]["result"]).resolve()
     fetched_job_path = result_dir / JOB_FILENAME
-    if fetched_job_path != job_path and fetched_job_path.exists():
+    if fetched_job_path != preparing_job_path and fetched_job_path.exists():
         existing_job = load_job(fetched_job_path)
-        if existing_job["status"] in {"prompt_ready", "complete"}:
-            raise RuntimeError(
+        if existing_job["status"] in PROTECTED_REDIRECT_STATUSES:
+            _cleanup_empty_preparing_dir(preparing_job_path)
+            raise _RedirectTargetProtectedError(
                 f"Refusing to overwrite existing {existing_job['status']} job: {fetched_job_path}"
             )
     job_path = fetched_job_path
     job = _job_base(fetch_result, result_dir, options)
     publish_job(job_path, job)
-    if preparing_job_path != job_path and preparing_job_path.is_file():
-        os.unlink(preparing_job_path)
+    if preparing_job_path != job_path:
+        _cleanup_empty_preparing_dir(preparing_job_path)
     stage = "prepare_transcript"
     try:
         selected_subtitle = None
@@ -336,7 +389,7 @@ def _run_pipeline_unlocked(
 
         if selected_subtitle is None:
             stage = "prepare_audio"
-            job = _prepare_job_audio_unlocked(
+            job = prepare_job_audio(
                 job_path, job, paths=options.paths, cookies=options.cookies
             )
             fetch_result["audio_files"] = [
@@ -357,11 +410,12 @@ def _run_pipeline_unlocked(
             )
             stage = "build_prompt"
             status(logger, "[Stage] Build summary prompt")
+            resolved_language = job["video"]["summary_language"]
             prompt_result = write_summary_prompt(
                 result_dir=result_dir,
                 video_id=fetch_result["video_id"],
                 transcript_markdown_path=transcript_result["markdown_path"],
-                summary_language=options.summary_language,
+                summary_language=resolved_language,
             )
             job = {
                 **job,
@@ -405,48 +459,42 @@ def _run_pipeline_unlocked(
             path_to_posix(result_dir / job["prompt"]["path"]),
         )
 
-    session = LoggingSession.current()
     return {
         "fetch": fetch_result,
         "job": job,
         "job_path": job_path,
-        "log_path": session.log_path if session is not None else None,
     }
 
 
 def run_pipeline(args: argparse.Namespace | PipelineOptions) -> dict[str, Any]:
     options = PipelineOptions.from_args(args)
-    preparing_job_path, _ = _preparing_job(options)
-    with job_lock(preparing_job_path):
-        try:
-            return _run_pipeline_unlocked(options)
-        except Exception as exc:
-            if preparing_job_path.is_file():
-                try:
-                    preparing = load_job(preparing_job_path)
-                except (OSError, ValueError):
-                    preparing = None
-                if preparing is not None and preparing["status"] == "preparing":
-                    publish_job(
-                        preparing_job_path,
-                        _failed_job(preparing, "prepare", exc),
-                    )
-            raise
+    preparing_job_path, preparing_job = _preparing_job(options)
+    try:
+        return _run_pipeline_impl(options, preparing_job_path, preparing_job)
+    except Exception as exc:
+        if preparing_job_path.is_file():
+            try:
+                preparing = load_job(preparing_job_path)
+            except (OSError, ValueError):
+                preparing = None
+            if preparing is not None and preparing["status"] == "preparing":
+                publish_job(
+                    preparing_job_path,
+                    _failed_job(preparing, "prepare", exc),
+                )
+        raise
 
 
 @filesystem_cli
 def main() -> int:
     options = PipelineOptions.from_args(parse_args())
     paths = options.paths
-    log_path = create_timestamped_log_path(
-        paths.logs_dir,
-        "pipeline",
-    )
-    with LoggingSession(log_path) as session:
+    log_path = create_timestamped_log_path(paths.logs_dir, "pipeline")
+    with file_logging(log_path) as active_log:
         try:
             run_pipeline(options)
         except Exception as exc:
-            session.report_failure(exc)
+            report_failure(exc, active_log)
             return 2 if isinstance(exc, fetch_audio.CookieRequiredError) else 1
     return 0
 

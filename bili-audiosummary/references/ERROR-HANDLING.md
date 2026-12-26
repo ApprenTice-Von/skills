@@ -7,7 +7,7 @@
 - 执行权限选择遵循 [SKILL.md 的环境策略](../SKILL.md#环境)。已知沙箱不满足所需权限时，直接使用宿主允许的执行机制，不先在同一限制下反复尝试。宿主不允许所需权限时，报告具体受阻步骤；已有本地输入且权限足够时，可继续本地总结与校验。
 - setup 可能下载 Python 3.12，并通过 uv 访问包索引和 GitHub 固定 tag 合同依赖；需要相应网络权限，以及 Skill `.venv`、uv 缓存和 Python 安装位置的写入权限。仅放开 Bilibili 域名不足以完成 setup。
 - 首次资源准备需要访问 Bilibili 的页面、接口和字幕服务；字幕不可用、被明确跳过或后来补充音频时，还需访问音频 CDN。浏览器或搜索工具能打开视频页面，不代表命令行下载进程具有相同网络权限。可用字幕路径不下载音频，但仍须读取 job 确认已进入 `prompt_ready`。
-- 依赖检查会写入日志与 JSON 报告，并启动 uv、ffmpeg 和 ffprobe 子进程。继续与完成步骤使用本地输入，也会写日志、获取 job lock 或更新文件。网络权限、目录读写权限和子进程执行权限分别判断，不能把这些命令当作无需写权限的纯读取操作。
+- 依赖检查会写入日志与 JSON 报告，并启动 uv、ffmpeg 和 ffprobe 子进程。继续与完成步骤使用本地输入，也会写日志或更新文件。网络权限、目录读写权限和子进程执行权限分别判断，不能把这些命令当作无需写权限的纯读取操作。
 - DNS、连接、代理或证书错误先结合原始日志与宿主限制判断；文件访问被拒绝先核对绝对失败路径。不把所有网络错误都归因于沙箱，不把网络或权限错误当作缺包，也不通过更换镜像、重装依赖或改用其他内容来源掩盖原始失败。
 
 ## 运行目录与写入失败
@@ -90,7 +90,7 @@ uv run --no-sync python -m scripts.run_pipeline `
 
 - 仅可复用属于所请求 Bilibili language group 且能解析为非空 segment 的 `.srt` 文件。
 - start 与 end timestamp 相等的 cue 会被记录并跳过。其他有效 cue 仍可使用；如果没有剩余有效 cue，尝试其他字幕或回退到音频转写。
-- 倒置或重叠的时间戳使该字幕不可用，尝试其他字幕或回退到音频转写。字幕文件权限错误直接失败，不当作无字幕回退；HTTP 412 仍遵循 Cookie 规则。
+- 倒置或严重重叠的时间戳使该字幕不可用，尝试其他字幕或回退到音频转写；轻微边界重叠会夹紧到前一条结束时间，若夹紧后区间退化则合并其文本到前一条而不输出倒置时间戳。字幕文件权限错误直接失败，不当作无字幕回退；HTTP 412 仍遵循 Cookie 规则。
 - 其他字幕文件不会阻止重新尝试下载目标语言字幕。
 - 空或格式错误的 cached SRT 应写入日志，并在可能时替换。
 - 下载结果只有非 SRT 字幕时记录 warning；没有可用 SRT 时由 pipeline 准备音频。
@@ -123,18 +123,17 @@ uv run --no-sync python -m scripts.continue_summary "<absolute-summary-job-path>
   --transcription-manifest "<absolute-manifest-path>"
 ```
 
-adapter 校验公共 bundle，并比较 job 音频的 SHA-256。`resources.audio` 为 `null` 时先用 `scripts.prepare_audio` 补充音频。读取或音频身份失败时保留当前输入与总结；不得编辑、删除或修复上游目录。通过验证后，旧总结改名留存，任务回到 `prompt_ready`。同一路径再次传入也表示显式重新导入。
+adapter 校验公共 bundle，并比较 job 音频的 SHA-256。`resources.audio` 为 `null` 时先用 `scripts.prepare_audio` 补充音频。读取或音频身份失败时保留当前输入与总结；不得编辑、删除或修复上游目录。通过验证后，旧总结直接删除，任务回到 `prompt_ready`。同一路径再次传入也表示显式重新导入。
 
 不传 manifest 时使用本地输入。单纯恢复可重建 prompt 和原生字幕 Markdown，不改写已有总结；外部转写的本地 Markdown 缺失时，需要重新提供 manifest。切语言使用 `--summary-language`，支持范围见 [SKILL.md](../SKILL.md#1-准备资源和任务)；同语言按新要求重写使用 `--regenerate-summary`。两者均无需重新下载或转写；没有转写输入时不能要求重新总结。
 
-旧任务使用集合外的总结语言时，继续命令会在改写产物前拒绝。显式指定受支持的 `--summary-language` 后继续，旧总结按语言切换规则归档；不手动编辑 job 或删除已有总结。
+旧任务使用集合外的总结语言时，继续命令会在改写产物前拒绝。显式指定受支持的 `--summary-language` 后继续，旧总结按语言切换规则删除；不手动编辑 job 或删除已有总结。
 
 ## 输入与总结替换失败
 
-输入替换、实际语言切换和 `--regenerate-summary` 均先撤销 `complete`，再将旧总结与目标同名总结归档为 `.superseded-<id>.md`；归档内容不能作为当前结果交付。
+输入替换、实际语言切换和 `--regenerate-summary` 均先撤销 `complete`，再直接删除旧总结与目标同名总结文件，确保完成检查不会把未更新的旧总结误判为有效结果。
 
-- 撤销完成状态失败：不移动旧总结，也不替换输入。
-- 归档失败：回滚已经移动的总结。若回滚也失败，按错误报告中的备份路径保留并找回内容；不要删除任务。
+- 撤销完成状态失败：不删除旧总结，也不替换输入。
 - 输入、prompt 或最终 job 发布失败：多个 artifact 不构成整体事务，旧输入不保证原样保留；任务可能已回到 `prompt_ready`，不能仅凭状态交付。
 
 按原操作恢复：替换转写时重新传入目标 manifest；切换语言时再次传入目标 `--summary-language`；使用当前转写重写时再次传入 `--regenerate-summary`。恢复后重新编写或检查总结，并通过 completion 再交付。仅重写或切换语言时，不为恢复而重新导入无关的上游转写。
@@ -181,8 +180,6 @@ job 为 `needs_transcription` 时，继续调用转写 Skill 并导入结果；`
 
 ## 合同包检查
 
-检查器和 setup 复用本 Skill 的 `scripts/contract_check.py`：从 `pyproject.toml` 读取合同包要求，通过当前解释器的 `importlib.metadata` 读取 distribution 版本，检查 `load_result`、`TranscriptionResult`、`ResultValidationError` 和 `PUBLIC_SCHEMA_VERSION=6`。版本不符、包缺失、声明不可读或无效、API 不完整时返回失败，不能报告 ready。JSON 检查项包含 expected、actual 和同步建议。
-
-缺少 `packaging` 时，检查器仍输出日志与 JSON 报告；`contract:version` 标记失败并给出依赖同步建议，公共 API 和其他检查继续执行。
+检查器（`scripts/check_dependencies.py`）和 setup（`scripts/setup/bootstrap.py`）均直接内联导入 `audio_transcribe_contract`，核对 `load_result`、`TranscriptionResult`、`ResultValidationError` 和 `PUBLIC_SCHEMA_VERSION=6`。包缺失、schema 版本不符或公共 API 不完整时返回失败，不能报告 ready。JSON 检查项包含 expected、actual 和同步建议。
 
 `uv pip check` 仅检查已安装包之间的一致性，不证明它们满足当前项目声明。按本 Skill 环境策略显式同步后，使用 `uv run --no-sync python -m scripts.check_dependencies` 复查，避免自动同步掩盖旧包问题。实际接入转写时仍通过 `load_result()` 验证完整公共 bundle；能力检查不能代替该验证。

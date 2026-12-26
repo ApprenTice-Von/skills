@@ -2,10 +2,22 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from pathlib import Path
 
-from scripts.process_logging import ProcessLogger, SetupError, filesystem_cli
+from scripts.process_logging import (
+    SetupError,
+    file_logging,
+    filesystem_cli,
+    get_logger,
+    report_failure,
+    result,
+    run_command,
+    status,
+)
 from scripts.runtime_paths import add_data_dir_argument
+
+logger = get_logger("setup")
 
 
 def run_setup(root: Path | None = None, *, data_dir: Path | None = None) -> Path:
@@ -14,62 +26,47 @@ def run_setup(root: Path | None = None, *, data_dir: Path | None = None) -> Path
         assert_python_312,
         configure_environment,
         create_log_path,
-        current_python,
-        read_python_version,
     )
     from scripts.setup.install_core import (
         resolve_packaged_ffmpeg,
+        verify_contract,
         verify_core_imports,
         verify_ffmpeg_executables,
     )
 
-    root = root or Path(__file__).resolve().parents[2]
+    root = (root or Path(__file__).resolve().parents[2]).resolve()
     paths = SetupPaths.from_root(root, data_dir)
-    logger = ProcessLogger(create_log_path(paths))
-    launcher_python = current_python()
-    venv_python = paths.venv_python
-    try:
-        configure_environment(paths, os.environ)
-        logger.result("Full log: %s", logger.log_path)
-        logger.step(1, 3, "Verify setup Python 3.12")
-        assert_python_312(
-            read_python_version(launcher_python, logger),
-            "Setup launcher",
-        )
+    configure_environment(paths, os.environ)
+    with file_logging(create_log_path(paths)) as active_log:
+        try:
+            result(logger, "Full log: %s", active_log)
+            assert_python_312(sys.version_info[:3], "Setup launcher")
 
-        logger.step(2, 3, "Sync core dependencies")
-        logger.run(
-            ["uv", "sync", "--python", "3.12", "--no-dev"],
-            "Sync core dependencies",
-            env=os.environ,
-            cwd=root,
-        )
-        assert_python_312(read_python_version(venv_python, logger), "Existing .venv")
+            status(logger, "[1/2] Sync core dependencies")
+            run_command(
+                ["uv", "sync", "--python", "3.12", "--no-dev"],
+                "Sync core dependencies",
+                env=os.environ,
+                cwd=root,
+            )
 
-        logger.step(3, 3, "Verify core imports and packaged ffmpeg")
-        logger.run(
-            [venv_python, "-m", "scripts.contract_check"],
-            "Verify transcription contract version and API",
-            env=os.environ,
-            cwd=paths.root,
-        )
-        verify_core_imports(venv_python, logger, os.environ)
-        ffmpeg, ffprobe = resolve_packaged_ffmpeg(
-            venv_python,
-            logger,
-            os.environ,
-        )
-        verify_ffmpeg_executables(ffmpeg, ffprobe, logger)
+            status(logger, "[2/2] Verify contract, core imports, and packaged ffmpeg")
+            verify_contract(paths.venv_python, os.environ, cwd=paths.root)
+            verify_core_imports(paths.venv_python, os.environ)
+            ffmpeg, ffprobe = resolve_packaged_ffmpeg(
+                paths.venv_python,
+                os.environ,
+                cwd=paths.root,
+            )
+            verify_ffmpeg_executables(ffmpeg, ffprobe)
 
-        logger.result("Setup completed.")
-        return logger.log_path
-    except Exception as exc:
-        logger.report_failure(exc)
-        if not isinstance(exc, SetupError):
-            raise SetupError(f"Setup failed. See {logger.log_path}") from exc
-        raise
-    finally:
-        logger.close()
+            result(logger, "Setup completed.")
+            return active_log
+        except Exception as exc:
+            report_failure(exc, active_log)
+            if not isinstance(exc, SetupError):
+                raise SetupError(f"Setup failed. See {active_log}") from exc
+            raise
 
 
 @filesystem_cli

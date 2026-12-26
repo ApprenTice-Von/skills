@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 import argparse
+import logging
 import re
 from pathlib import Path
 from typing import Any, cast
@@ -15,11 +18,11 @@ from scripts.config import (
     SUBTITLE_LANGUAGE_PRIORITY,
 )
 from scripts.process_logging import (
-    LoggingSession,
-    YtDlpLogger,
     create_timestamped_log_path,
+    file_logging,
     filesystem_cli,
     get_logger,
+    report_failure,
     result,
     status,
 )
@@ -37,6 +40,23 @@ from scripts.utils import (
 )
 
 logger = get_logger(__name__)
+
+
+class YtDlpLogger:
+    def __init__(self, target: logging.Logger) -> None:
+        self.logger = target
+
+    def debug(self, message: str) -> None:
+        self.logger.debug(message)
+
+    def info(self, message: str) -> None:
+        self.logger.info(message)
+
+    def warning(self, message: str) -> None:
+        self.logger.warning(message)
+
+    def error(self, message: str) -> None:
+        self.logger.error(message)
 
 
 class CookieRequiredError(RuntimeError):
@@ -105,10 +125,7 @@ def sort_subtitle_files(
         )
         return language_order, -path.stat().st_mtime, path.name
 
-    return sorted(
-        paths,
-        key=sort_key,
-    )
+    return sorted(paths, key=sort_key)
 
 
 def filter_subtitle_files_by_language(
@@ -158,7 +175,7 @@ def add_cookie_options(ydl_options: dict[str, Any], options: FetchOptions) -> No
 
 def make_base_options(options: FetchOptions) -> dict[str, Any]:
     ydl_options: dict[str, Any] = {
-        "noplaylist": not options.playlist,
+        "noplaylist": True,
         "retries": options.retries,
         "fragment_retries": options.retries,
         "socket_timeout": options.socket_timeout,
@@ -214,11 +231,12 @@ def get_video_id(info: dict[str, Any]) -> str:
 
 def build_canonical_url(info: dict[str, Any], video_id: str) -> str:
     source_url = str(info.get("webpage_url") or info.get("original_url") or "")
-    bvid_match = re.search(r"/video/(BV[0-9A-Za-z]+)", source_url)
+    parts = urlsplit(source_url)
+    bvid_match = re.search(r"/video/(BV[0-9A-Za-z]+)(?:/|$)", parts.path)
     bvid = bvid_match.group(1) if bvid_match else video_id.split("_p", 1)[0]
 
     page_match = re.search(r"_p([0-9]+)$", str(info.get("id") or video_id))
-    query_page = parse_qs(urlsplit(source_url).query).get("p", [])
+    query_page = parse_qs(parts.query).get("p", [])
     page = page_match.group(1) if page_match else (query_page[0] if query_page else "")
     page_suffix = f"?p={page}" if page else ""
     return f"https://www.bilibili.com/video/{bvid}/{page_suffix}"
@@ -420,9 +438,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cookies", type=Path, help="Path to a Netscape-format cookies.txt file."
     )
-    parser.add_argument(
-        "--playlist", action="store_true", help="Allow playlist/multi-entry downloads."
-    )
     parser.add_argument("--skip-audio", action="store_true")
     parser.add_argument(
         "--skip-subtitles", action="store_true", help="Skip subtitle reuse/download."
@@ -465,11 +480,11 @@ def main() -> int:
     options = FetchOptions.from_args(parse_args())
     paths = options.paths
     log_path = create_timestamped_log_path(paths.logs_dir, "fetch")
-    with LoggingSession(log_path) as session:
+    with file_logging(log_path) as active_log:
         try:
             run_fetch(options)
         except Exception as exc:
-            session.report_failure(exc)
+            report_failure(exc, active_log)
             return 2 if isinstance(exc, CookieRequiredError) else 1
     return 0
 
@@ -489,14 +504,12 @@ def run_fetch(args: argparse.Namespace | FetchOptions) -> dict[str, Any]:
     info = extract_metadata(normalized_url, options)
     video_id = get_video_id(info)
     canonical_url = build_canonical_url(info, video_id)
+    if options.before_write is not None:
+        options.before_write(video_id, (options.output_dir / video_id).resolve())
     paths = build_result_paths(info, options.output_dir)
-    session = LoggingSession.current()
 
     metadata_path = paths["resource"] / "metadata.json"
     write_json(metadata_path, compact_metadata(info))
-
-    raw_metadata_path = paths["resource"] / "metadata.raw.json"
-    write_json(raw_metadata_path, info)
 
     subtitle_files: list[Path] = []
     parsed_subtitles: dict[Path, list[dict[str, Any]]] = {}
@@ -524,7 +537,6 @@ def run_fetch(args: argparse.Namespace | FetchOptions) -> dict[str, Any]:
     logger.info("Canonical URL: %s", canonical_url)
     logger.info("Result: %s", path_to_posix(paths["result"]))
     logger.info("Metadata: %s", path_to_posix(metadata_path))
-    logger.info("Raw metadata: %s", path_to_posix(raw_metadata_path))
     logger.info("Manifest: %s", path_to_posix(manifest_path))
     logger.info("Audio files: %d", len(audio_files))
     logger.info("Subtitle files: %d", len(subtitle_files))
@@ -533,12 +545,10 @@ def run_fetch(args: argparse.Namespace | FetchOptions) -> dict[str, Any]:
         "video_id": video_id,
         "paths": paths,
         "metadata_path": metadata_path,
-        "raw_metadata_path": raw_metadata_path,
         "manifest_path": manifest_path,
         "audio_files": audio_files,
         "subtitle_files": subtitle_files,
         "parsed_subtitles": parsed_subtitles,
-        "log_path": session.log_path if session is not None else None,
     }
 
 

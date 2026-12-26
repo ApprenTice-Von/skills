@@ -4,20 +4,19 @@ import argparse
 import hashlib
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from scripts.config import SKILL_ROOT, SUMMARY_LANGUAGES
 from scripts.process_logging import (
-    LoggingSession,
     create_timestamped_log_path,
+    file_logging,
     filesystem_cli,
     get_logger,
+    report_failure,
     result,
 )
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 from scripts.summary_job import (
     JobValidationError,
-    job_lock,
     load_job,
     publish_job,
     relative_path,
@@ -52,7 +51,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--regenerate-summary",
         action="store_true",
-        help="Archive the current summary and prepare to summarize the same transcript again.",
+        help="Delete the current summary and prepare to summarize the same transcript again.",
     )
     add_data_dir_argument(parser)
     return parser.parse_args(argv)
@@ -114,36 +113,10 @@ def _write_prompt(
     }
 
 
-def _archive_summaries(paths: set[Path]) -> None:
-    archived: list[tuple[Path, Path]] = []
-    try:
-        for path in sorted(paths):
-            if path.exists():
-                backup = path.with_name(
-                    f"{path.stem}.superseded-{uuid4().hex}{path.suffix}"
-                )
-                path.rename(backup)
-                archived.append((path, backup))
-    except OSError as exc:
-        for original, backup in reversed(archived):
-            try:
-                backup.rename(original)
-            except OSError as rollback_error:
-                exc.add_note(
-                    f"Summary preserved at {backup}; rollback failed: {rollback_error}"
-                )
-        raise
-
-
 def _select_summary_language(job: dict[str, Any], requested: str | None) -> str:
     if requested is not None:
         return normalize_summary_language(requested)
-    language = job["video"].get("summary_language")
-    if not language and job["prompt"] is not None:
-        language = Path(job["prompt"]["summary_path"]).stem.removeprefix(
-            f"{job['video']['bvid']}_summary_"
-        )
-    return normalize_summary_language(language)
+    return normalize_summary_language(job["video"].get("summary_language"))
 
 
 def _summary_invalidated(
@@ -160,7 +133,7 @@ def _summary_invalidated(
     )
 
 
-def _continue_summary_unlocked(
+def continue_summary_job(
     job_path: Path,
     manifest_path: Path | None = None,
     *,
@@ -179,9 +152,7 @@ def _continue_summary_unlocked(
         )
 
     selected_language = _select_summary_language(job, summary_language)
-    updated_video = job["video"]
-    if summary_language is not None:
-        updated_video = {**updated_video, "summary_language": selected_language}
+    updated_video = {**job["video"], "summary_language": selected_language}
 
     markdown_path = job_path.parent / "transcript.md"
     transcript = job["transcript"]
@@ -196,7 +167,10 @@ def _continue_summary_unlocked(
             raise JobValidationError(
                 "Cannot regenerate a summary before a transcript is available."
             )
-        if summary_language is not None:
+        if (
+            summary_language is not None
+            or job["video"].get("summary_language") != selected_language
+        ):
             job = {**job, "video": updated_video}
             publish_job(job_path, job)
         return job
@@ -215,18 +189,19 @@ def _continue_summary_unlocked(
         job, summary_path, manifest_path, regenerate_summary
     )
     if invalidated:
-        # 先撤销完成状态；状态发布失败时不移动用户总结或改变输入。
+        # 先撤销完成状态再删除旧总结，防止完成检查误把旧总结当成新结果通过。
         if job["status"] == "complete":
             job = {**job, "status": "prompt_ready"}
             publish_job(job_path, job)
-        paths = {summary_path}
+        paths_to_delete = {summary_path}
         if job["prompt"] is not None:
-            paths.add(
+            paths_to_delete.add(
                 resolve_local_path(
                     job_path, job["prompt"]["summary_path"], "prompt.summary_path"
                 )
             )
-        _archive_summaries(paths)
+        for path in sorted(paths_to_delete):
+            path.unlink(missing_ok=True)
     if markdown is not None:
         write_text_atomic(markdown_path, markdown)
     job = {**job, "video": updated_video}
@@ -257,14 +232,12 @@ def continue_summary(
     require_configured_job_path(
         job_path.absolute(), results_dir or RuntimePaths.resolve().results_dir
     )
-    job_path = job_path.resolve()
-    with job_lock(job_path):
-        return _continue_summary_unlocked(
-            job_path,
-            manifest_path,
-            summary_language=summary_language,
-            regenerate_summary=regenerate_summary,
-        )
+    return continue_summary_job(
+        job_path.resolve(),
+        manifest_path,
+        summary_language=summary_language,
+        regenerate_summary=regenerate_summary,
+    )
 
 
 @filesystem_cli
@@ -272,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     paths = RuntimePaths.resolve(args.data_dir, root=SKILL_ROOT)
     log_path = create_timestamped_log_path(paths.logs_dir, "continue")
-    with LoggingSession(log_path) as session:
+    with file_logging(log_path) as active_log:
         try:
             resolved_job_path = args.job.resolve()
             job = continue_summary(
@@ -283,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
                 results_dir=paths.results_dir,
             )
         except (OSError, ValueError) as exc:
-            session.report_failure(exc)
+            report_failure(exc, active_log)
             return 1
         result(
             logger,

@@ -1,40 +1,31 @@
-import io
-import logging
 import warnings
 from pathlib import Path
 
-import pytest
-
+from scripts.fetch_audio import YtDlpLogger
 from scripts.process_logging import (
-    LoggingSession,
-    YtDlpLogger,
-    detail,
     error,
-    exception,
+    file_logging,
     get_logger,
+    report_failure,
     result,
     status,
     warning,
 )
 
 
-def test_logging_session_filters_terminal_and_keeps_traceback(
+def test_file_logging_separates_terminal_and_file_logs(
     workspace_tmp_path: Path,
     capsys,
 ) -> None:
     log_path = workspace_tmp_path / "pipeline.log"
 
-    with LoggingSession(log_path):
+    with file_logging(log_path):
         logger = get_logger(__name__)
-        detail(logger, "file only")
+        logger.info("file only")
         status(logger, "status line")
         result(logger, "result line")
         warning(logger, "warning line")
         error(logger, "error line")
-        try:
-            raise RuntimeError("traceback detail")
-        except RuntimeError:
-            exception(logger, "pipeline failed")
 
     terminal = capsys.readouterr()
     assert terminal.out == "status line\nresult line\n"
@@ -45,8 +36,6 @@ def test_logging_session_filters_terminal_and_keeps_traceback(
     assert "result line" in log_text
     assert "warning line" in log_text
     assert "error line" in log_text
-    assert "Traceback (most recent call last)" in log_text
-    assert "RuntimeError: traceback detail" in log_text
 
 
 def test_ytdlp_logger_writes_to_file_without_terminal_output(
@@ -55,7 +44,7 @@ def test_ytdlp_logger_writes_to_file_without_terminal_output(
 ) -> None:
     log_path = workspace_tmp_path / "fetch.log"
 
-    with LoggingSession(log_path):
+    with file_logging(log_path):
         logger = YtDlpLogger(get_logger("fetch_audio"))
         logger.debug("[BiliBili] Downloading webpage")
         logger.warning("third-party warning")
@@ -70,14 +59,14 @@ def test_ytdlp_logger_writes_to_file_without_terminal_output(
     assert "third-party error" in log_text
 
 
-def test_logging_session_captures_python_warnings_without_terminal_output(
+def test_file_logging_captures_python_warnings_via_stdlib(
     workspace_tmp_path: Path,
     capsys,
 ) -> None:
     log_path = workspace_tmp_path / "warnings.log"
     original_showwarning = warnings.showwarning
 
-    with LoggingSession(log_path):
+    with file_logging(log_path):
         warnings.warn("audioread compatibility warning", FutureWarning, stacklevel=1)
 
     terminal = capsys.readouterr()
@@ -87,59 +76,17 @@ def test_logging_session_captures_python_warnings_without_terminal_output(
     assert warnings.showwarning is original_showwarning
 
 
-def test_logging_session_captures_external_logger_and_restores_it(
-    workspace_tmp_path: Path,
-    capsys,
-) -> None:
-    log_path = workspace_tmp_path / "transformers.log"
-    external_logger = logging.getLogger("transformers")
-    child_logger = logging.getLogger("transformers.generation.test")
-    original_handlers = list(external_logger.handlers)
-    original_level = external_logger.level
-    original_propagate = external_logger.propagate
-    original_disabled = external_logger.disabled
-    restored_output = io.StringIO()
-    restored_handler = logging.StreamHandler(restored_output)
-
-    external_logger.handlers[:] = [restored_handler]
-    external_logger.setLevel(logging.WARNING)
-    external_logger.propagate = False
-    external_logger.disabled = False
-    try:
-        with LoggingSession(log_path) as session:
-            session.capture_logger("transformers")
-            child_logger.warning("invalid generation parameter")
-
-        terminal = capsys.readouterr()
-        assert terminal.out == ""
-        assert terminal.err == ""
-        assert "invalid generation parameter" in log_path.read_text(encoding="utf-8")
-        assert external_logger.handlers == [restored_handler]
-        assert external_logger.level == logging.WARNING
-        assert external_logger.propagate is False
-        assert external_logger.disabled is False
-
-        child_logger.warning("restored logger output")
-        assert "restored logger output" in restored_output.getvalue()
-    finally:
-        external_logger.handlers[:] = original_handlers
-        external_logger.setLevel(original_level)
-        external_logger.propagate = original_propagate
-        external_logger.disabled = original_disabled
-        restored_handler.close()
-
-
-def test_logging_session_replays_failure_and_log_path(
+def test_report_failure_writes_traceback_to_log_only(
     workspace_tmp_path: Path,
     capsys,
 ) -> None:
     log_path = workspace_tmp_path / "pipeline.log"
 
-    with LoggingSession(log_path) as session:
+    with file_logging(log_path) as active_log:
         try:
             raise RuntimeError("fatal detail")
         except RuntimeError as exc:
-            session.report_failure(exc)
+            report_failure(exc, active_log)
 
     terminal = capsys.readouterr()
     assert terminal.out == ""
@@ -149,16 +96,3 @@ def test_logging_session_replays_failure_and_log_path(
     log_text = log_path.read_text(encoding="utf-8")
     assert "Traceback (most recent call last)" in log_text
     assert "RuntimeError: fatal detail" in log_text
-
-
-def test_logging_session_rejects_nested_session_and_same_start_is_idempotent(
-    workspace_tmp_path: Path,
-) -> None:
-    outer = LoggingSession(workspace_tmp_path / "outer.log").start()
-    try:
-        assert outer.start() is outer
-        with pytest.raises(RuntimeError, match="already active"):
-            LoggingSession(workspace_tmp_path / "inner.log").start()
-        assert LoggingSession.current() is outer
-    finally:
-        outer.close()

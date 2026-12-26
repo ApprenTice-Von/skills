@@ -1,3 +1,5 @@
+import pytest
+
 from scripts import transcript_output
 from scripts.utils import read_json, write_json
 
@@ -36,12 +38,31 @@ def test_write_markdown_from_json_preserves_json_and_merges_segments(
     rows = [line for line in markdown.splitlines() if line.startswith("[")]
     assert rows == [
         "[00:00:00 - 00:00:07] first second",
-        "[00:00:12 - 00:00:14] 时间中断 ，保留标点。",
+        "[00:00:12 - 00:00:14] 时间中断，保留标点。",
         "[00:00:14 - 00:00:15] 下一句！",
         "[00:00:15 - 00:00:16] English?",
         "[00:00:16 - 00:00:17] 末句",
     ]
     assert "\n\n[" not in "\n".join(rows)
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        ("你好", "世界", "你好世界"),
+        ("时间中断", "，保留标点。", "时间中断，保留标点。"),
+        ("hello", "world", "hello world"),
+        ("Python 3", "12", "Python 3 12"),
+        ("hello,", "world", "hello, world"),
+        ("hello", ", world", "hello, world"),
+        ("使用", "Python", "使用Python"),
+        ("Python", "教程", "Python教程"),
+    ],
+)
+def test_join_text_avoids_ascii_space_around_cjk_and_punctuation(
+    left: str, right: str, expected: str
+) -> None:
+    assert transcript_output.join_text(left, right) == expected
 
 
 def test_merge_ends_after_exceeding_64_characters_without_splitting_segment(

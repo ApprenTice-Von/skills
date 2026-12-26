@@ -1,7 +1,9 @@
 import argparse
 from pathlib import Path
+from urllib.error import URLError
 
 import pytest
+from yt_dlp.utils import DownloadError
 
 import scripts.complete_summary as complete_summary
 import scripts.continue_summary as continue_summary
@@ -10,11 +12,6 @@ import scripts.run_pipeline as run_pipeline
 from scripts.runtime_paths import RuntimePaths
 from scripts.transcription_input import TranscriptionInput, TranscriptionInputError
 from scripts.utils import read_json, write_json, write_json_atomic
-
-
-@pytest.fixture(autouse=True)
-def use_test_results_dir(workspace_tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("BILI_AUDIOSUMMARY_DATA_DIR", str(workspace_tmp_path))
 
 
 def make_args(
@@ -102,6 +99,7 @@ def test_prepare_with_subtitle_writes_prompt_ready_job_atomically(
         "error",
     }
     assert job["status"] == "prompt_ready"
+    assert job["video"]["summary_language"] == "zh"
     assert job["transcript"]["source"] == "bilibili_subtitle"
     assert job["resources"]["subtitle"] == "resource/subtitle/BVTEST.zh-Hans.srt"
     assert (result["job_path"].parent / "transcript.md").is_file()
@@ -114,6 +112,13 @@ def test_prepare_with_subtitle_writes_prompt_ready_job_atomically(
     assert "fetch_manifest.json" not in prompt
     assert "_transcript.json" not in prompt
     assert not result["job_path"].with_suffix(".json.tmp").exists()
+
+
+def test_video_id_from_normalized_url_ignores_query_string() -> None:
+    with pytest.raises(ValueError, match="canonical Bilibili BV"):
+        run_pipeline._video_id_from_normalized_url(
+            "https://www.bilibili.com/search?redirect=/video/BVTEST/"
+        )
 
 
 @pytest.mark.parametrize("language", ["zh", "en", "ja", "ru", "fr", "de"])
@@ -165,6 +170,7 @@ def test_english_subtitles_default_to_chinese_summary(workspace_tmp_path, mocker
 
     prepared = run_pipeline.run_pipeline(args)
 
+    assert prepared["job"]["video"]["summary_language"] == "zh"
     assert prepared["job"]["prompt"]["summary_path"] == "BVTEST_summary_zh.md"
     transcript = prepared["job_path"].parent / prepared["job"]["transcript"]["path"]
     assert read_json(transcript)["language"] == "en-US"
@@ -287,7 +293,7 @@ def test_regenerate_subtitle_summary_reuses_local_input_without_audio(
     assert updated["resources"]["audio"] is None
     assert (source.read_bytes(), markdown.read_bytes()) == snapshots
     assert not summary_path.exists()
-    assert len(list(job_path.parent.glob("*.superseded-*.md"))) == 1
+    assert not list(job_path.parent.glob("*.superseded-*.md"))
     audio.assert_not_called()
     transcription.assert_not_called()
 
@@ -341,9 +347,7 @@ def test_prepare_audio_preserves_completed_input_until_transcription_import(
     assert updated["status"] == "prompt_ready"
     assert updated["transcript"]["source"] == "audio_transcribe"
     assert not summary_path.exists()
-    archived = list(job_path.parent.glob("*.superseded-*.md"))
-    assert len(archived) == 1
-    assert archived[0].read_text(encoding="utf-8") == "保留现有的中文总结。"
+    assert not list(job_path.parent.glob("*.superseded-*.md"))
 
 
 @pytest.mark.parametrize(
@@ -576,6 +580,111 @@ def test_prepare_failure_after_preparing_writes_failed_job(
     assert "traceback" not in job
 
 
+@pytest.mark.parametrize(
+    ("exc", "expected_fragment"),
+    [
+        (run_pipeline.fetch_audio.CookieRequiredError("cookie=secret"), "HTTP 412"),
+        (
+            RuntimeError("ffmpeg-binaries-compat is unavailable"),
+            "ffmpeg-binaries-compat",
+        ),
+        (PermissionError("C:/secret/path denied"), "permission error"),
+        (TimeoutError("timed out at internal.host"), "timed out"),
+        (URLError("dns failure"), "Network error"),
+        (DownloadError("cookie=secret download fail"), "yt-dlp failed"),
+        (
+            RuntimeError("cookie=secret transcript=private"),
+            "Bilibili resource preparation failed.",
+        ),
+    ],
+)
+def test_fetch_failure_distinguishes_controlled_errors_without_leaking_secrets(
+    workspace_tmp_path: Path,
+    mocker,
+    exc: Exception,
+    expected_fragment: str,
+) -> None:
+    mocker.patch("scripts.run_pipeline.fetch_audio.run_fetch", side_effect=exc)
+
+    with pytest.raises(type(exc)):
+        run_pipeline.run_pipeline(make_args())
+
+    job = read_json(workspace_tmp_path / "results" / "BVTEST" / "summary_job.json")
+    assert job["status"] == "failed"
+    assert job["error"]["stage"] == "fetch"
+    assert job["error"]["type"] == type(exc).__name__
+    assert expected_fragment in job["error"]["message"]
+    assert "secret" not in str(job)
+    assert "private" not in str(job)
+
+
+@pytest.mark.parametrize(
+    "target_status", ["needs_transcription", "prompt_ready", "complete"]
+)
+def test_redirect_to_existing_active_job_refuses_before_writing_and_cleans_temp_dir(
+    workspace_tmp_path: Path,
+    mocker,
+    target_status: str,
+) -> None:
+    target_dir = workspace_tmp_path / "results" / "BVTARGET"
+    resource_dir = target_dir / "resource"
+    resource_dir.mkdir(parents=True)
+    metadata_path = resource_dir / "metadata.json"
+    metadata_path.write_text('{"keep": true}', encoding="utf-8")
+    (resource_dir / "BVTARGET.m4a").write_bytes(b"audio")
+    target_job_path = target_dir / "summary_job.json"
+    existing = {
+        "status": target_status,
+        "video": {
+            "bvid": "BVTARGET",
+            "title": "目标视频",
+            "url": "https://www.bilibili.com/video/BVTARGET/",
+            "summary_language": "zh",
+        },
+        "resources": {
+            "fetch_manifest": "resource/fetch_manifest.json",
+            "subtitle": None,
+            "audio": "resource/BVTARGET.m4a",
+            "subtitle_skipped": False,
+        },
+        "transcript": (
+            None
+            if target_status == "needs_transcription"
+            else {"source": "audio_transcribe", "path": "transcript.md"}
+        ),
+        "prompt": (
+            None
+            if target_status == "needs_transcription"
+            else {
+                "path": "BVTARGET_summary_prompt.md",
+                "summary_path": "BVTARGET_summary_zh.md",
+            }
+        ),
+        "error": None,
+    }
+    write_json_atomic(target_job_path, existing)
+
+    mocker.patch(
+        "scripts.fetch_audio.extract_metadata",
+        return_value={
+            "id": "BVTARGET",
+            "title": "新标题",
+            "webpage_url": "https://www.bilibili.com/video/BVTARGET/",
+        },
+    )
+
+    with pytest.raises(
+        RuntimeError, match=f"Refusing to overwrite existing {target_status}"
+    ):
+        run_pipeline.run_pipeline(
+            make_args(url="https://www.bilibili.com/video/BVORIGIN/")
+        )
+
+    assert read_json(target_job_path) == existing
+    assert metadata_path.read_text(encoding="utf-8") == '{"keep": true}'
+    assert not (workspace_tmp_path / "results" / "BVORIGIN").exists()
+
+
 def test_prepare_publishes_preparing_before_fetch(
     workspace_tmp_path: Path,
     mocker,
@@ -618,25 +727,6 @@ def test_prepare_publishes_page_preparing_before_fetch(
     assert result["job"]["video"]["bvid"] == "BVTEST_p2"
 
 
-def test_fetch_failure_does_not_persist_sensitive_exception_text(
-    workspace_tmp_path: Path,
-    mocker,
-) -> None:
-    mocker.patch(
-        "scripts.run_pipeline.fetch_audio.run_fetch",
-        side_effect=RuntimeError("cookie=secret transcript=private"),
-    )
-
-    with pytest.raises(RuntimeError, match="cookie=secret"):
-        run_pipeline.run_pipeline(make_args())
-
-    job = read_json(workspace_tmp_path / "results" / "BVTEST" / "summary_job.json")
-    assert job["status"] == "failed"
-    assert job["error"]["message"] == "Bilibili resource preparation failed."
-    assert "secret" not in str(job)
-    assert "private" not in str(job)
-
-
 @pytest.mark.parametrize("status", ["prompt_ready", "complete"])
 def test_prepare_restores_existing_ready_job_without_refetch(
     workspace_tmp_path: Path,
@@ -661,6 +751,7 @@ def test_prepare_restores_existing_ready_job_without_refetch(
             "bvid": "BVTEST",
             "title": "测试视频",
             "url": "https://www.bilibili.com/video/BVTEST/",
+            "summary_language": "zh",
         },
         "resources": {
             "fetch_manifest": "resource/fetch_manifest.json",
@@ -709,6 +800,7 @@ def test_prepare_page_job_does_not_touch_existing_base_ready_job(
             "bvid": "BVTEST",
             "title": "测试视频",
             "url": "https://www.bilibili.com/video/BVTEST/",
+            "summary_language": "zh",
         },
         "resources": {
             "fetch_manifest": "resource/fetch_manifest.json",

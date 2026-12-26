@@ -3,17 +3,23 @@ from pathlib import Path
 
 import pytest
 
-from scripts.process_logging import ProcessLogger, SetupError
+from scripts.process_logging import (
+    SetupError,
+    file_logging,
+    get_logger,
+    run_command,
+    status,
+)
 
 
-def test_process_logger_keeps_success_output_out_of_terminal(
+def test_run_command_keeps_success_output_out_of_terminal(
     workspace_tmp_path: Path,
     capsys,
 ) -> None:
     log_path = workspace_tmp_path / "setup.log"
-    with ProcessLogger(log_path) as logger:
-        logger.step(1, 2, "Install dependencies")
-        result = logger.run(
+    with file_logging(log_path):
+        status(get_logger("setup"), "[1/2] Install dependencies")
+        completed = run_command(
             [
                 sys.executable,
                 "-c",
@@ -25,20 +31,20 @@ def test_process_logger_keeps_success_output_out_of_terminal(
     terminal = capsys.readouterr()
     assert terminal.out == "[1/2] Install dependencies\n"
     assert terminal.err == ""
-    assert result.returncode == 0
+    assert completed.returncode == 0
     log_text = log_path.read_text(encoding="utf-8")
     assert "normal stdout" in log_text
     assert "normal stderr" in log_text
 
 
-def test_process_logger_replays_failed_command_output(
+def test_run_command_logs_failed_command_output(
     workspace_tmp_path: Path,
     capsys,
 ) -> None:
     log_path = workspace_tmp_path / "setup.log"
-    with ProcessLogger(log_path) as logger:
+    with file_logging(log_path):
         with pytest.raises(SetupError, match="Download model"):
-            logger.run(
+            run_command(
                 [
                     sys.executable,
                     "-c",

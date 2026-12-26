@@ -6,10 +6,11 @@ from typing import Any
 
 from scripts import fetch_audio
 from scripts.process_logging import (
-    LoggingSession,
     create_timestamped_log_path,
+    file_logging,
     filesystem_cli,
     get_logger,
+    report_failure,
     result,
     status,
 )
@@ -17,7 +18,6 @@ from scripts.runtime_options import FetchOptions
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 from scripts.summary_job import (
     JobValidationError,
-    job_lock,
     load_job,
     publish_job,
     relative_path,
@@ -29,7 +29,7 @@ from scripts.utils import read_json, write_json_atomic
 logger = get_logger(__name__)
 
 
-def _prepare_job_audio_unlocked(
+def prepare_job_audio(
     job_path: Path,
     job: dict[str, Any],
     *,
@@ -91,13 +91,12 @@ def prepare_audio(
     paths = paths or RuntimePaths.resolve()
     require_configured_job_path(job_path.absolute(), paths.results_dir)
     job_path = job_path.resolve()
-    with job_lock(job_path):
-        job = load_job(job_path)
-        if job["status"] not in {"needs_transcription", "prompt_ready", "complete"}:
-            raise JobValidationError(
-                f"cannot prepare audio for summary job from status {job['status']!r}"
-            )
-        return _prepare_job_audio_unlocked(job_path, job, paths=paths, cookies=cookies)
+    job = load_job(job_path)
+    if job["status"] not in {"needs_transcription", "prompt_ready", "complete"}:
+        raise JobValidationError(
+            f"cannot prepare audio for summary job from status {job['status']!r}"
+        )
+    return prepare_job_audio(job_path, job, paths=paths, cookies=cookies)
 
 
 @filesystem_cli
@@ -111,11 +110,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     paths = RuntimePaths.resolve(args.data_dir)
     log_path = create_timestamped_log_path(paths.logs_dir, "prepare-audio")
-    with LoggingSession(log_path) as session:
+    with file_logging(log_path) as active_log:
         try:
             job = prepare_audio(args.job, paths=paths, cookies=args.cookies)
         except Exception as exc:
-            session.report_failure(exc)
+            report_failure(exc, active_log)
             return 2 if isinstance(exc, fetch_audio.CookieRequiredError) else 1
         result(logger, "Summary Job: %s", args.job.resolve())
         result(

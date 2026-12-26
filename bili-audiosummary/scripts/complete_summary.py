@@ -1,32 +1,53 @@
 from __future__ import annotations
 
 import argparse
-import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from scripts.config import SKILL_ROOT
 from scripts.process_logging import (
-    LoggingSession,
     create_timestamped_log_path,
     error,
+    file_logging,
     filesystem_cli,
     get_logger,
+    report_failure,
 )
 from scripts.process_logging import result as log_result
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 from scripts.summary_job import (
     JobValidationError,
-    job_lock,
     load_job,
     publish_job,
     require_configured_job_path,
     resolve_local_path,
 )
+from scripts.transcript_output import validate_segments
 from scripts.utils import read_json
-from scripts.validate_summary import ValidationResult, validate_summary
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class ValidationResult:
+    ok: bool
+    errors: list[str]
+
+
+def validate_summary(summary_path: Path) -> ValidationResult:
+    if not summary_path.exists():
+        return ValidationResult(False, [f"summary file does not exist: {summary_path}"])
+
+    try:
+        text = summary_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return ValidationResult(False, ["summary file is not valid UTF-8"])
+
+    errors: list[str] = []
+    if not text.strip():
+        errors.append("summary body is empty")
+    return ValidationResult(not errors, errors)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -51,37 +72,22 @@ def _validate_source(job_path: Path, job: dict[str, Any]) -> None:
             not isinstance(transcript_payload, dict)
             or transcript_payload.get("bvid") != job["video"]["bvid"]
             or transcript_payload.get("source") != "subtitle"
-            or not isinstance(transcript_payload.get("segments"), list)
-            or not transcript_payload["segments"]
         ):
             raise JobValidationError("subtitle transcript is invalid")
-        previous_end = 0.0
-        for expected_id, segment in enumerate(transcript_payload["segments"]):
-            if not isinstance(segment, dict) or segment.get("id") != expected_id:
-                raise JobValidationError("subtitle transcript segment ids are invalid")
-            start = segment.get("start")
-            end = segment.get("end")
-            if (
-                not isinstance(start, (int, float))
-                or isinstance(start, bool)
-                or not isinstance(end, (int, float))
-                or isinstance(end, bool)
-                or not math.isfinite(start)
-                or not math.isfinite(end)
-                or start < 0
-                or start < previous_end
-                or end <= start
-            ):
-                raise JobValidationError("subtitle transcript timestamps are invalid")
-            if not isinstance(segment.get("text"), str) or not segment["text"].strip():
-                raise JobValidationError("subtitle transcript text is invalid")
-            previous_end = end
-        return
+        try:
+            validate_segments(transcript_payload.get("segments"))
+        except ValueError as exc:
+            raise JobValidationError(f"subtitle transcript is invalid: {exc}") from exc
 
 
-def _complete_summary_unlocked(
+def complete_summary(
     job_path: Path,
+    *,
+    results_dir: Path | None = None,
 ) -> tuple[dict[str, Any], ValidationResult]:
+    require_configured_job_path(
+        job_path.absolute(), results_dir or RuntimePaths.resolve().results_dir
+    )
     job_path = job_path.resolve()
     job = load_job(job_path)
     if job["status"] not in {"prompt_ready", "complete"}:
@@ -115,36 +121,23 @@ def _complete_summary_unlocked(
     return job, result
 
 
-def complete_summary(
-    job_path: Path,
-    *,
-    results_dir: Path | None = None,
-) -> tuple[dict[str, Any], ValidationResult]:
-    require_configured_job_path(
-        job_path.absolute(), results_dir or RuntimePaths.resolve().results_dir
-    )
-    job_path = job_path.resolve()
-    with job_lock(job_path):
-        return _complete_summary_unlocked(job_path)
-
-
 @filesystem_cli
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     paths = RuntimePaths.resolve(args.data_dir, root=SKILL_ROOT)
     log_path = create_timestamped_log_path(paths.logs_dir, "complete")
-    with LoggingSession(log_path) as session:
+    with file_logging(log_path) as active_log:
         try:
             resolved_job_path = args.job.resolve()
             job, validation = complete_summary(args.job, results_dir=paths.results_dir)
         except (OSError, ValueError) as exc:
-            session.report_failure(exc)
+            report_failure(exc, active_log)
             return 1
         if not validation.ok:
             message = "Summary validation failed:\n" + "\n".join(
                 f"- {item}" for item in validation.errors
             )
-            error(logger, "%s\nFull log: %s", message, session.log_path)
+            error(logger, "%s\nFull log: %s", message, active_log)
             return 1
         log_result(logger, "Summary validation passed.")
         log_result(

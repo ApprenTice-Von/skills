@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 import scripts.fetch_audio as fetch_audio
-from scripts.process_logging import LoggingSession
+from scripts.process_logging import file_logging
 from scripts.utils import read_json
 
 
@@ -15,7 +15,6 @@ def make_args(
         url="https://www.bilibili.com/video/BVTEST/",
         output_dir=workspace_tmp_path,
         cookies=None,
-        playlist=False,
         skip_audio=False,
         skip_subtitles=skip_subtitles,
         language="zh",
@@ -53,6 +52,28 @@ def test_build_canonical_url_preserves_first_page() -> None:
         fetch_audio.build_canonical_url(info, "BVTEST_p1")
         == "https://www.bilibili.com/video/BVTEST/?p=1"
     )
+
+
+def test_build_canonical_url_ignores_bvid_in_query_string() -> None:
+    info = {
+        "id": "BVACTUAL",
+        "webpage_url": "https://www.bilibili.com/search?redirect=/video/BVWRONG/",
+    }
+
+    assert (
+        fetch_audio.build_canonical_url(info, "BVACTUAL")
+        == "https://www.bilibili.com/video/BVACTUAL/"
+    )
+
+
+def test_parse_args_rejects_removed_playlist_flag(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "sys.argv",
+        ["fetch_audio.py", "https://www.bilibili.com/video/BVTEST/", "--playlist"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        fetch_audio.parse_args()
+    assert exc.value.code == 2
 
 
 def test_select_valid_srt_entries_filters_invalid_subtitles(
@@ -177,7 +198,7 @@ def test_main_returns_exit_code_two_for_cookie_required_error(
     assert fetch_audio.main() == 2
 
 
-def test_run_fetch_skip_subtitles_does_not_download_subtitles(
+def test_run_fetch_skip_subtitles_does_not_download_subtitles_or_write_raw_metadata(
     workspace_tmp_path: Path, mocker
 ) -> None:
     info = {
@@ -200,6 +221,7 @@ def test_run_fetch_skip_subtitles_does_not_download_subtitles(
     assert result["subtitle_files"] == []
     assert manifest["subtitle_files"] == []
     assert manifest["audio_files"] == [audio_path.as_posix()]
+    assert not (result["paths"]["resource"] / "metadata.raw.json").exists()
 
 
 def test_run_fetch_uses_canonical_url_for_watchlater_video(
@@ -282,7 +304,7 @@ def test_run_fetch_only_emits_stage_extraction_and_title(
     mocker.patch("scripts.fetch_audio.extract_metadata", return_value=info)
     mocker.patch("scripts.fetch_audio.download_audio", return_value=[audio_path])
 
-    with LoggingSession(workspace_tmp_path / "fetch.log"):
+    with file_logging(workspace_tmp_path / "fetch.log"):
         fetch_audio.run_fetch(make_args(workspace_tmp_path, skip_subtitles=True))
 
     assert capsys.readouterr().out == (

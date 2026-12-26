@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from scripts.config import (
     DEFAULT_AUDIO_CODEC,
@@ -19,7 +20,6 @@ class FetchOptions:
     output_dir: Path | None = None
     paths: RuntimePaths = field(default_factory=RuntimePaths.resolve)
     cookies: Path | None = None
-    playlist: bool = False
     skip_audio: bool = False
     skip_subtitles: bool = False
     language: str = DEFAULT_SUBTITLE_LANGUAGE
@@ -32,6 +32,9 @@ class FetchOptions:
     retries: int = 10
     socket_timeout: int = 30
     quiet: bool = False
+    before_write: Callable[[str, Path], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         self.output_dir = (self.output_dir or self.paths.results_dir).resolve()
@@ -46,7 +49,6 @@ class FetchOptions:
             output_dir=getattr(args, "output_dir", None) or paths.results_dir,
             paths=paths,
             cookies=getattr(args, "cookies", None),
-            playlist=getattr(args, "playlist", False),
             skip_audio=getattr(args, "skip_audio", False),
             skip_subtitles=getattr(args, "skip_subtitles", False),
             language=getattr(args, "language", DEFAULT_SUBTITLE_LANGUAGE),
@@ -59,6 +61,7 @@ class FetchOptions:
             retries=getattr(args, "retries", 10),
             socket_timeout=getattr(args, "socket_timeout", 30),
             quiet=getattr(args, "quiet", False),
+            before_write=getattr(args, "before_write", None),
         )
 
 

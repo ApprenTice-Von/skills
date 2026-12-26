@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import os
 import re
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from scripts.utils import read_json, write_json_atomic
 
 JOB_FILENAME = "summary_job.json"
+VIDEO_ID_PATTERN = re.compile(r"BV[0-9A-Za-z]+(?:_p[1-9][0-9]*)?")
 JOB_KEYS = {
     "status",
     "video",
@@ -28,40 +27,6 @@ STABLE_STATUSES = {
 
 class JobValidationError(ValueError):
     pass
-
-
-@contextmanager
-def job_lock(job_path: Path) -> Iterator[None]:
-    job_path = job_path.resolve()
-    job_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = job_path.with_name(f".{job_path.name}.lock")
-    stream = lock_path.open("a+b")
-    try:
-        stream.seek(0, os.SEEK_END)
-        if stream.tell() == 0:
-            stream.write(b"\0")
-            stream.flush()
-        stream.seek(0)
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-        yield
-    finally:
-        stream.seek(0)
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-        stream.close()
 
 
 def relative_path(path: Path, base: Path) -> str:
@@ -98,7 +63,7 @@ def validate_job(job_path: Path, payload: Any) -> dict[str, Any]:
     for key in ("bvid", "title", "url"):
         if not isinstance(video.get(key), str) or not video[key]:
             raise JobValidationError(f"video.{key} must be a non-empty string")
-    if re.fullmatch(r"BV[0-9A-Za-z]+(?:_p[1-9][0-9]*)?", video["bvid"]) is None:
+    if VIDEO_ID_PATTERN.fullmatch(video["bvid"]) is None:
         raise JobValidationError("video.bvid must be a supported video directory name")
 
     resources = _require_mapping(payload.get("resources"), "resources")
@@ -184,7 +149,7 @@ def require_configured_job_path(job_path: Path, results_dir: Path) -> None:
     resolved = directory.resolve()
     if (
         resolved.parent != results_dir.resolve()
-        or re.fullmatch(r"BV[0-9A-Za-z]+(?:_p[1-9][0-9]*)?", resolved.name) is None
+        or VIDEO_ID_PATTERN.fullmatch(resolved.name) is None
     ):
         raise JobValidationError(
             "summary job is outside the currently configured results directory"

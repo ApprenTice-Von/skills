@@ -101,4 +101,4 @@ uv run --no-sync python -m scripts.complete_summary "<absolute-summary-job-path>
 
 ## 恢复与重新总结
 
-恢复缺失产物时沿用已有资源和总结。补充音频、更换转写、按新要求重写、切换总结语言、归档与失败恢复，以及删除任务，见[操作参考](references/OPERATIONS.md)。内部职责与数据流见[架构](references/ARCHITECTURE.md)。
+恢复缺失产物时沿用已有资源和总结。补充音频、更换转写、按新要求重写、切换总结语言、替换与失败恢复，以及删除任务，见[操作参考](references/OPERATIONS.md)。内部职责与数据流见[架构](references/ARCHITECTURE.md)。

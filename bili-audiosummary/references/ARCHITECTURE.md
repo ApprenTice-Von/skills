@@ -22,11 +22,11 @@ Bilibili URL
 | `fetch_audio.py` | Bilibili 元数据、字幕、音频与 fetch manifest，复用选中字幕的解析结果 |
 | `prepare_audio.py` | 按需准备并登记任务音频；独立入口不替换当前输入或总结 |
 | `transcription_input.py` | 调用公共 loader 验证转写结果并提取音频身份、语言、时长和分段 |
-| `continue_summary.py` | 音频身份匹配、输入替换、总结语言选择、旧总结归档和派生产物恢复 |
+| `continue_summary.py` | 音频身份匹配、输入替换、总结语言选择、旧总结删除和派生产物恢复 |
 | `subtitle_transcript.py`、`transcript_output.py` | 字幕转换、分段验证与 Markdown 渲染 |
-| `complete_summary.py`、`validate_summary.py` | source 和总结形式校验、完成状态发布 |
+| `complete_summary.py` | source 和总结形式校验、完成状态发布 |
 | `summary_prompt.py` | 总结语言规范化与 prompt 构建，不依赖任务编排 |
-| `summary_job.py` | 本地 job 校验、受限路径、锁和原子写入 |
+| `summary_job.py` | 本地 job 校验、受限路径和原子写入 |
 | `remove_summary_job.py` | 显式删除当前结果根目录内的单个任务 |
 | `assets/` | 总结内容指引，不定义固定输出格式或必需章节 |
 
@@ -51,11 +51,11 @@ Bilibili URL
 - `continue_summary` 单纯恢复时重建本地派生产物；显式 manifest 每次校验公共 bundle 和任务音频 SHA-256 后替换输入。未准备音频时不能导入转写。
 - `--regenerate-summary` 使用当前转写和语言准备重新总结；`--summary-language` 改变总结语言，也可在尚未转写时预先设置。
 
-替换转写、切换实际总结语言或要求重新总结时，旧总结改名留存，任务回到 `prompt_ready`。单纯恢复保留完成状态和用户总结。
+替换转写、切换实际总结语言或要求重新总结时，旧总结直接删除，任务回到 `prompt_ready`，防止完成检查把未更新的旧总结误判为有效结果。单纯恢复保留完成状态和用户总结。
 
-准备音频、继续和完成操作由同一 job lock 串行化。job 等状态文件采用原子替换，多个 artifact 不构成整体事务；补充音频中断时可能留下未登记的已下载音频。具体恢复行为见[下载与网络失败](ERROR-HANDLING.md#下载与网络失败)和[输入与总结替换失败](ERROR-HANDLING.md#输入与总结替换失败)。
+本工具面向单写入者顺序执行。job 等状态文件采用临时文件原子替换，多个 artifact 不构成整体事务；补充音频中断时可能留下未登记的已下载音频。具体恢复行为见[下载与网络失败](ERROR-HANDLING.md#下载与网络失败)和[输入与总结替换失败](ERROR-HANDLING.md#输入与总结替换失败)。
 
-总结语言使用固定集合，支持范围与默认规则见 [SKILL.md](../SKILL.md#1-准备资源和任务)，语言集合与默认值统一维护在 `scripts/config.py`。脚本不检测正文语言；Agent 负责按任务生成并核对目标语言。显式语言保存在 `video.summary_language`；未显式选择时，恢复和重新导入均从已发布的总结文件名读取语言，新任务使用默认语言，不根据 transcript 选择语言。
+总结语言使用固定集合，支持范围与默认规则见 [SKILL.md](../SKILL.md#1-准备资源和任务)，语言集合与默认值统一维护在 `scripts/config.py`。脚本不检测正文语言；Agent 负责按任务生成并核对目标语言。首次创建任务与继续任务均将已确定的总结语言直接写入 `video.summary_language`（新任务默认中文 `zh`，不根据 transcript 选择语言），不再从文件名反推语言。
 
 completion 验证 source 和非空 UTF-8 总结，不检查固定章节或格式。总结语言、事实依据、时间戳、指引遵循情况与请求充分性均由 Agent 判断。已完成总结校验失败时退回 `prompt_ready`。恢复符合当前结构的任务时会重建 prompt，已有总结继续保留。
 
@@ -68,8 +68,7 @@ results/<BVID[_pN]>/
 ├─ <BVID>_transcript.json   # 原生字幕
 ├─ transcript.md
 ├─ <BVID>_summary_prompt.md
-├─ <BVID>_summary_<language>.md
-└─ <BVID>_summary_<language>.superseded-<id>.md  # 按需留存旧总结
+└─ <BVID>_summary_<language>.md
 ```
 
 外部转写结果仍归 `audio-transcribe` 所有。显式删除入口删除整个本地任务；它不删除上游结果，不与其他操作协调，调用前应确认该任务没有运行中的命令。
