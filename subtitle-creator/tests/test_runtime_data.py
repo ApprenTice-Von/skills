@@ -34,7 +34,7 @@ def test_runtime_paths_precedence_and_invocation_snapshot(tmp_path, monkeypatch)
     assert not paths.data_dir.exists()
 
 
-@pytest.mark.parametrize("operation", ["mkdir", "open", "capture"])
+@pytest.mark.parametrize("operation", ["mkdir", "open"])
 def test_log_start_failure_restores_all_logger_state(tmp_path, monkeypatch, operation):
     logger = logs.get_logger()
     state = (list(logger.handlers), logger.level, logger.propagate, logger.disabled)
@@ -42,30 +42,19 @@ def test_log_start_failure_restores_all_logger_state(tmp_path, monkeypatch, oper
     warning_logger = logging.getLogger("py.warnings")
     warning_handlers = list(warning_logger.handlers)
     path = tmp_path / ".cache" / "logs" / "failure.log"
-    session = logs.LoggingSession(path)
 
     def deny(*args, **kwargs):
         raise PermissionError(errno.EACCES, "permission denied", str(path))
 
     if operation == "mkdir":
         monkeypatch.setattr(Path, "mkdir", deny)
-    elif operation == "open":
-        monkeypatch.setattr(logging, "FileHandler", deny)
     else:
-        original_capture = session.capture_logger
-
-        def fail_capture(name):
-            original_capture(name)
-            deny()
-
-        monkeypatch.setattr(session, "capture_logger", fail_capture)
-    with pytest.raises(OSError):
-        session.start()
+        monkeypatch.setattr(logging, "FileHandler", deny)
+    with pytest.raises(OSError), logs.open_log(path):
+        pass
     assert (list(logger.handlers), logger.level, logger.propagate, logger.disabled) == state
     assert warnings.showwarning is warning_hook
     assert warning_logger.handlers == warning_handlers
-    assert logs.LoggingSession.current() is None
-    # 部分初始化创建了文件时也不得留下打开的句柄。
     if path.exists():
         path.unlink()
 
@@ -77,13 +66,13 @@ def test_cli_stops_before_business_when_log_cannot_start(tmp_path, monkeypatch, 
     def deny(*args, **kwargs):
         raise PermissionError(errno.EACCES, "permission denied")
 
-    monkeypatch.setattr(logs.LoggingSession, "_make_file_handler", deny)
+    monkeypatch.setattr(logging, "FileHandler", deny)
 
     def unexpected(*args, **kwargs):
         pytest.fail("business or dependency installation ran after log startup failure")
 
     monkeypatch.setattr(check_dependencies, "run_check", unexpected)
-    monkeypatch.setattr(logs.ProcessLogger, "run", unexpected)
+    monkeypatch.setattr(bootstrap, "run_command", unexpected)
     main = check_dependencies.main if entry == "check" else bootstrap.main
     assert main(["--data-dir", str(data_dir)]) == 1
     terminal = capsys.readouterr()
@@ -92,8 +81,6 @@ def test_cli_stops_before_business_when_log_cannot_start(tmp_path, monkeypatch, 
     assert "PermissionError" in terminal.err and "13" in terminal.err
     assert "log not created" in terminal.err
     assert "Full log:" not in terminal.err and "Traceback" not in terminal.err
-    assert logs.LoggingSession.current() is None
-    assert not data_dir.exists()
 
 
 @pytest.mark.parametrize("operation", ["write", "replace"])
@@ -101,23 +88,17 @@ def test_check_report_publish_failure_returns_failure_without_false_path(
     tmp_path, monkeypatch, capsys, operation
 ):
     def ready(*args, **kwargs):
-        return {"skill": "test", "overall_status": "ready", "checks": [], "providers": {}}
+        return {"skill": "test", "overall_status": "ready", "checks": [], "logs": {}}
 
     monkeypatch.setattr(check_dependencies, "run_check", ready)
-    original_write = Path.write_text
 
-    def deny_write(path, *args, **kwargs):
-        if path.suffix == ".tmp":
-            raise PermissionError(errno.EACCES, "report denied", str(path))
-        return original_write(path, *args, **kwargs)
-
-    def deny_replace(*args, **kwargs):
+    def deny(*args, **kwargs):
         raise PermissionError(errno.EACCES, "report denied")
 
     if operation == "write":
-        monkeypatch.setattr(Path, "write_text", deny_write)
+        monkeypatch.setattr(check_dependencies.tempfile, "NamedTemporaryFile", deny)
     else:
-        monkeypatch.setattr(logs.os, "replace", deny_replace)
+        monkeypatch.setattr(check_dependencies.os, "replace", deny)
     assert check_dependencies.main(["--data-dir", str(tmp_path)]) == 1
     terminal = capsys.readouterr()
     assert "JSON report:" not in terminal.out
@@ -127,7 +108,6 @@ def test_check_report_publish_failure_returns_failure_without_false_path(
     assert len(list((tmp_path / ".cache" / "logs").glob("*.log"))) == 1
     assert not list(tmp_path.rglob("*.json"))
     assert not list(tmp_path.rglob("*.tmp"))
-    assert logs.LoggingSession.current() is None
 
 
 def test_check_uses_writable_data_without_writing_skill_root(tmp_path, monkeypatch):
@@ -138,7 +118,7 @@ def test_check_uses_writable_data_without_writing_skill_root(tmp_path, monkeypat
     source_file.write_text("unchanged")
 
     def ready(*args, **kwargs):
-        return {"skill": "test", "overall_status": "ready", "checks": [], "providers": {}}
+        return {"skill": "test", "overall_status": "ready", "checks": [], "logs": {}}
 
     monkeypatch.setattr(check_dependencies, "run_check", ready)
     original_mkdir = Path.mkdir
@@ -265,7 +245,7 @@ def test_subtitle_workflow_start_failure_stops_before_job(
     def deny(*args, **kwargs):
         raise PermissionError(errno.EACCES, "permission denied")
 
-    monkeypatch.setattr(logs.LoggingSession, "_make_file_handler", deny)
+    monkeypatch.setattr(logging, "FileHandler", deny)
     assert module.main([*arguments, "--data-dir", str(tmp_path / "data")]) == 1
     terminal = capsys.readouterr()
     assert terminal.out == ""
@@ -283,12 +263,15 @@ def test_remove_rejects_link_without_touching_other_jobs(tmp_path, monkeypatch, 
     marker = target / "keep.txt"
     marker.write_text("keep")
     original_symlink = Path.is_symlink
+    original_junction = Path.is_junction
     if link_type == "symlink":
         monkeypatch.setattr(
             Path, "is_symlink", lambda path: path == target or original_symlink(path)
         )
     else:
-        monkeypatch.setattr(removal, "_is_junction", lambda path: path == target)
+        monkeypatch.setattr(
+            Path, "is_junction", lambda path: path == target or original_junction(path)
+        )
     with pytest.raises(ValueError, match="link or junction"):
         removal.remove_subtitle_job(target / "subtitle_job.json", results_dir=data / "results")
     assert marker.read_text() == "keep"

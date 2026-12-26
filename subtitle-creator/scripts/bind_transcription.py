@@ -1,33 +1,27 @@
 from __future__ import annotations
 
 import argparse
-import json
-import sys
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 
-from .process_logging import (
-    LoggingSession,
-    create_workflow_log_path,
-    filesystem_cli,
-    get_logger,
-    result,
-)
+from .process_logging import emit, get_logger
 from .subtitle_job import (
+    ArgumentParser,
     SubtitleJobError,
     load_job,
     publish_transcript,
+    run_cli,
     sha256_file,
     validate_job_identity,
 )
 from .transcription_input import load_transcription
 
 
-class ArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> NoReturn:
-        raise SubtitleJobError(message)
+def _as_decimal(value: Any) -> Any:
+    return Decimal(str(value)) if isinstance(value, float) else value
 
 
 def _read_normalized_transcript(manifest_path: Path, audio_id: str) -> dict[str, Any]:
@@ -42,21 +36,24 @@ def _read_normalized_transcript(manifest_path: Path, audio_id: str) -> dict[str,
             normalized_segments.append(
                 {
                     "id": len(normalized_segments),
-                    "start": segment["start"],
-                    "end": segment["end"],
+                    "start": _as_decimal(segment["start"]),
+                    "end": _as_decimal(segment["end"]),
                     "text": text,
                 }
             )
     if not normalized_segments:
         raise SubtitleJobError("transcript has no non-empty segments after normalization")
 
+    normalized_items = [
+        {key: _as_decimal(value) for key, value in item.items()} for item in transcription.items
+    ]
     return {
         "source": "audio_transcribe",
         "provider": transcription.provider,
         "language": transcription.language,
-        "duration": transcription.duration,
+        "duration": _as_decimal(transcription.duration),
         "segments": normalized_segments,
-        "items": transcription.items,
+        "items": normalized_items,
     }
 
 
@@ -83,14 +80,19 @@ def bind_transcription(
         raise SubtitleJobError("job audio content no longer matches audio.id")
 
     normalized = _read_normalized_transcript(manifest_path, job["audio"]["id"])
-
-    baseline_bytes = (
-        json.dumps(normalized, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    ).encode("utf-8")
-    return publish_transcript(job_path, job, baseline_bytes, results_dir=results_dir)
+    return publish_transcript(job_path, job, baseline=normalized, results_dir=results_dir)
 
 
-@filesystem_cli
+def _handle(arguments: argparse.Namespace, paths: RuntimePaths) -> int:
+    output_path = bind_transcription(
+        Path(arguments.subtitle_job_path),
+        Path(arguments.transcription_manifest),
+        results_dir=paths.results_dir,
+    )
+    emit(get_logger(__name__), "normalized_transcript: %s", output_path)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(
         description="Bind a completed transcription, replacing local corrections."
@@ -102,27 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Absolute path to a complete audio-transcribe manifest.json.",
     )
     add_data_dir_argument(parser)
-    try:
-        arguments = parser.parse_args(argv)
-    except SubtitleJobError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
-    paths = RuntimePaths.resolve(arguments.data_dir)
-    session = LoggingSession(create_workflow_log_path("bind-transcription", paths)).start()
-    try:
-        try:
-            output_path = bind_transcription(
-                Path(arguments.subtitle_job_path),
-                Path(arguments.transcription_manifest),
-                results_dir=paths.results_dir,
-            )
-            result(get_logger(__name__), "normalized_transcript: %s", output_path)
-            return 0
-        except (OSError, SubtitleJobError, TypeError, ValueError) as error:
-            session.report_failure(error)
-            return 1
-    finally:
-        session.close()
+    return run_cli("bind-transcription", parser, argv, _handle)
 
 
 if __name__ == "__main__":

@@ -48,9 +48,9 @@ uv run --no-sync python -m pytest
 常见聚焦测试入口：
 
 - 任务打开与绑定：`tests/test_open_subtitle_job.py`、`tests/test_bind_transcription.py`、`tests/test_transcription_input.py`
-- 文本查看、编辑与 reset：`tests/test_transcript.py`、`tests/test_transcript_reset.py`
+- 文本查看、编辑与 reset：`tests/test_transcript.py`
 - 字幕生成与切分：`tests/test_generate_subtitle.py`、`tests/test_subtitle_splitting.py`
-- 环境与启动器：`tests/test_check_dependencies.py`、`tests/test_contract_check.py`、`tests/test_setup_bootstrap.py`、`tests/test_windows_launchers.py`
+- 环境与启动器：`tests/test_check_dependencies.py`、`tests/test_setup_bootstrap.py`、`tests/test_windows_launchers.py`
 
 ## 提交信息
 

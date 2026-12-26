@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from scripts import generate_subtitle, subtitle_job, subtitle_rendering
+from scripts import generate_subtitle, subtitle_rendering
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 RESULTS_DIR = SKILL_DIR / "results"
@@ -22,13 +22,13 @@ def json_bytes(value: dict[str, Any]) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
 
 
-def run_generate(job_path: Path | str) -> subprocess.CompletedProcess[str]:
+def run_generate(job_path: Path | str, *extra: str) -> subprocess.CompletedProcess[str]:
     stdout = io.StringIO()
     stderr = io.StringIO()
     with redirect_stdout(stdout), redirect_stderr(stderr):
-        returncode = generate_subtitle.main([str(job_path)])
+        returncode = generate_subtitle.main([str(job_path), *extra])
     return subprocess.CompletedProcess(
-        args=[str(job_path)],
+        args=[str(job_path), *extra],
         returncode=returncode,
         stdout=stdout.getvalue(),
         stderr=stderr.getvalue(),
@@ -109,7 +109,8 @@ def test_generate_publishes_corrected_srt_and_keeps_transcription_bound_job(
     subtitle_path = job_path.parent / "subtitle.srt"
     assert result.returncode == 0
     assert result.stdout == f"subtitle: {subtitle_path.resolve()}\n"
-    assert "cannot subdivide segment IDs [0]" in result.stderr
+    # 段 0 未达到默认切分阈值，且仅 1 个 item，不输出多余告警。
+    assert result.stderr == ""
     logs = list((job_path.parents[2] / ".cache" / "logs").glob("generate-subtitle-*.log"))
     assert len(logs) == 1
     assert result.stdout.strip() in logs[0].read_text(encoding="utf-8")
@@ -134,11 +135,31 @@ def test_generate_publishes_corrected_srt_and_keeps_transcription_bound_job(
     assert job["artifacts"]["subtitle"] == str(subtitle_path.resolve())
 
 
+def test_generate_warns_when_long_segment_cannot_be_subdivided(
+    correction_job: tuple[Path, Path, Path, Path, dict[str, Any]],
+) -> None:
+    job_path, normalized_path, baseline_path, _manifest_path, _manifest = correction_job
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    baseline["items"][1]["text"] = "unmatched"
+    baseline_path.write_bytes(json_bytes(baseline))
+    normalized_path.write_bytes(json_bytes(baseline))
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    job["artifacts"]["before_correction_sha256"] = hashlib.sha256(
+        baseline_path.read_bytes()
+    ).hexdigest()
+    job_path.write_bytes(json_bytes(job))
+
+    result = run_generate(job_path.resolve())
+
+    assert result.returncode == 0
+    assert "cannot subdivide segment IDs [1]" in result.stderr
+
+
 def test_generate_always_rewrites_unchanged_srt_without_audio(
     correction_job: tuple[Path, Path, Path, Path, dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    job_path, normalized_path, baseline_path, _manifest_path, _manifest = correction_job
+    job_path, _normalized_path, _baseline_path, _manifest_path, _manifest = correction_job
     assert run_generate(job_path.resolve()).returncode == 0
     job = json.loads(job_path.read_text(encoding="utf-8"))
     Path(job["audio"]["path"]).unlink()
@@ -147,31 +168,22 @@ def test_generate_always_rewrites_unchanged_srt_without_audio(
     subtitle_bytes = subtitle_path.read_bytes()
 
     writes = []
-    reads = []
     renders = []
-    original_write = generate_subtitle._atomic_write
-    original_read = subtitle_job.read_json_object
+    original_write = generate_subtitle.atomic_write_bytes
     original_render = subtitle_rendering.rendered_subtitle_segments
 
     def record_write(path, content):
         writes.append(path)
         original_write(path, content)
 
-    def record_read(path, **kwargs):
-        reads.append(path)
-        return original_read(path, **kwargs)
-
     def record_render(*args, **kwargs):
         renders.append(True)
         return original_render(*args, **kwargs)
 
-    monkeypatch.setattr(generate_subtitle, "_atomic_write", record_write)
-    monkeypatch.setattr(subtitle_job, "read_json_object", record_read)
+    monkeypatch.setattr(generate_subtitle, "atomic_write_bytes", record_write)
     monkeypatch.setattr(subtitle_rendering, "rendered_subtitle_segments", record_render)
     reused = run_generate(job_path.resolve())
     assert writes == [subtitle_path]
-    assert reads.count(baseline_path) == 1
-    assert reads.count(normalized_path) == 1
     assert len(renders) == 1
 
     assert reused.returncode == 0

@@ -66,5 +66,5 @@ uv run --no-sync python -m scripts.generate_subtitle "<absolute-job-path>"
 ```
 
 - **格式与交付**：默认沿用当前字幕格式，尚无字幕时生成 SRT；指定格式时加 `--format json` 或 `--format srt`。命令成功后返回 `subtitle: <absolute-path>`，交付该路径下的文件，并说明仍有疑义的校正。
-- **无法细分的回退**：若校正后的文字位置或转写 items 无法与原段对应，命令会保留该段并报告其原分段 ID；不要为补齐 items 自动重新绑定转写，这会丢失校正。转写时间戳存在合理误差，不要为追求声学边界完全一致而自动重转写。
+- **无法细分的回退**：校正后支持沿用等长替换与可唯一确定对应关系的基准切点，跳过存在歧义的局部区间；仅当原段达到切分阈值且仍无法细分时，命令会保留该段并报告其原分段 ID。不要为补齐 items 自动重新绑定转写，这会丢失校正。转写时间戳存在合理误差，不要为追求声学边界完全一致而自动重转写。
 - **参数与更多参考**：调整字数、时长或停顿阈值见[生成参数](references/OPERATIONS.md#生成参数)；切分与时间戳规则见[字幕渲染](references/SUBTITLE-RENDERING.md)；删除任务见[环境与命令](references/OPERATIONS.md#删除任务)；持久化规则见[架构](references/ARCHITECTURE.md)。

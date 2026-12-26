@@ -121,7 +121,6 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "audio-transcribe-contract" },
-    { name = "packaging" },
 ]
 
 [package.dev-dependencies]
@@ -132,10 +131,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "audio-transcribe-contract", git = "https://github.com/Apprentice-Geo/skills.git?subdirectory=audio-transcribe%2Fpackages%2Faudio-transcribe-contract&tag=audio-transcribe-contract-v0.6.0" },
-    { name = "packaging", specifier = ">=24" },
-]
+requires-dist = [{ name = "audio-transcribe-contract", git = "https://github.com/Apprentice-Geo/skills.git?subdirectory=audio-transcribe%2Fpackages%2Faudio-transcribe-contract&tag=audio-transcribe-contract-v0.6.0" }]
 
 [package.metadata.requires-dev]
 dev = [

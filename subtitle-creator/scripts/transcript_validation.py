@@ -42,7 +42,7 @@ def compare_normalized_correction(
                 or type(segment.get("id")) is not int
                 or segment.get("id") != index
                 or not isinstance(segment.get("text"), str)
-                or not segment["text"]
+                or not segment["text"].strip()
             ):
                 raise SubtitleJobError(f"{name} contains an invalid segment")
 

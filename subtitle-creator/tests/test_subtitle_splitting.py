@@ -14,9 +14,7 @@ from scripts import (
     subtitle_job,
     transcript,
 )
-from scripts.subtitle_job import (
-    SubtitleJobError,
-)
+from scripts.subtitle_job import SubtitleJobError
 from scripts.subtitle_rendering import DEFAULT_SUBTITLE_OPTIONS, rendered_subtitle_segments
 from scripts.transcript_validation import compare_normalized_correction
 from scripts.transcription_input import TranscriptionInput
@@ -32,8 +30,8 @@ def payload(text="甲乙丙", times=None, *, start="0", end="3", duration="4"):
         "duration": Decimal(duration),
         "segments": [{"id": 0, "start": Decimal(start), "end": Decimal(end), "text": text}],
         "items": [
-            {"text": text, "start": Decimal(first), "end": Decimal(last), "probability": None}
-            for text, first, last in times
+            {"text": item_text, "start": Decimal(first), "end": Decimal(last), "probability": None}
+            for item_text, first, last in times
         ],
     }
 
@@ -106,32 +104,132 @@ def test_correction_uses_existing_whitespace_normalization_before_comparing_posi
     ) == [(0, 800, "假，"), (1000, 1800, "乙！"), (2000, 3000, "丙。")]
 
 
+def test_equal_length_pure_replacement_uses_fast_path():
+    baseline = payload("甲乙", [("甲", "0", "0.8"), ("乙", "1", "1.8")], end="2")
+    normalized = copy.deepcopy(baseline)
+    normalized["segments"][0]["text"] = "丙丁"
+    assert rendered_subtitle_segments(
+        normalized, baseline, {**DEFAULT_SUBTITLE_OPTIONS, "target_chars": 1}
+    ) == [(0, 800, "丙"), (1000, 2000, "丁")]
+
+
 @pytest.mark.parametrize(
-    "corrected,split",
+    ("baseline_text", "corrected", "expected"),
     [
-        ("  假，乙！丙。  ", True),
-        ("甲，乙！丙。丁", False),
-        ("甲，丙。", False),
-        ("甲！乙！丙。", False),
-        ("甲， 乙！丙。", False),
+        # 等长替换（快速路径）
+        (
+            "甲，乙！丙。",
+            "  假，乙！丙。  ",
+            [(0, 800, "假，"), (1000, 1800, "乙！"), (2000, 3000, "丙。")],
+        ),
+        # 新增标点归属前一条字幕
+        ("甲乙丙", "甲，乙！丙。", [(0, 800, "甲，"), (1000, 1800, "乙！"), (2000, 3000, "丙。")]),
+        # 标点变更与空格变化
+        (
+            "甲，乙！丙。",
+            "甲！乙！丙。",
+            [(0, 800, "甲！"), (1000, 1800, "乙！"), (2000, 3000, "丙。")],
+        ),
+        (
+            "甲，乙！丙。",
+            "甲， 乙！丙。",
+            [(0, 800, "甲，"), (1000, 1800, "乙！"), (2000, 3000, "丙。")],
+        ),
+        # 增字（末尾 / 开头）
+        (
+            "甲，乙！丙。",
+            "甲，乙！丙。丁",
+            [(0, 800, "甲，"), (1000, 1800, "乙！"), (2000, 3000, "丙。丁")],
+        ),
+        ("甲乙丙", "丁甲乙丙", [(0, 800, "丁甲"), (1000, 1800, "乙"), (2000, 3000, "丙")]),
+        # 删去中间整项：边界无唯一对应，保守不猜时间
+        ("甲，乙！丙。", "甲，丙。", [(0, 3000, "甲，丙。")]),
     ],
 )
-def test_correction_preserves_offsets_only_for_equal_length_and_fixed_separators(corrected, split):
-    baseline = payload("甲，乙！丙。")
+def test_relaxed_correction_splitting_and_text_completeness(baseline_text, corrected, expected):
+    baseline = payload(baseline_text)
     normalized = copy.deepcopy(baseline)
     normalized["segments"][0]["text"] = corrected
     before = copy.deepcopy(baseline)
     blocks = rendered_subtitle_segments(
-        normalized, baseline, {**DEFAULT_SUBTITLE_OPTIONS, "target_chars": 2}
+        normalized, baseline, {**DEFAULT_SUBTITLE_OPTIONS, "target_chars": 1}
     )
-    assert len(blocks) == (3 if split else 1)
+    assert blocks == expected
     assert "".join(block[2] for block in blocks).replace(" ", "") == "".join(corrected.split())
     assert baseline == before
     assert compare_normalized_correction(baseline, normalized) == [0]
 
 
+def test_sparse_anchor_mapping_handles_local_insertions_deletions_and_ambiguity():
+    # 局部插入：切点落在插入区内保守跳过，后续确定切点正常切分。
+    baseline = payload(
+        "今天天气很好",
+        [("今天", "0", "0.8"), ("天气", "1", "1.8"), ("很好", "2", "2.8")],
+    )
+    normalized = copy.deepcopy(baseline)
+    normalized["segments"][0]["text"] = "今天这个天气很好"
+    assert rendered_subtitle_segments(
+        normalized, baseline, {**DEFAULT_SUBTITLE_OPTIONS, "target_chars": 2}
+    ) == [(0, 1800, "今天这个天气"), (2000, 3000, "很好")]
+
+    # item 内删字：所有确定切点均保留。
+    baseline_del = payload(
+        "今天天气真好啊",
+        [("今天", "0", "0.8"), ("天气", "1", "1.8"), ("真好啊", "2", "2.8")],
+    )
+    normalized_del = copy.deepcopy(baseline_del)
+    normalized_del["segments"][0]["text"] = "今天天气真好"
+    assert rendered_subtitle_segments(
+        normalized_del, baseline_del, {**DEFAULT_SUBTITLE_OPTIONS, "target_chars": 2}
+    ) == [(0, 800, "今天"), (1000, 1800, "天气"), (2000, 3000, "真好")]
+
+    # 4 项删去第 2 项：跨越被删项的边界跳过，未受影响的后续边界正常切分。
+    baseline_4 = payload(
+        "甲乙丙丁",
+        [("甲", "0", "0.8"), ("乙", "1", "1.8"), ("丙", "2", "2.8"), ("丁", "3", "3.8")],
+        end="4",
+        duration="5",
+    )
+    normalized_4 = copy.deepcopy(baseline_4)
+    normalized_4["segments"][0]["text"] = "甲丙丁"
+    assert rendered_subtitle_segments(
+        normalized_4, baseline_4, {**DEFAULT_SUBTITLE_OPTIONS, "target_chars": 1}
+    ) == [(0, 2800, "甲丙"), (3000, 4000, "丁")]
+
+
+def test_ambiguous_repeated_characters_are_skipped_without_guessing_timestamps(caplog):
+    # 纯重复字歧义：甲甲甲 -> 甲甲，两个切点均有歧义，保守跳过并保留完整文本。
+    baseline = payload("甲甲甲", [("甲", "0", "0.8"), ("甲", "1", "1.8"), ("甲", "2", "2.8")])
+    normalized = copy.deepcopy(baseline)
+    normalized["segments"][0]["text"] = "甲甲"
+    blocks = rendered_subtitle_segments(
+        normalized, baseline, {**DEFAULT_SUBTITLE_OPTIONS, "target_chars": 2}, warn=True
+    )
+    assert blocks == [(0, 3000, "甲甲")]
+    assert "segment IDs [0]" in caplog.text
+
+    # 局部重复字歧义：你甲甲甲好 -> 你甲甲好，跳过重复区内部切点，保留外侧确定锚点。
+    local_base = payload(
+        "你甲甲甲好",
+        [
+            ("你", "0", "0.8"),
+            ("甲", "1", "1.8"),
+            ("甲", "2", "2.8"),
+            ("甲", "3", "3.8"),
+            ("好", "4", "4.8"),
+        ],
+        end="5",
+        duration="6",
+    )
+    local_norm = copy.deepcopy(local_base)
+    local_norm["segments"][0]["text"] = "你甲甲好"
+    assert rendered_subtitle_segments(
+        local_norm, local_base, {**DEFAULT_SUBTITLE_OPTIONS, "target_chars": 1}
+    ) == [(0, 800, "你"), (1000, 3800, "甲甲"), (4000, 5000, "好")]
+
+
 @pytest.mark.parametrize("kind", ["text", "crossing", "punctuation_only", "unowned"])
-def test_legal_but_unmatched_items_fall_back_with_segment_id(kind, caplog):
+def test_legal_but_unmatched_items_warn_only_when_segment_reaches_threshold(kind, caplog):
     value = payload()
     if kind == "unowned":
         value["items"] = value["items"][1:]
@@ -142,8 +240,43 @@ def test_legal_but_unmatched_items_fall_back_with_segment_id(kind, caplog):
         value["segments"][0]["start"] = Decimal("0.1")
     else:
         value["items"][1]["text"] = "，"
+
+    # 短段（3 字符 < 24 且 3 秒 < 6 秒）不触发无法细分告警。
+    caplog.clear()
     assert len(rendered_subtitle_segments(value, options=DEFAULT_SUBTITLE_OPTIONS, warn=True)) == 1
+    assert caplog.text == ""
+
+    # 达到字符阈值时触发告警。
+    caplog.clear()
+    assert (
+        len(
+            rendered_subtitle_segments(
+                value, options={**DEFAULT_SUBTITLE_OPTIONS, "target_chars": 3}, warn=True
+            )
+        )
+        == 1
+    )
     assert "segment IDs [0]" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("target_chars", "target_seconds", "should_warn"),
+    [
+        (4, Decimal("3.1"), False),  # 未达到字数与时长阈值
+        (3, Decimal(99), True),  # 恰好达到字数阈值（3 >= 3）
+        (99, Decimal(3), True),  # 恰好达到时长阈值（3 >= 3）
+    ],
+)
+def test_fallback_warning_threshold_boundaries(target_chars, target_seconds, should_warn, caplog):
+    value = payload("甲乙丙", [("丁", "0", "0.8")], end="3")
+    options = {
+        **DEFAULT_SUBTITLE_OPTIONS,
+        "target_chars": target_chars,
+        "target_seconds": target_seconds,
+    }
+    caplog.clear()
+    assert rendered_subtitle_segments(value, options=options, warn=True) == [(0, 3000, "甲乙丙")]
+    assert ("segment IDs [0]" in caplog.text) is should_warn
 
 
 def test_keeps_segment_boundaries_and_does_not_apply_an_unowned_item():
@@ -259,7 +392,7 @@ def test_generation_resumes_options_and_corrections_without_upstream(task, capsy
     job_path, normalized_path, audio, manifest = task
     baseline_path = Path(subtitle_job.load_job(job_path)["artifacts"]["before_correction"])
     baseline_bytes = baseline_path.read_bytes()
-    transcript.operate("edit", job_path, 0, text="假乙丙")
+    transcript.edit_segments(job_path, [{"id": 0, "text": "假乙丙"}])
     manifest.unlink()
     custom = ["--target-chars", "1", "--target-seconds", "9", "--min-gap", "0.19"]
     assert generate_subtitle.main([str(job_path), *custom]) == 0
@@ -285,7 +418,7 @@ def test_generation_resumes_options_and_corrections_without_upstream(task, capsy
     assert subtitle_job.load_job(job_path)["subtitle_options"] == {**options, "target_chars": 2}
     assert baseline_path.read_bytes() == baseline_bytes
     assert subtitle_job.load_job(job_path)["changed_segment_ids"] == [0]
-    assert normalized_path != Path(
+    assert normalized_path == Path(
         subtitle_job.load_job(job_path)["artifacts"]["normalized_transcript"]
     )
     subtitle_job.validate_job(job_path, subtitle_job.load_job(job_path))
@@ -368,8 +501,8 @@ def test_precise_options_survive_reload_and_text_reset(task, capsys):
     precise_gap = Decimal("0.20000000000000000000000000001")
     subtitle = generate_subtitle.generate_subtitle(job_path, target_chars=1, min_gap=precise_gap)
     assert subtitle.read_bytes().count(b" --> ") == 1
-    transcript.operate("edit", job_path, 0, text="假乙丙")
-    transcript.operate("reset", job_path, 0)
+    transcript.edit_segments(job_path, [{"id": 0, "text": "假乙丙"}])
+    transcript.reset_segments(job_path, 0)
     assert subtitle_job.load_job(job_path)["subtitle_options"]["min_gap"] == precise_gap
     assert generate_subtitle.main([str(job_path)]) == 0
     capsys.readouterr()
@@ -387,7 +520,7 @@ def test_noninteger_target_chars_is_rejected(task, capsys):
 
 def test_json_generation_restores_corrected_job_without_srt(task, capsys):
     job_path, _, audio, _ = task
-    transcript.operate("edit", job_path, 0, text="假乙丙")
+    transcript.edit_segments(job_path, [{"id": 0, "text": "假乙丙"}])
     assert generate_subtitle.main([str(job_path), "--format", "json", "--target-chars", "1"]) == 0
     capsys.readouterr()
     subtitle = job_path.parent / "subtitle.json"

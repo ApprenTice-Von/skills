@@ -2,34 +2,24 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 from scripts.subtitle_rendering import subtitle_matches_normalized
 
-from .process_logging import (
-    LoggingSession,
-    create_workflow_log_path,
-    filesystem_cli,
-    get_logger,
-    result,
-)
+from .process_logging import emit, get_logger
 from .subtitle_job import (
     JOB_FILENAME,
+    ArgumentParser,
     JobTranscripts,
     SubtitleJobError,
     atomic_write_json,
     load_job,
+    run_cli,
     sha256_file,
     validate_job,
 )
-
-
-class ArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> NoReturn:
-        raise SubtitleJobError(message)
 
 
 def _open_subtitle_job(
@@ -44,9 +34,6 @@ def _open_subtitle_job(
     job_path = (results_dir / audio_id / JOB_FILENAME).resolve()
     if job_path.exists():
         job = load_job(job_path)
-        # Existing bound jobs may contain a legitimately edited transcript or a
-        # damaged derived subtitle. Generation validates the source artifacts and
-        # rebuilds those derived values after the caller dispatches on job status.
         try:
             transcripts = validate_job(
                 job_path, job, results_dir=results_dir, allow_stale_derived=True
@@ -75,51 +62,41 @@ def open_subtitle_job(audio_argument: str, *, results_dir: Path | None = None) -
     return job_path
 
 
-@filesystem_cli
+def _handle(arguments: argparse.Namespace, paths: RuntimePaths) -> int:
+    job_path, job, transcripts = _open_subtitle_job(
+        arguments.audio_path, results_dir=paths.results_dir
+    )
+    artifacts = job["artifacts"]
+    normalized_path = artifacts["normalized_transcript"] if artifacts else None
+    subtitle_path = artifacts["subtitle"] if artifacts else None
+    if (
+        subtitle_path is not None
+        and transcripts is not None
+        and not subtitle_matches_normalized(
+            Path(subtitle_path),
+            transcripts.normalized,
+            transcripts.baseline,
+            job["subtitle_options"],
+            validated=True,
+        )
+    ):
+        subtitle_path = None
+    summary = {
+        "status": job["status"],
+        "subtitle_job": str(job_path),
+        "audio_path": job["audio"]["path"],
+        "normalized_transcript": normalized_path,
+        "subtitle": subtitle_path,
+    }
+    emit(get_logger(__name__), "%s", json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(description="Create or reuse a content-addressed subtitle job.")
     parser.add_argument("audio_path", help="Path to a local audio file.")
     add_data_dir_argument(parser)
-    try:
-        arguments = parser.parse_args(argv)
-    except SubtitleJobError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
-    paths = RuntimePaths.resolve(arguments.data_dir)
-    session = LoggingSession(create_workflow_log_path("open-subtitle-job", paths)).start()
-    try:
-        try:
-            job_path, job, transcripts = _open_subtitle_job(
-                arguments.audio_path, results_dir=paths.results_dir
-            )
-            artifacts = job["artifacts"]
-            normalized_path = artifacts["normalized_transcript"] if artifacts else None
-            subtitle_path = artifacts["subtitle"] if artifacts else None
-            if (
-                subtitle_path is not None
-                and transcripts is not None
-                and not subtitle_matches_normalized(
-                    Path(subtitle_path),
-                    transcripts.normalized,
-                    transcripts.baseline,
-                    job["subtitle_options"],
-                )
-            ):
-                subtitle_path = None
-            summary = {
-                "status": job["status"],
-                "subtitle_job": str(job_path),
-                "audio_path": job["audio"]["path"],
-                "normalized_transcript": normalized_path,
-                "subtitle": subtitle_path,
-            }
-            result(get_logger(__name__), "%s", json.dumps(summary, ensure_ascii=False))
-            return 0
-        except (OSError, SubtitleJobError, TypeError, ValueError) as error:
-            session.report_failure(error)
-            return 1
-    finally:
-        session.close()
+    return run_cli("open-subtitle-job", parser, argv, _handle)
 
 
 if __name__ == "__main__":

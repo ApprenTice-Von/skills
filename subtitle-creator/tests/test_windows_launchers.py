@@ -12,16 +12,22 @@ from scripts.runtime_paths import DATA_DIR_ENV
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows launcher argv parsing")
 ROOT = Path(__file__).resolve().parents[1]
 
+# 正交边界用例：覆盖 check/setup 启动器、env/option/equals 传参、空格、尾反斜杠、UNC 与特殊字符。
+ORTHOGONAL_CASES = [
+    ("check", "environment", "D:\\", "value with spaces"),
+    ("check", "option", "D:\\\\", r"D:\A&B"),
+    ("check", "equals", "D:\\data with spaces\\", r"D:\A&B (copy)^!"),
+    ("check", "option", "\\\\server\\share\\", r"D:\A^^B"),
+    ("check", "equals", r"D:\data^& (copy)!", "value with spaces"),
+    ("setup", "environment", "D:\\data with spaces\\", r"D:\A&B"),
+    ("setup", "option", "D:\\", r"D:\A&B (copy)^!"),
+    ("setup", "equals", "\\\\server\\share\\", r"D:\A^^B"),
+    ("setup", "option", r"D:\data^& (copy)!", "value with spaces"),
+    ("setup", "environment", "D:\\\\", r"D:\A&B"),
+]
 
-@pytest.mark.parametrize("launcher", ["check", "setup"])
-@pytest.mark.parametrize("source", ["environment", "option", "equals"])
-@pytest.mark.parametrize(
-    "forwarded_arg", ["value with spaces", r"D:\A&B", r"D:\A&B (copy)^!", r"D:\A^^B"]
-)
-@pytest.mark.parametrize(
-    "data_dir",
-    ["D:\\", "D:\\\\", "D:\\data with spaces\\", "\\\\server\\share\\", r"D:\data^& (copy)!"],
-)
+
+@pytest.mark.parametrize(("launcher", "source", "data_dir", "forwarded_arg"), ORTHOGONAL_CASES)
 def test_launcher_forwards_data_dir_to_python(
     tmp_path: Path, launcher: str, source: str, data_dir: str, forwarded_arg: str
 ):

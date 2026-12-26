@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -39,8 +41,8 @@ def task(tmp_path, monkeypatch):
     value["duration"] = Decimal("6.12345678901234567890123456789")
     value["segments"][0]["start"] = Decimal("0.00012345678901234567890123456789")
     value["segments"][0]["end"] = Decimal("0.99912345678901234567890123456789")
-    content = (subtitle_job.transcript_json(value) + "\n").encode("utf-8")
-    subtitle_job.publish_transcript(job_path, subtitle_job.load_job(job_path), content)
+    subtitle_job.publish_transcript(job_path, subtitle_job.load_job(job_path), baseline=value)
+    content = subtitle_job.encode_json_bytes(value)
     return job_path, audio, manifest, value, content
 
 
@@ -66,7 +68,7 @@ def test_show_preserves_artifacts_and_precision(task, target, context, ids):
         Path(job["artifacts"]["before_correction"]),
     ]
     before = {p: p.read_bytes() for p in files}
-    output = transcript.operate("show", job_path, target, context=context)
+    output = transcript.show_segments(job_path, target, context=context)
     assert output["target_id"] == (None if target == "all" else target)
     assert [s["id"] for s in output["segments"]] == ids
     assert output["segments"] == [value["segments"][i] for i in ids]
@@ -87,7 +89,7 @@ def test_show_preserves_artifacts_and_precision(task, target, context, ids):
 )
 def test_show_time_range_returns_overlapping_segments_without_changes(task, start, end, ids):
     job_path, audio, manifest, _, _ = task
-    transcript.operate("edit", job_path, 1, text="校正后的文字")
+    transcript.edit_segments(job_path, [{"id": 1, "text": "校正后的文字"}])
     subtitle = generate_subtitle.generate_subtitle(job_path)
     audio.unlink()
     manifest.unlink()
@@ -101,8 +103,8 @@ def test_show_time_range_returns_overlapping_segments_without_changes(task, star
         ),
     ]
     before = {path: path.read_bytes() for path in files}
-    current = transcript.operate("show", job_path, "all")["segments"]
-    output = transcript.operate("show", job_path, start=start, end=end)
+    current = transcript.show_segments(job_path, "all")["segments"]
+    output = transcript.show_segments(job_path, start=start, end=end)
     assert output == {"target_id": None, "segments": [current[index] for index in ids]}
     assert all(path.read_bytes() == content for path, content in before.items())
 
@@ -142,9 +144,10 @@ def test_edit_reset_records_precision_and_manual_subtitle(task, capsys):
     old_subtitle = generate_subtitle.generate_subtitle(job_path)
     old_content = old_subtitle.read_bytes()
     text = '  中文 "引号"\n下一行  '
-    first = transcript.operate("edit", job_path, 0, text=text)
-    second = transcript.operate("edit", job_path, 2, text="校正二")
-    assert second != first
+    first = transcript.edit_segments(job_path, [{"id": 0, "text": text}])
+    second = transcript.edit_segments(job_path, [{"id": 2, "text": "校正二"}])
+    expected_path = (job_path.parent / subtitle_job.NORMALIZED_FILENAME).resolve()
+    assert first == expected_path and second == expected_path
     current = subtitle_job.read_json_object(second, decimal_numbers=True)
     assert current["segments"][0]["text"] == text
     assert current["duration"] == original["duration"]
@@ -159,38 +162,37 @@ def test_edit_reset_records_precision_and_manual_subtitle(task, capsys):
     assert open_subtitle_job.main([str(task[1])]) == 0
     assert json.loads(capsys.readouterr().out)["subtitle"] is None
     assert old_subtitle.read_bytes() == old_content
-    reset = transcript.operate("reset", job_path, 0)
+    reset = transcript.reset_segments(job_path, 0)
     assert (
         subtitle_job.read_json_object(reset, decimal_numbers=True)["segments"][0]
         == original["segments"][0]
     )
     assert subtitle_job.load_job(job_path)["changed_segment_ids"] == [2]
-    repeated = transcript.operate("reset", job_path, 0)
+    repeated = transcript.reset_segments(job_path, 0)
     assert repeated == reset
     generated = generate_subtitle.generate_subtitle(job_path)
     assert "校正二" in generated.read_text(encoding="utf-8-sig")
-    assert transcript.operate("reset", job_path, "all").read_bytes() == baseline
+    assert transcript.reset_segments(job_path, "all").read_bytes() == baseline
 
 
 @pytest.mark.parametrize(
-    "command,id,text,context",
+    "action",
     [
-        ("show", -1, None, None),
-        ("show", 5, None, None),
-        ("edit", "all", "x", None),
-        ("edit", 0, "", None),
-        ("edit", 0, " \n\t", None),
-        ("show", "all", None, 0),
-        ("show", 0, None, -1),
-        ("reset", 5, None, None),
-        ("edit", 5, "x", None),
+        lambda p: transcript.show_segments(p, -1),
+        lambda p: transcript.show_segments(p, 5),
+        lambda p: transcript.show_segments(p, "all", context=0),
+        lambda p: transcript.show_segments(p, 0, context=-1),
+        lambda p: transcript.edit_segments(p, [{"id": 0, "text": ""}]),
+        lambda p: transcript.edit_segments(p, [{"id": 0, "text": " \n\t"}]),
+        lambda p: transcript.edit_segments(p, [{"id": 5, "text": "x"}]),
+        lambda p: transcript.reset_segments(p, 5),
     ],
 )
-def test_invalid_operation_preserves_job(task, command, id, text, context):
+def test_invalid_operation_preserves_job(task, action):
     job_path = task[0]
     before = job_path.read_bytes()
     with pytest.raises(subtitle_job.SubtitleJobError):
-        transcript.operate(command, job_path, id, text=text, context=context)
+        action(job_path)
     assert job_path.read_bytes() == before
 
 
@@ -234,54 +236,19 @@ def test_invalid_artifacts_refused(task, command, damage):
         path.write_text(subtitle_job.transcript_json(value), encoding="utf-8")
     before = job_path.read_bytes()
     with pytest.raises(subtitle_job.SubtitleJobError):
-        transcript.operate(command, job_path, 0, text="replacement")
+        if command == "show":
+            transcript.show_segments(job_path, 0)
+        elif command == "edit":
+            transcript.edit_segments(job_path, [{"id": 0, "text": "replacement"}])
+        else:
+            transcript.reset_segments(job_path, 0)
     assert job_path.read_bytes() == before
-
-
-@pytest.mark.parametrize("command", ["edit", "reset"])
-@pytest.mark.parametrize("failure", ["write", "validation", "commit"])
-def test_publish_failure_keeps_existing_results(task, monkeypatch, command, failure):
-    job_path = task[0]
-    if command == "reset":
-        transcript.operate("edit", job_path, 0, text="changed")
-    subtitle = generate_subtitle.generate_subtitle(job_path)
-    normalized = Path(subtitle_job.load_job(job_path)["artifacts"]["normalized_transcript"])
-    baseline = Path(subtitle_job.load_job(job_path)["artifacts"]["before_correction"])
-    before = {p: p.read_bytes() for p in (job_path, normalized, baseline, subtitle)}
-    directories = set(job_path.parent.glob("transcript-*/"))
-    original_open = Path.open
-
-    def fail(*args, **kwargs):
-        raise OSError("injected publication failure")
-
-    def fail_write(path, mode="r", *args, **kwargs):
-        if mode == "wb":
-            fail()
-        return original_open(path, mode, *args, **kwargs)
-
-    if failure == "commit":
-        monkeypatch.setattr(subtitle_job, "atomic_write_json", fail)
-    elif failure == "validation":
-        original_validate = subtitle_job.validate_job
-
-        def fail_validation(path, job, **kwargs):
-            if Path(job["artifacts"]["normalized_transcript"]) != normalized:
-                fail()
-            return original_validate(path, job, **kwargs)
-
-        monkeypatch.setattr(subtitle_job, "validate_job", fail_validation)
-    else:
-        monkeypatch.setattr(Path, "open", fail_write)
-    with pytest.raises(OSError, match="publication failure"):
-        transcript.operate(command, job_path, 0, text="changed")
-    assert all(p.read_bytes() == content for p, content in before.items())
-    assert set(job_path.parent.glob("transcript-*/")) == directories
 
 
 @pytest.mark.parametrize("artifact", ["before_correction", "normalized_transcript"])
 def test_versioned_local_transcript_is_rejected_without_modifying_corrections(task, artifact):
     job_path = task[0]
-    transcript.operate("edit", job_path, 0, text="用户校正")
+    transcript.edit_segments(job_path, [{"id": 0, "text": "用户校正"}])
     job = subtitle_job.load_job(job_path)
     path = Path(job["artifacts"][artifact])
     value = subtitle_job.read_json_object(path, decimal_numbers=True)
@@ -293,7 +260,7 @@ def test_versioned_local_transcript_is_rejected_without_modifying_corrections(ta
     before = {path: path.read_bytes() for path in job_path.parent.rglob("*") if path.is_file()}
 
     with pytest.raises(subtitle_job.SubtitleJobError, match="invalid fields"):
-        transcript.operate("show", job_path, "all")
+        transcript.show_segments(job_path, "all")
 
     assert {
         path: path.read_bytes() for path in job_path.parent.rglob("*") if path.is_file()
@@ -324,7 +291,7 @@ def test_cli_external_data_logs_no_text(task, monkeypatch, capsys):
 
 def test_strict_correction_records_without_subtitle(task):
     job_path = task[0]
-    transcript.operate("edit", job_path, 1, text="changed")
+    transcript.edit_segments(job_path, [{"id": 1, "text": "changed"}])
     job = subtitle_job.load_job(job_path)
     job["changed_segment_ids"] = []
     with pytest.raises(subtitle_job.SubtitleJobError, match="changed_segment_ids"):
@@ -341,9 +308,9 @@ def test_segment_operations_allow_unavailable_subtitle(task, damage):
         subtitle.write_bytes(b"stale")
     audio.unlink()
     manifest.unlink()
-    assert transcript.operate("show", job_path, 0)["target_id"] == 0
-    transcript.operate("edit", job_path, 0, text="校正")
-    transcript.operate("reset", job_path, 0)
+    assert transcript.show_segments(job_path, 0)["target_id"] == 0
+    transcript.edit_segments(job_path, [{"id": 0, "text": "校正"}])
+    transcript.reset_segments(job_path, 0)
     subtitle_job.validate_job(job_path, subtitle_job.load_job(job_path))
 
 
@@ -364,23 +331,31 @@ def test_segment_operations_do_not_read_or_render_old_subtitle(task, monkeypatch
     monkeypatch.setattr(Path, "read_bytes", reject_subtitle_read)
     monkeypatch.setattr(subtitle_rendering, "rendered_subtitle_segments", reject_render)
 
-    output = transcript.operate(command, job_path, 0, text="校正")
-
     if command == "show":
-        assert isinstance(output, dict)
+        output = transcript.show_segments(job_path, 0)
         assert output["target_id"] == 0
+    elif command == "edit":
+        output = transcript.edit_segments(job_path, [{"id": 0, "text": "校正"}])
+        assert output.is_file()
     else:
-        assert isinstance(output, Path)
+        output = transcript.reset_segments(job_path, 0)
         assert output.is_file()
 
 
-@pytest.mark.parametrize("command,target", [("edit", 0), ("reset", 0), ("reset", "all")])
-def test_unchanged_operation_keeps_paths_and_valid_subtitle(task, command, target):
+@pytest.mark.parametrize("mode", ["edit", "reset_one", "reset_all"])
+def test_unchanged_operation_keeps_paths_and_valid_subtitle(task, mode):
     job_path = task[0]
     generate_subtitle.generate_subtitle(job_path)
     before = subtitle_job.load_job(job_path)
     before_bytes = job_path.read_bytes()
-    path = transcript.operate(command, job_path, target, text=task[3]["segments"][0]["text"])
+    if mode == "edit":
+        path = transcript.edit_segments(
+            job_path, [{"id": 0, "text": task[3]["segments"][0]["text"]}]
+        )
+    elif mode == "reset_one":
+        path = transcript.reset_segments(job_path, 0)
+    else:
+        path = transcript.reset_segments(job_path, "all")
     assert str(path) == before["artifacts"]["normalized_transcript"]
     after = subtitle_job.load_job(job_path)
     assert after["changed_segment_ids"] == []
@@ -389,7 +364,7 @@ def test_unchanged_operation_keeps_paths_and_valid_subtitle(task, command, targe
     subtitle_job.validate_job(job_path, after)
 
 
-def test_batch_edit_commits_once_and_reuses_baseline(task, monkeypatch, capsys, caplog):
+def test_batch_edit_commits_once_and_reuses_baseline(task, monkeypatch, capsys):
     job_path = task[0]
     before = subtitle_job.load_job(job_path)
     baseline_path = Path(before["artifacts"]["before_correction"])
@@ -416,13 +391,11 @@ def test_batch_edit_commits_once_and_reuses_baseline(task, monkeypatch, capsys, 
     after = subtitle_job.load_job(job_path)
     assert after["changed_segment_ids"] == [0, 3]
     assert after["artifacts"]["before_correction"] == str(baseline_path)
-    # 校验会读取基准，访问时间可改变；内容与写入时间必须保持不变。
     assert baseline_path.stat().st_mtime_ns == baseline_stat.st_mtime_ns
     assert (
         subtitle_job.sha256_file(baseline_path) == before["artifacts"]["before_correction_sha256"]
     )
-    assert "cannot clean transcript directory" not in caplog.text
-    segments = transcript.operate("show", job_path, "all")["segments"]
+    segments = transcript.show_segments(job_path, "all")["segments"]
     assert segments[0]["text"] == '  引号"与换行\n'
     assert segments[3]["text"] == "私密批量校正"
     subtitle = generate_subtitle.generate_subtitle(job_path)
@@ -470,256 +443,122 @@ def test_batch_file_cannot_mix_single_edit_arguments(task, capsys):
     assert "cannot be combined" in capsys.readouterr().err
 
 
-def test_failed_batch_commit_preserves_all_segments(task, monkeypatch):
+def test_write_failure_cleans_temp_files_without_corrupting_transcript(task, monkeypatch):
     job_path = task[0]
     before = job_path.read_bytes()
     current = Path(subtitle_job.load_job(job_path)["artifacts"]["normalized_transcript"])
     content = current.read_bytes()
 
-    def fail(*args, **kwargs):
-        raise OSError("batch commit failed")
+    def fail_replace(*_args, **_kwargs):
+        raise OSError("replace failed")
 
-    monkeypatch.setattr(subtitle_job, "atomic_write_json", fail)
-    with pytest.raises(OSError, match="batch commit failed"):
-        transcript.operate(
-            "edit", job_path, edits=[{"id": 0, "text": "first"}, {"id": 2, "text": "second"}]
+    monkeypatch.setattr(subtitle_job.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        transcript.edit_segments(
+            job_path, [{"id": 0, "text": "first"}, {"id": 2, "text": "second"}]
         )
     assert job_path.read_bytes() == before
     assert current.read_bytes() == content
+    assert list(job_path.parent.glob("*.tmp")) == []
 
 
-@pytest.mark.parametrize("command", ["bind", "edit", "reset", "reset_all"])
-def test_repeated_publication_reclaims_only_replaced_snapshot(task, monkeypatch, command):
-    job_path, _, manifest, _, _ = task
-    unrelated = job_path.parent / ("transcript-" + "f" * 32)
-    unrelated.mkdir()
-    user_file = unrelated / "notes.txt"
-    user_file.write_text("keep")
-    original_commit = subtitle_job.atomic_write_json
+# 原 test_transcript_reset.py 合并用例
+@pytest.mark.parametrize("damage", ["edited", "missing", "json", "timeline"])
+def test_reset_all_restores_bound_snapshot_without_audio_or_upstream(task, damage):
+    job_path, audio, manifest, _, baseline = task
+    normalized_path = Path(subtitle_job.load_job(job_path)["artifacts"]["normalized_transcript"])
+    transcript.edit_segments(job_path, [{"id": 0, "text": "校正文本"}])
+    generate_subtitle.generate_subtitle(job_path)
+    if damage == "missing":
+        normalized_path.unlink()
+    elif damage == "json":
+        normalized_path.write_bytes(b"invalid JSON")
+    elif damage == "timeline":
+        normalized = subtitle_job.read_json_object(normalized_path, decimal_numbers=True)
+        normalized["segments"][0]["start"] = Decimal("0.5")
+        subtitle_job.atomic_write_json(normalized_path, normalized)
+    audio.unlink()
+    manifest.unlink()
 
-    def commit(path, job):
-        old = subtitle_job.load_job(path)
-        for field in ("before_correction", "normalized_transcript"):
-            assert Path(old["artifacts"][field]).is_file()
-            assert Path(job["artifacts"][field]).is_file()
-        original_commit(path, job)
+    restored = transcript.reset_segments(job_path, "all")
 
-    monkeypatch.setattr(subtitle_job, "atomic_write_json", commit)
-    baseline_dir = Path(subtitle_job.load_job(job_path)["artifacts"]["before_correction"]).parent
-    for index in range(4):
-        if command in {"reset", "reset_all"}:
-            transcript.operate("edit", job_path, 0, text=f"replacement-{index}")
-        old_dir = Path(subtitle_job.load_job(job_path)["artifacts"]["normalized_transcript"]).parent
-        if command == "bind":
-            current = bind_transcription.bind_transcription(job_path, manifest)
-        elif command == "edit":
-            current = transcript.operate("edit", job_path, 0, text=f"replacement-{index}")
-        else:
-            current = transcript.operate("reset", job_path, "all" if command == "reset_all" else 0)
-        active_baseline = Path(subtitle_job.load_job(job_path)["artifacts"]["before_correction"])
-        assert not (old_dir / subtitle_job.NORMALIZED_FILENAME).exists()
-        assert set(job_path.parent.glob("transcript-*/")) == {
-            current.parent,
-            active_baseline.parent,
-            unrelated,
-        }
-        if command != "bind":
-            assert active_baseline.parent == baseline_dir
-        assert user_file.read_text() == "keep"
-        subtitle_job.validate_job(job_path, subtitle_job.load_job(job_path))
+    assert restored == normalized_path
+    assert restored.read_bytes() == baseline
+    job = subtitle_job.load_job(job_path)
+    assert job["status"] == "transcription_bound"
+    assert job["changed_segment_ids"] == []
+    assert job["artifacts"]["subtitle"] is None
+    assert Path(job["artifacts"]["before_correction"]).read_bytes() == baseline
+    subtitle_job.validate_job(job_path, job)
+    assert generate_subtitle.generate_subtitle(job_path).is_file()
+    assert transcript.reset_segments(job_path, "all").read_bytes() == baseline
 
 
-@pytest.mark.parametrize("failure", ["validation", "replace"])
-def test_failed_reset_all_cleans_candidate_snapshot(task, monkeypatch, failure):
-    job_path = task[0]
-    transcript.operate("edit", job_path, 0, text="changed")
-    before = job_path.read_bytes()
-    directories = set(job_path.parent.glob("transcript-*/"))
+@pytest.mark.parametrize("field,value", [("start", False), ("end", True)])
+def test_reset_all_repairs_boolean_timestamps_when_text_is_unchanged(
+    tmp_path, monkeypatch, field, value
+):
+    audio = tmp_path / "bool.wav"
+    audio.write_bytes(b"bool audio")
+    job_path = open_subtitle_job.open_subtitle_job(str(audio))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("opaque")
+    snapshot = TranscriptionInput(
+        audio_id=subtitle_job.sha256_file(audio),
+        provider="fake",
+        language="zh",
+        duration=2,
+        segments=[{"id": 0, "start": 0, "end": 1, "text": "原始文本"}],
+        items=[{"start": 0, "end": 1, "text": "原始文本", "probability": None}],
+    )
+    monkeypatch.setattr(bind_transcription, "load_transcription", lambda _: snapshot)
+    normalized_path = bind_transcription.bind_transcription(job_path, manifest)
+    baseline = Path(subtitle_job.load_job(job_path)["artifacts"]["before_correction"]).read_bytes()
+    generate_subtitle.generate_subtitle(job_path)
+    normalized = subtitle_job.read_json_object(normalized_path, decimal_numbers=True)
+    normalized["segments"][0][field] = value
+    subtitle_job.atomic_write_json(normalized_path, normalized)
+    with pytest.raises(subtitle_job.SubtitleJobError, match="must be a JSON number"):
+        generate_subtitle.generate_subtitle(job_path)
 
-    def fail(*args, **kwargs):
-        raise OSError("injected publication failure")
+    restored = transcript.reset_segments(job_path, "all")
 
-    if failure == "validation":
-        monkeypatch.setattr(subtitle_job, "validate_job", fail)
-    else:
-        monkeypatch.setattr(subtitle_job.os, "replace", fail)
-    with pytest.raises(OSError, match="publication failure"):
-        transcript.operate("reset", job_path, "all")
-    assert job_path.read_bytes() == before
-    assert set(job_path.parent.glob("transcript-*/")) == directories
-    assert not list(job_path.parent.glob(".subtitle_job.json.*.tmp"))
-
-
-@pytest.mark.parametrize("committed", [False, True])
-def test_cleanup_failure_preserves_publication_outcome(task, monkeypatch, caplog, committed):
-    job_path = task[0]
-    before = job_path.read_bytes()
-    old = subtitle_job.load_job(job_path)
-    old_path = Path(old["artifacts"]["normalized_transcript"])
-    original_unlink = Path.unlink
-
-    def fail_unlink(path, *args, **kwargs):
-        if path.name == subtitle_job.NORMALIZED_FILENAME:
-            raise PermissionError("injected cleanup failure")
-        return original_unlink(path, *args, **kwargs)
-
-    def fail_commit(*args, **kwargs):
-        raise OSError("injected commit failure")
-
-    monkeypatch.setattr(Path, "unlink", fail_unlink)
-    if committed:
-        current = transcript.operate("edit", job_path, 0, text="replacement")
-        assert current != old_path
-        subtitle_job.validate_job(job_path, subtitle_job.load_job(job_path))
-    else:
-        monkeypatch.setattr(subtitle_job, "atomic_write_json", fail_commit)
-        with pytest.raises(OSError, match="commit failure"):
-            transcript.operate("edit", job_path, 0, text="replacement")
-        assert job_path.read_bytes() == before
-        assert old_path.is_file()
-        subtitle_job.validate_job(job_path, old)
-    assert "cleanup failure" in caplog.text
+    assert restored.read_bytes() == baseline
+    restored_job = subtitle_job.load_job(job_path)
+    assert restored_job["changed_segment_ids"] == []
+    assert restored_job["artifacts"]["subtitle"] is None
+    subtitle_job.validate_job(job_path, restored_job)
+    assert generate_subtitle.generate_subtitle(job_path).is_file()
 
 
-def test_publication_keeps_user_files_in_replaced_snapshot(task):
-    job_path = task[0]
-    old_dir = Path(subtitle_job.load_job(job_path)["artifacts"]["normalized_transcript"]).parent
-    notes = old_dir / "notes.txt"
-    notes.write_text("keep")
-    current = transcript.operate("edit", job_path, 0, text="changed")
-    assert notes.read_text() == "keep"
-    assert not (old_dir / subtitle_job.NORMALIZED_FILENAME).exists()
-    assert (old_dir / subtitle_job.BEFORE_CORRECTION_FILENAME).is_file()
-    assert current.is_file()
-
-
-@pytest.mark.parametrize("stage", ["before_replace", "after_replace", "directory_sync"])
-def test_interrupted_commit_keeps_persisted_snapshot(task, monkeypatch, stage):
-    job_path = task[0]
-    old_job = subtitle_job.load_job(job_path)
-    old_dir = Path(old_job["artifacts"]["normalized_transcript"]).parent
-    original_replace = subtitle_job.os.replace
-    original_open = subtitle_job.os.open
-
-    def interrupt_replace(source, destination):
-        if stage == "after_replace":
-            original_replace(source, destination)
-        raise KeyboardInterrupt("injected commit interruption")
-
-    def interrupt_sync(path, flags, *args, **kwargs):
-        if Path(path) == job_path.parent:
-            raise KeyboardInterrupt("injected commit interruption")
-        return original_open(path, flags, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        if stage == "directory_sync":
-            patch.setattr(subtitle_job.os, "open", interrupt_sync)
-        else:
-            patch.setattr(subtitle_job.os, "replace", interrupt_replace)
-        with pytest.raises(KeyboardInterrupt, match="commit interruption"):
-            transcript.operate("edit", job_path, 0, text="replacement")
-
-    current_job = subtitle_job.load_job(job_path)
-    current_dir = Path(current_job["artifacts"]["normalized_transcript"]).parent
-    subtitle_job.validate_job(job_path, current_job)
-    baseline_dir = Path(current_job["artifacts"]["before_correction"]).parent
-    assert set(job_path.parent.glob("transcript-*/")) == {current_dir, baseline_dir}
-    if stage == "before_replace":
-        assert current_job == old_job
-    else:
-        assert current_dir != old_dir
-        assert (old_dir / subtitle_job.BEFORE_CORRECTION_FILENAME).is_file()
-        assert not (old_dir / subtitle_job.NORMALIZED_FILENAME).exists()
-        assert transcript.operate("show", job_path, 0)["segments"][0]["text"] == "replacement"
-
-
-@pytest.mark.parametrize("committed", [False, True])
-@pytest.mark.parametrize("uncertainty", ["unreadable", "invalid", "different"])
-def test_uncertain_commit_keeps_both_snapshots(task, monkeypatch, caplog, committed, uncertainty):
-    job_path = task[0]
-    old_job = subtitle_job.load_job(job_path)
-    old_dir = Path(old_job["artifacts"]["normalized_transcript"]).parent
-    original_commit = subtitle_job.atomic_write_json
-    original_load = subtitle_job.load_job
-    candidate_job = None
-
-    def fail_load(path):
-        if path == job_path:
-            raise subtitle_job.SubtitleJobError("injected unreadable job")
-        return original_load(path)
-
-    def interrupt_commit(path, job):
-        nonlocal candidate_job
-        candidate_job = job
-        if committed:
-            original_commit(path, job)
-        if uncertainty == "unreadable":
-            monkeypatch.setattr(subtitle_job, "load_job", fail_load)
-        elif uncertainty == "invalid":
-            path.write_bytes(b"invalid JSON")
-        else:
-            unexpected_job = {**original_load(path), "changed_segment_ids": [1]}
-            original_commit(path, unexpected_job)
-        raise KeyboardInterrupt("injected commit interruption")
-
-    monkeypatch.setattr(subtitle_job, "atomic_write_json", interrupt_commit)
-    with pytest.raises(KeyboardInterrupt, match="commit interruption"):
-        transcript.operate("edit", job_path, 0, text="replacement")
-    assert candidate_job is not None
-    candidate_dir = Path(candidate_job["artifacts"]["normalized_transcript"]).parent
-    assert set(job_path.parent.glob("transcript-*/")) == {old_dir, candidate_dir}
-    for job in (old_job, candidate_job):
-        subtitle_job.validate_job(job_path, job)
-    assert "keeping both snapshots" in caplog.text
-
-
-def test_show_edit_and_single_reset_avoid_redundant_reads_and_validations(task, monkeypatch):
+def test_reset_all_rejects_damaged_baseline_without_publishing(task):
     job_path = task[0]
     job = subtitle_job.load_job(job_path)
-    baseline_path = Path(job["artifacts"]["before_correction"])
     normalized_path = Path(job["artifacts"]["normalized_transcript"])
+    before = job_path.read_bytes()
+    normalized_bytes = normalized_path.read_bytes()
+    Path(job["artifacts"]["before_correction"]).write_bytes(b"damaged")
+    with pytest.raises(subtitle_job.SubtitleJobError, match="digest mismatch"):
+        transcript.reset_segments(job_path, "all")
+    assert job_path.read_bytes() == before
+    assert normalized_path.read_bytes() == normalized_bytes
 
-    reads: list[Path] = []
-    hashes: list[Path] = []
-    original_read = subtitle_job.read_json_object
-    original_hash = subtitle_job.sha256_file
 
-    def record_read(path, **kwargs):
-        reads.append(Path(path).resolve())
-        return original_read(path, **kwargs)
+def test_reset_rejects_unbound_job_and_relative_path(tmp_path):
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"audio")
+    job_path = open_subtitle_job.open_subtitle_job(str(audio))
+    with pytest.raises(subtitle_job.SubtitleJobError, match="no bound transcription"):
+        transcript.reset_segments(job_path, "all")
+    with pytest.raises(subtitle_job.SubtitleJobError, match="absolute"):
+        transcript.reset_segments(Path("subtitle_job.json"), "all")
 
-    def record_hash(path):
-        hashes.append(Path(path).resolve())
-        return original_hash(path)
 
-    monkeypatch.setattr(subtitle_job, "read_json_object", record_read)
-    monkeypatch.setattr(transcript, "read_json_object", record_read)
-    monkeypatch.setattr(subtitle_job, "sha256_file", record_hash)
-
-    # show: reads job, baseline, normalized once; hashes baseline once.
-    output = transcript.operate("show", job_path, 0)
-    assert output["target_id"] == 0
-    assert reads.count(job_path) == 1
-    assert reads.count(baseline_path) == 1
-    assert reads.count(normalized_path) == 1
-    assert hashes == [baseline_path]
-
-    # edit: reads old normalized once + candidate normalized once (no pre-validate_job extra reads).
-    reads.clear()
-    hashes.clear()
-    edited_path = transcript.operate("edit", job_path, 0, text="单次读取校正")
-    assert reads.count(job_path) == 1
-    assert reads.count(normalized_path) == 1
-    assert reads.count(edited_path) == 1
-    assert reads.count(baseline_path) == 2  # once for initial validate_job, once for candidate
-    assert hashes == [baseline_path, baseline_path]
-
-    # single-segment reset: same single-pass behavior.
-    reads.clear()
-    hashes.clear()
-    reset_path = transcript.operate("reset", job_path, 0)
-    assert reads.count(job_path) == 1
-    assert reads.count(edited_path) == 1
-    assert reads.count(reset_path) == 1
-    assert reads.count(baseline_path) == 2
-    assert hashes == [baseline_path, baseline_path]
+def test_reset_cli_outputs_current_path_and_keeps_log(task, capsys):
+    job_path = task[0]
+    assert transcript.main(["reset", str(job_path), "--id", "all"]) == 0
+    output = capsys.readouterr()
+    job = subtitle_job.load_job(job_path)
+    assert output.out == f"normalized_transcript: {job['artifacts']['normalized_transcript']}\n"
+    assert output.err == ""
+    assert len(list((job_path.parents[2] / ".cache" / "logs").glob("transcript-*.log"))) == 1

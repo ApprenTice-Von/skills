@@ -1,44 +1,35 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import sys
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Literal, NoReturn, overload
+from typing import Any, Literal
 
 from scripts.subtitle_rendering import validate_segment_timeline
 from scripts.transcript_validation import compare_normalized_correction
 
-from .process_logging import (
-    LoggingSession,
-    create_workflow_log_path,
-    detail,
-    filesystem_cli,
-    get_logger,
-    result,
-)
+from .process_logging import emit, get_logger
 from .runtime_paths import RuntimePaths, add_data_dir_argument
 from .subtitle_job import (
+    ArgumentParser,
+    JobTranscripts,
     SubtitleJobError,
+    encode_json_bytes,
     load_job,
     publish_transcript,
     read_json_object,
+    read_verified_json_bytes,
+    run_cli,
     transcript_json,
     validate_job,
     validate_job_identity,
 )
 
 
-class ArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> NoReturn:
-        raise SubtitleJobError(message)
-
-
-def _segment_id(value: str) -> int | str:
+def _segment_id(value: str) -> int | Literal["all"]:
     if value == "all":
-        return value
+        return "all"
     if not value.isascii() or not value.isdecimal():
         raise SubtitleJobError("id must be a non-negative integer or all")
     return int(value)
@@ -61,47 +52,37 @@ def _seconds(value: str) -> Decimal:
     return seconds
 
 
-def _show_time_range(
-    command: str,
-    segment_id: int | str | None,
+def _validate_show_query(
+    segment_id: int | Literal["all"] | None,
     context: int | None,
     start: Decimal | float | None,
     end: Decimal | float | None,
 ) -> tuple[Decimal, Decimal] | None:
-    if start is None and end is None:
-        return None
-    if command != "show" or segment_id is not None or context is not None:
-        raise SubtitleJobError("time range requires show without id or context")
-    if start is None or end is None:
-        raise SubtitleJobError("time range requires both start and end")
-    if any(
-        isinstance(value, bool) or not isinstance(value, (Decimal, int, float))
-        for value in (start, end)
-    ):
-        raise SubtitleJobError("time must be a finite non-negative number of seconds")
-    first, last = _seconds(str(start)), _seconds(str(end))
-    if first >= last:
-        raise SubtitleJobError("time range requires start < end")
-    return first, last
+    if start is not None or end is not None:
+        if segment_id is not None or context is not None:
+            raise SubtitleJobError("time range requires show without id or context")
+        if start is None or end is None:
+            raise SubtitleJobError("time range requires both start and end")
+        if any(
+            isinstance(value, bool) or not isinstance(value, (Decimal, int, float))
+            for value in (start, end)
+        ):
+            raise SubtitleJobError("time must be a finite non-negative number of seconds")
+        first, last = _seconds(str(start)), _seconds(str(end))
+        if first >= last:
+            raise SubtitleJobError("time range requires start < end")
+        return first, last
 
-
-def _load_bound_baseline(
-    job_path: Path, job: dict[str, Any], results_dir: Path | None
-) -> tuple[bytes, dict[str, Any]]:
-    validate_job_identity(job_path, job, results_dir=results_dir)
-    if job["status"] != "transcription_bound":
-        raise SubtitleJobError("subtitle job has no bound transcription")
-    artifacts = job["artifacts"]
-    baseline_path = Path(artifacts["before_correction"])
-    if not baseline_path.is_file():
-        raise SubtitleJobError("before-correction artifact digest mismatch")
-    baseline_bytes = baseline_path.read_bytes()
-    if hashlib.sha256(baseline_bytes).hexdigest() != artifacts["before_correction_sha256"]:
-        raise SubtitleJobError("before-correction artifact digest mismatch")
-    baseline = read_json_object(baseline_path, decimal_numbers=True)
-    compare_normalized_correction(baseline, baseline)
-    validate_segment_timeline(baseline)
-    return baseline_bytes, baseline
+    if segment_id is None:
+        raise SubtitleJobError("show requires --id or both --start and --end")
+    if segment_id != "all" and (type(segment_id) is not int or segment_id < 0):
+        raise SubtitleJobError("id must be a non-negative integer or all")
+    if context is not None:
+        if type(context) is not int or context < 0:
+            raise SubtitleJobError("context must be a non-negative integer")
+        if segment_id == "all":
+            raise SubtitleJobError("context requires show with an integer id")
+    return None
 
 
 def _validate_edits(edits: Any) -> list[dict[str, Any]]:
@@ -126,134 +107,180 @@ def _validate_edits(edits: Any) -> list[dict[str, Any]]:
     return edits
 
 
-@overload
-def operate(
-    command: Literal["show"],
-    job_path: Path,
-    segment_id: int | str | None = None,
-    *,
-    context: int | None = None,
-    start: Decimal | float | None = None,
-    end: Decimal | float | None = None,
-    text: str | None = None,
-    edits: list[dict[str, Any]] | None = None,
-    results_dir: Path | None = None,
-) -> dict[str, Any]: ...
-
-
-@overload
-def operate(
-    command: Literal["edit", "reset"],
-    job_path: Path,
-    segment_id: int | str | None = None,
-    *,
-    context: int | None = None,
-    start: Decimal | float | None = None,
-    end: Decimal | float | None = None,
-    text: str | None = None,
-    edits: list[dict[str, Any]] | None = None,
-    results_dir: Path | None = None,
-) -> Path: ...
-
-
-def operate(
-    command: str,
-    job_path: Path,
-    segment_id: int | str | None = None,
-    *,
-    context: int | None = None,
-    start: Decimal | float | None = None,
-    end: Decimal | float | None = None,
-    text: str | None = None,
-    edits: list[dict[str, Any]] | None = None,
-    results_dir: Path | None = None,
-) -> Path | dict[str, Any]:
-    if command not in {"show", "edit", "reset"}:
-        raise SubtitleJobError("unsupported transcript command")
-    time_range = _show_time_range(command, segment_id, context, start, end)
-    if edits is not None:
-        if command != "edit" or segment_id is not None or text is not None:
-            raise SubtitleJobError("batch edits cannot be combined with id or text")
-        edits = _validate_edits(edits)
-    elif (
-        time_range is None
-        and segment_id != "all"
-        and (type(segment_id) is not int or segment_id < 0)
-    ):
-        raise SubtitleJobError("id must be a non-negative integer or all")
-    if context is not None and (type(context) is not int or context < 0):
-        raise SubtitleJobError("context must be a non-negative integer")
-    if context is not None and (command != "show" or segment_id == "all"):
-        raise SubtitleJobError("context requires show with an integer id")
-    if (
-        command == "edit"
-        and edits is None
-        and (segment_id == "all" or not isinstance(text, str) or not text.strip())
-    ):
-        raise SubtitleJobError("edit requires an integer id and non-blank text")
+def _require_bound_job(
+    job_path: Path, results_dir: Path | None
+) -> tuple[Path, dict[str, Any], JobTranscripts]:
     if not job_path.is_absolute():
         raise SubtitleJobError("subtitle job path must be absolute")
-    job_path = job_path.resolve()
-    job = load_job(job_path)
-    if command == "reset" and segment_id == "all":
-        baseline_bytes, baseline = _load_bound_baseline(job_path, job, results_dir)
-        normalized_path = Path(job["artifacts"]["normalized_transcript"])
+    resolved = job_path.resolve()
+    job = load_job(resolved)
+    transcripts = validate_job(resolved, job, results_dir=results_dir, allow_stale_derived=True)
+    if transcripts is None:
+        raise SubtitleJobError("subtitle job has no bound transcription")
+    return resolved, job, transcripts
+
+
+def show_segments(
+    job_path: Path,
+    segment_id: int | Literal["all"] | None = None,
+    *,
+    context: int | None = None,
+    start: Decimal | float | None = None,
+    end: Decimal | float | None = None,
+    results_dir: Path | None = None,
+) -> dict[str, Any]:
+    time_range = _validate_show_query(segment_id, context, start, end)
+    _, _, transcripts = _require_bound_job(job_path, results_dir)
+    segments = transcripts.normalized["segments"]
+    if isinstance(segment_id, int) and segment_id >= len(segments):
+        raise SubtitleJobError("segment id does not exist")
+    if time_range is not None:
+        first, last = time_range
+        selected = [
+            segment for segment in segments if segment["start"] < last and segment["end"] > first
+        ]
+    elif isinstance(segment_id, int):
+        count = context or 0
+        selected = segments[max(0, segment_id - count) : segment_id + count + 1]
+    else:
+        selected = segments
+    get_logger(__name__).info("show: %s segments", len(selected))
+    return {"target_id": None if segment_id == "all" else segment_id, "segments": selected}
+
+
+def edit_segments(
+    job_path: Path,
+    edits: list[dict[str, Any]],
+    *,
+    results_dir: Path | None = None,
+) -> Path:
+    validated_edits = _validate_edits(edits)
+    resolved, job, transcripts = _require_bound_job(job_path, results_dir)
+    segments = transcripts.normalized["segments"]
+    if any(edit["id"] >= len(segments) for edit in validated_edits):
+        raise SubtitleJobError("segment id does not exist")
+    changed = False
+    for edit in validated_edits:
+        if segments[edit["id"]]["text"] != edit["text"]:
+            changed = True
+            segments[edit["id"]]["text"] = edit["text"]
+    get_logger(__name__).info("edit: %s segments", len(validated_edits))
+    if not changed:
+        return Path(job["artifacts"]["normalized_transcript"])
+    changed_ids = [
+        before["id"]
+        for before, after in zip(transcripts.baseline["segments"], segments, strict=True)
+        if before["text"] != after["text"]
+    ]
+    return publish_transcript(
+        resolved,
+        job,
+        normalized_bytes=encode_json_bytes(transcripts.normalized),
+        changed_segment_ids=changed_ids,
+        results_dir=results_dir,
+    )
+
+
+def reset_segments(
+    job_path: Path,
+    segment_id: int | Literal["all"],
+    *,
+    results_dir: Path | None = None,
+) -> Path:
+    if segment_id != "all" and (type(segment_id) is not int or segment_id < 0):
+        raise SubtitleJobError("id must be a non-negative integer or all")
+    if not job_path.is_absolute():
+        raise SubtitleJobError("subtitle job path must be absolute")
+    resolved = job_path.resolve()
+    job = load_job(resolved)
+    if segment_id == "all":
+        artifacts = validate_job_identity(resolved, job, results_dir=results_dir)
+        if artifacts is None:
+            raise SubtitleJobError("subtitle job has no bound transcription")
+        baseline_bytes, baseline = read_verified_json_bytes(
+            artifacts.baseline_path, artifacts.baseline_digest
+        )
+        compare_normalized_correction(baseline, baseline)
+        validate_segment_timeline(baseline)
+        get_logger(__name__).info("reset: %s segments", len(baseline["segments"]))
         try:
-            current = read_json_object(normalized_path, decimal_numbers=True)
+            current = read_json_object(artifacts.normalized_path, decimal_numbers=True)
             unchanged = not compare_normalized_correction(baseline, current)
             validate_segment_timeline(current)
         except SubtitleJobError:
             unchanged = False
         if unchanged:
-            return normalized_path
+            return artifacts.normalized_path
         return publish_transcript(
-            job_path, job, normalized_bytes=baseline_bytes, results_dir=results_dir
+            resolved,
+            job,
+            normalized_bytes=baseline_bytes,
+            changed_segment_ids=[],
+            results_dir=results_dir,
         )
-    transcripts = validate_job(job_path, job, results_dir=results_dir, allow_stale_derived=True)
+
+    transcripts = validate_job(resolved, job, results_dir=results_dir, allow_stale_derived=True)
     if transcripts is None:
         raise SubtitleJobError("subtitle job has no bound transcription")
-    baseline = transcripts.baseline
-    normalized = transcripts.normalized
-    segments = normalized["segments"]
-    ids = [edit["id"] for edit in edits] if edits is not None else [segment_id]
-    if any(isinstance(item, int) and item >= len(segments) for item in ids):
+    segments = transcripts.normalized["segments"]
+    if segment_id >= len(segments):
         raise SubtitleJobError("segment id does not exist")
-    if command == "show":
-        if time_range is not None:
-            first, last = time_range
-            segments = [
-                segment
-                for segment in segments
-                if segment["start"] < last and segment["end"] > first
-            ]
-        elif isinstance(segment_id, int):
-            count = context or 0
-            segments = segments[max(0, segment_id - count) : segment_id + count + 1]
-        return {"target_id": None if segment_id == "all" else segment_id, "segments": segments}
-    if edits is None:
-        assert isinstance(segment_id, int)
-        edits = [
-            {
-                "id": segment_id,
-                "text": text if command == "edit" else baseline["segments"][segment_id]["text"],
-            }
-        ]
-    changed = False
-    for edit in edits:
-        if segments[edit["id"]]["text"] != edit["text"]:
-            changed = True
-            segments[edit["id"]]["text"] = edit["text"]
-    if not changed:
+    get_logger(__name__).info("reset: 1 segments")
+    baseline_text = transcripts.baseline["segments"][segment_id]["text"]
+    if segments[segment_id]["text"] == baseline_text:
         return Path(job["artifacts"]["normalized_transcript"])
+    segments[segment_id]["text"] = baseline_text
+    changed_ids = [
+        before["id"]
+        for before, after in zip(transcripts.baseline["segments"], segments, strict=True)
+        if before["text"] != after["text"]
+    ]
     return publish_transcript(
-        job_path,
+        resolved,
         job,
-        normalized_bytes=(transcript_json(normalized) + "\n").encode("utf-8"),
+        normalized_bytes=encode_json_bytes(transcripts.normalized),
+        changed_segment_ids=changed_ids,
         results_dir=results_dir,
     )
 
 
-@filesystem_cli
+def _validate_cli_args(arguments: argparse.Namespace) -> None:
+    if arguments.command == "show":
+        _validate_show_query(arguments.id, arguments.context, arguments.start, arguments.end)
+    elif arguments.command == "edit":
+        if arguments.edits_file:
+            if arguments.id is not None or arguments.text is not None:
+                raise SubtitleJobError("--edits-file cannot be combined with --id or --text")
+            try:
+                raw_edits = json.loads(Path(arguments.edits_file).read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                raise SubtitleJobError(f"cannot read edits file: {error}") from error
+            arguments.parsed_edits = _validate_edits(raw_edits)
+        else:
+            arguments.parsed_edits = _validate_edits([{"id": arguments.id, "text": arguments.text}])
+
+
+def _handle(arguments: argparse.Namespace, paths: RuntimePaths) -> int:
+    job_path = Path(arguments.subtitle_job_path)
+    if arguments.command == "show":
+        output = show_segments(
+            job_path,
+            arguments.id,
+            context=arguments.context,
+            start=arguments.start,
+            end=arguments.end,
+            results_dir=paths.results_dir,
+        )
+        print(transcript_json(output))
+        return 0
+    if arguments.command == "edit":
+        output_path = edit_segments(job_path, arguments.parsed_edits, results_dir=paths.results_dir)
+    else:
+        output_path = reset_segments(job_path, arguments.id, results_dir=paths.results_dir)
+    emit(get_logger(__name__), "normalized_transcript: %s", output_path)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(description="查看、编辑或恢复本地转写分段。")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -269,69 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         if command == "edit":
             child.add_argument("--text")
             child.add_argument("--edits-file", help="UTF-8 JSON 数组，每项仅含 id 和 text。")
-    try:
-        arguments = parser.parse_args(argv)
-        if arguments.command == "show" and arguments.id == "all" and arguments.context is not None:
-            raise SubtitleJobError("--id all forbids --context")
-        if arguments.command == "show":
-            time_range = _show_time_range(
-                "show", arguments.id, arguments.context, arguments.start, arguments.end
-            )
-            if arguments.id is None and time_range is None:
-                raise SubtitleJobError("show requires --id or both --start and --end")
-        edits = None
-        if arguments.command == "edit":
-            if arguments.edits_file:
-                if arguments.id is not None or arguments.text is not None:
-                    raise SubtitleJobError("--edits-file cannot be combined with --id or --text")
-                try:
-                    edits = _validate_edits(
-                        json.loads(Path(arguments.edits_file).read_text(encoding="utf-8"))
-                    )
-                except (OSError, UnicodeError, json.JSONDecodeError) as error:
-                    raise SubtitleJobError(f"cannot read edits file: {error}") from error
-            elif type(arguments.id) is not int or not arguments.text or not arguments.text.strip():
-                raise SubtitleJobError("edit requires an integer id and non-blank text")
-    except SubtitleJobError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
-    paths = RuntimePaths.resolve(arguments.data_dir)
-    session = LoggingSession(create_workflow_log_path("transcript", paths)).start()
-    try:
-        try:
-            job_path = Path(arguments.subtitle_job_path)
-            output = operate(
-                arguments.command,
-                job_path,
-                arguments.id,
-                context=getattr(arguments, "context", None),
-                start=getattr(arguments, "start", None),
-                end=getattr(arguments, "end", None),
-                text=getattr(arguments, "text", None),
-                edits=edits,
-                results_dir=paths.results_dir,
-            )
-            if isinstance(output, dict):
-                detail(get_logger(__name__), "show: %s segments", len(output["segments"]))
-                print(transcript_json(output))
-            else:
-                detail(
-                    get_logger(__name__),
-                    "%s: %s segments",
-                    arguments.command,
-                    len(edits)
-                    if edits is not None
-                    else 1
-                    if arguments.id != "all"
-                    else len(read_json_object(output)["segments"]),
-                )
-                result(get_logger(__name__), "normalized_transcript: %s", output)
-            return 0
-        except (OSError, SubtitleJobError, TypeError, ValueError) as error:
-            session.report_failure(error)
-            return 1
-    finally:
-        session.close()
+    return run_cli("transcript", parser, argv, _handle, validate_args=_validate_cli_args)
 
 
 if __name__ == "__main__":

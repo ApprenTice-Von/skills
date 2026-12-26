@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -76,7 +75,10 @@ def test_bind_imports_local_transcription_bound_snapshot(
 
     normalized_path = bind_transcription.bind_transcription(job_path, manifest_path)
 
-    baseline_path = Path(subtitle_job.read_json_object(job_path)["artifacts"]["before_correction"])
+    expected_normalized = (job_path.parent / subtitle_job.NORMALIZED_FILENAME).resolve()
+    expected_baseline = (job_path.parent / subtitle_job.BEFORE_CORRECTION_FILENAME).resolve()
+    assert normalized_path == expected_normalized
+    assert list(job_path.parent.glob("transcript-*/")) == []
     expected = {
         "source": "audio_transcribe",
         "provider": "faster-whisper",
@@ -89,11 +91,15 @@ def test_bind_imports_local_transcription_bound_snapshot(
         "items": sample_transcription(audio_id).items,
     }
     assert json.loads(normalized_path.read_text(encoding="utf-8")) == expected
-    assert normalized_path.read_bytes() == baseline_path.read_bytes()
+    assert normalized_path.read_bytes() == expected_baseline.read_bytes()
     job = json.loads(job_path.read_text(encoding="utf-8"))
     assert job["status"] == "transcription_bound"
     assert "transcription" not in job
-    assert job["artifacts"]["before_correction_sha256"] == subtitle_job.sha256_file(baseline_path)
+    assert job["artifacts"]["before_correction"] == str(expected_baseline)
+    assert job["artifacts"]["normalized_transcript"] == str(expected_normalized)
+    assert job["artifacts"]["before_correction_sha256"] == subtitle_job.sha256_file(
+        expected_baseline
+    )
 
 
 def test_bind_input_failure_does_not_publish(
@@ -183,62 +189,34 @@ def test_bind_always_reimports_and_invalidates_subtitle(subtitle_task, monkeypat
     new_path = bind_transcription.bind_transcription(job_path, target)
 
     job = subtitle_job.read_json_object(job_path)
+    assert new_path == first_path
     assert job["artifacts"]["subtitle"] is None
     assert job["changed_segment_ids"] == []
     assert subtitle_job.read_json_object(new_path)["segments"] == replacement.segments
     assert new_path.read_bytes() == Path(job["artifacts"]["before_correction"]).read_bytes()
-    assert not first_path.parent.exists()
-    assert list(job_path.parent.glob("transcript-*/")) == [new_path.parent]
+    assert list(job_path.parent.glob("transcript-*/")) == []
 
 
 @pytest.mark.parametrize("bound", [False, True])
-@pytest.mark.parametrize("failure", ["write", "publish"])
-def test_bind_failure_preserves_previous_job_and_retry_succeeds(
-    subtitle_task, monkeypatch, bound, failure
-):
+def test_bind_write_failure_cleans_temp_file_and_retry_succeeds(subtitle_task, monkeypatch, bound):
     job_path, manifest_path, _audio, audio_id = subtitle_task
     monkeypatch.setattr(
         bind_transcription, "load_transcription", lambda _: sample_transcription(audio_id)
     )
     if bound:
-        normalized_path = bind_transcription.bind_transcription(job_path, manifest_path)
-        normalized = subtitle_job.read_json_object(normalized_path)
-        normalized["segments"][0]["text"] = "keep correction"
-        normalized_path.write_bytes(json_bytes(normalized))
+        bind_transcription.bind_transcription(job_path, manifest_path)
     before = job_path.read_bytes()
-    old_directories = set(job_path.parent.glob("transcript-*/"))
-    old_artifacts = subtitle_job.read_json_object(job_path)["artifacts"]
-    old_bytes = (
-        {
-            field: Path(old_artifacts[field]).read_bytes()
-            for field in ("normalized_transcript", "before_correction")
-        }
-        if old_artifacts
-        else {}
-    )
+
+    def fail_replace(_source, _target):
+        raise OSError("fail replace")
+
     with monkeypatch.context() as patch:
-        if failure == "publish":
-
-            def fail_publish(*args, **kwargs):
-                raise OSError("fail publish")
-
-            patch.setattr(subtitle_job, "atomic_write_json", fail_publish)
-        else:
-            original_open = Path.open
-
-            def fail_write(path, *args, **kwargs):
-                if path.name == subtitle_job.NORMALIZED_FILENAME and args == ("wb",):
-                    raise OSError("fail write")
-                return original_open(path, *args, **kwargs)
-
-            patch.setattr(Path, "open", fail_write)
-        with pytest.raises(OSError, match="fail"):
+        patch.setattr(subtitle_job.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="fail replace"):
             bind_transcription.bind_transcription(job_path, manifest_path)
+
     assert job_path.read_bytes() == before
-    assert set(job_path.parent.glob("transcript-*/")) == old_directories
-    for field, content in old_bytes.items():
-        assert Path(old_artifacts[field]).read_bytes() == content
-    subtitle_job.validate_job(job_path, subtitle_job.load_job(job_path), allow_stale_derived=True)
+    assert list(job_path.parent.glob("*.tmp")) == []
     new_path = bind_transcription.bind_transcription(job_path, manifest_path)
     assert new_path.is_file()
     assert subtitle_job.read_json_object(job_path)["status"] == "transcription_bound"
@@ -320,28 +298,3 @@ def test_bind_cli_keeps_exact_result_and_keeps_log(
     logs = list((job_path.parents[2] / ".cache" / "logs").glob("bind-transcription-*.log"))
     assert len(logs) == 1
     assert terminal.out.strip() in logs[0].read_text(encoding="utf-8")
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows sandbox directory permissions")
-def test_bind_and_reset_work_when_private_directory_creation_is_unusable(
-    subtitle_task, monkeypatch
-):
-    from scripts import transcript
-
-    job_path, manifest_path, _audio, audio_id = subtitle_task
-    original_mkdir = os.mkdir
-
-    def deny_private_directory(path, mode=0o777, *, dir_fd=None):
-        if mode == 0o700:
-            raise PermissionError("private directory ACL excludes sandbox identity")
-        return original_mkdir(path, mode, dir_fd=dir_fd)
-
-    monkeypatch.setattr(os, "mkdir", deny_private_directory)
-    monkeypatch.setattr(
-        bind_transcription, "load_transcription", lambda _: sample_transcription(audio_id)
-    )
-    path = bind_transcription.bind_transcription(job_path, manifest_path)
-    path.write_bytes(json_bytes({**subtitle_job.read_json_object(path), "provider": "damaged"}))
-    restored = transcript.operate("reset", job_path, "all")
-    assert restored.is_file()
-    subtitle_job.validate_job(job_path, subtitle_job.load_job(job_path))

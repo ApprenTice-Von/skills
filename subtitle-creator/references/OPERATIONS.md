@@ -44,7 +44,7 @@ uv run --no-sync python -m scripts.transcript reset "<absolute-job-path>" --id 3
 uv run --no-sync python -m scripts.transcript reset "<absolute-job-path>" --id all
 ```
 
-整批 edit 校验成功才一次提交，失败不部分写入。编辑与 reset 复用不可变基准；仅当当前工作副本合法且文本无变化时保留路径和有效字幕。文本改变或全部 reset 修复损坏、缺失的工作副本时，发布新工作副本并使字幕失效。命令返回 `normalized_transcript: <absolute-path>`，不生成字幕。
+整批 edit 校验成功才一次提交，失败不部分写入。编辑与 reset 复用不可变基准；仅当当前工作副本合法且文本无变化时保留有效字幕，不重复写盘。文本改变或全部 reset 修复损坏、缺失的工作副本时，单文件原子替换工作副本并使字幕失效。命令返回 `normalized_transcript: <absolute-path>`，不生成字幕。
 
 `show` 输出单行 JSON：
 

@@ -1,30 +1,30 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import json
+import logging
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.contract_check import check_contract
-from scripts.process_logging import filesystem_cli, publish_check_report
+from scripts.process_logging import (
+    create_log_path,
+    emit,
+    get_logger,
+    open_log,
+    report_failure,
+)
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 
-from .process_logging import (
-    LoggingSession,
-    create_timestamped_log_path,
-    detail,
-    error,
-    get_logger,
-    result,
-    warning,
-)
-
 SKILL_NAME = "subtitle-creator"
+SETUP_COMMAND = r".\scripts\setup\setup_windows.bat"
 
 
 def _item(
@@ -64,12 +64,68 @@ def _run(command: list[str]) -> tuple[int, str, str]:
         return 1, "", str(exc)
 
 
+def _check_contract() -> dict[str, str]:
+    expected = "audio_transcribe_contract: PUBLIC_SCHEMA_VERSION=6, load_result, TranscriptionResult, ResultValidationError"
+    try:
+        contract = importlib.import_module("audio_transcribe_contract")
+        if (
+            type(getattr(contract, "PUBLIC_SCHEMA_VERSION", None)) is not int
+            or contract.PUBLIC_SCHEMA_VERSION != 6
+        ):
+            raise ValueError("Unsupported PUBLIC_SCHEMA_VERSION; consumer requires public schema 6")
+        if not callable(getattr(contract, "load_result", None)):
+            raise TypeError("Missing callable load_result")
+        if not isinstance(getattr(contract, "TranscriptionResult", None), type):
+            raise TypeError("Missing TranscriptionResult type")
+        error_type = getattr(contract, "ResultValidationError", None)
+        if not isinstance(error_type, type) or not issubclass(error_type, Exception):
+            raise TypeError("Missing ResultValidationError exception type")
+    except Exception as exc:  # noqa: BLE001 - 将公共合同导入故障转为失败检查项
+        return _item(
+            "contract:api",
+            "fail",
+            expected,
+            f"{type(exc).__name__}: {exc}",
+            f"{type(exc).__name__}: {exc}",
+            SETUP_COMMAND,
+        )
+    version = str(getattr(contract, "__version__", "importable"))
+    return _item(
+        "contract:api",
+        "pass",
+        expected,
+        version,
+        "Public transcription contract capabilities are available.",
+    )
+
+
+def _publish_report(report: dict[str, Any], path: Path, log_path: Path) -> None:
+    report["logs"] = {"report": str(path), "log": str(log_path)}
+    payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=path.parent,
+            encoding="utf-8",
+            newline="\n",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(payload)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 def run_check(root: Path | None = None) -> dict[str, Any]:
     root = (root or Path(__file__).resolve().parents[1]).resolve()
-    checks: list[dict[str, str]] = []
-    setup_command = r".\scripts\setup\setup_windows.bat"
-
-    checks.append(
+    checks: list[dict[str, str]] = [
         _item(
             "platform",
             "pass" if os.name == "nt" else "fail",
@@ -78,7 +134,7 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
             "Platform check.",
             "Run this checker on Windows.",
         )
-    )
+    ]
     for filename in ("pyproject.toml", "uv.lock"):
         path = root / filename
         checks.append(
@@ -130,7 +186,7 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
             "3.12.x",
             version,
             f"Checker interpreter: {python}",
-            setup_command,
+            SETUP_COMMAND,
         )
     )
 
@@ -144,8 +200,8 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
                 (stdout or stderr)[:300],
                 "uv pip check completed."
                 if code == 0
-                else "Installed packages are missing or inconsistent; project requirements are checked separately.",
-                setup_command,
+                else "Installed packages are missing or inconsistent.",
+                SETUP_COMMAND,
             )
         )
     else:
@@ -156,30 +212,11 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
                 "installed packages are mutually consistent",
                 "not run",
                 "Cannot validate the environment.",
-                setup_command,
+                SETUP_COMMAND,
             )
         )
 
-    code, stdout, stderr = _run(
-        [
-            str(python),
-            "-c",
-            "import audio_transcribe_contract as c; print(getattr(c, '__version__', 'importable'))",
-        ]
-    )
-    checks.append(
-        _item(
-            "import:audio_transcribe_contract",
-            "pass" if code == 0 else "fail",
-            "module imports",
-            (stdout or stderr)[:300],
-            "Public transcription contract imported successfully."
-            if code == 0
-            else "Public transcription contract import failed.",
-            "" if code == 0 else setup_command,
-        )
-    )
-
+    checks.append(_check_contract())
     checks.append(
         _item(
             "audio-transcribe",
@@ -190,7 +227,6 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
             r"Run audio-transcribe\scripts\check_dependencies.bat before transcription.",
         )
     )
-    checks.extend(check_contract(root))
     failed = [item for item in checks if item["status"] == "fail"]
     return {
         "skill": SKILL_NAME,
@@ -205,7 +241,6 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
     }
 
 
-@filesystem_cli
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only dependency check for subtitle-creator.")
     parser.add_argument("--root", type=Path, default=None)
@@ -214,29 +249,45 @@ def main(argv: list[str] | None = None) -> int:
     root = (args.root or Path(__file__).resolve().parents[1]).resolve()
     paths = RuntimePaths.resolve(args.data_dir, root=root)
     paths.configure_uv(os.environ)
-    logs_dir = paths.logs_dir
-    log_path = create_timestamped_log_path(logs_dir, "dependency-check")
+    log_path = create_log_path(paths.logs_dir, "dependency-check")
     json_path = log_path.with_suffix(".json")
     logger = get_logger(__name__)
-    with LoggingSession(log_path):
-        report = run_check(root)
-        publish_check_report(report, json_path, log_path)
+    try:
+        with open_log(log_path) as resolved_log:
+            try:
+                report = run_check(root)
+                _publish_report(report, json_path, resolved_log)
+            except OSError as exc:
+                report_failure(
+                    OSError(
+                        exc.errno,
+                        f"publish check report: {type(exc).__name__}: {exc} (path: {json_path.resolve()})",
+                    ),
+                    resolved_log,
+                )
+                return 1
 
-        result(logger, "Dependency check: %s", report["skill"])
-        result(logger, "Overall: %s", report["overall_status"])
-        passed = sum(check["status"] == "pass" for check in report["checks"])
-        for check in report["checks"]:
-            line = f"[{check['status'].upper()}] {check['id']}: {check['message']}"
-            if check["status"] == "pass":
-                detail(logger, line)
-            elif check["status"] == "warn":
-                warning(logger, line)
-            else:
-                error(logger, line)
-        if passed:
-            result(logger, "[PASS] Dependencies OK (%d checks passed)", passed)
-        result(logger, "JSON report: %s", json_path)
-        result(logger, "Log: %s", log_path)
+            emit(logger, "Dependency check: %s", report["skill"])
+            emit(logger, "Overall: %s", report["overall_status"])
+            passed = sum(check["status"] == "pass" for check in report["checks"])
+            for check in report["checks"]:
+                line = f"[{check['status'].upper()}] {check['id']}: {check['message']}"
+                if check["status"] == "pass":
+                    logger.info("%s", line)
+                elif check["status"] == "warn":
+                    emit(logger, "%s", line, level=logging.WARNING)
+                else:
+                    emit(logger, "%s", line, level=logging.ERROR)
+            if passed:
+                emit(logger, "[PASS] Dependencies OK (%d checks passed)", passed)
+            emit(logger, "JSON report: %s", json_path)
+            emit(logger, "Log: %s", resolved_log)
+    except OSError as exc:
+        print(
+            f"Error: start log (log not created): {type(exc).__name__}: {exc} (path: {log_path.resolve()})",
+            file=sys.stderr,
+        )
+        return 1
 
     critical_ids = {"platform", "pyproject.toml", "uv.lock", "uv"}
     if any(item["id"] in critical_ids and item["status"] == "fail" for item in report["checks"]):
