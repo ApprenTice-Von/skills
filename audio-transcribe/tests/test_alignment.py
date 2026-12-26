@@ -88,7 +88,7 @@ def test_alignment_items_validate_strictly_without_reproducing_tokenizer(
         [AlignmentItem("Hello", 0.0, 1.0), AlignmentItem("world", 0.5, 2.0)],
         [AlignmentItem("Hello", float("nan"), 1.0), AlignmentItem("world", 1.0, 2.0)],
         [AlignmentItem("Hello", 0.0, 1.0), AlignmentItem("world", 1.0, 3.1)],
-        [AlignmentItem("Hello", 0.0, 1.0, 1.01), AlignmentItem("world", 1.0, 2.0)],
+        [AlignmentItem("Hello", 0.0, 1.0, 0.9), AlignmentItem("world", 1.0, 2.0)],
     ],
 )
 def test_validate_alignment_rejects_text_coverage_order_and_time(
@@ -269,9 +269,9 @@ def test_acceptance_merges_repeated_english_text_with_spaces() -> None:
     candidate = AlignedTranscript(
         "echo, echo echo",
         (
-            AlignmentItem("echo", 0.0, 0.4996, 0.9),
-            AlignmentItem("echo", 0.5004, 0.5004, 0.8),
-            AlignmentItem("echo", 0.5004, 1.0, 0.7),
+            AlignmentItem("echo", 0.0, 0.4996),
+            AlignmentItem("echo", 0.5004, 0.5004),
+            AlignmentItem("echo", 0.5004, 1.0),
         ),
     )
 
@@ -285,8 +285,8 @@ def test_acceptance_merges_repeated_english_text_with_spaces() -> None:
     assert accepted == AlignedTranscript(
         "echo, echo echo",
         (
-            AlignmentItem("echo", 0.0, 0.4996, 0.9),
-            AlignmentItem("echo echo", 0.5004, 1.0, 0.7),
+            AlignmentItem("echo", 0.0, 0.4996),
+            AlignmentItem("echo echo", 0.5004, 1.0),
         ),
     )
     assert report.merged_zero_duration_items == 1
@@ -328,10 +328,10 @@ def test_acceptance_aggregates_many_zero_duration_items_without_text_in_report()
             "嗯" * 32 + "保留",
             (
                 *(
-                    AlignmentItem("嗯", timestamp, timestamp, 0.5)
+                    AlignmentItem("嗯", timestamp, timestamp)
                     for timestamp in zero_times
                 ),
-                AlignmentItem("保留", 155.900, 156.0, 0.9),
+                AlignmentItem("保留", 155.900, 156.0),
             ),
         ),
         duration=200.0,
@@ -357,6 +357,7 @@ def test_acceptance_aggregates_many_zero_duration_items_without_text_in_report()
         AlignmentItem("word", float("inf"), float("inf")),
         AlignmentItem("word", float("nan"), 0.5),
         AlignmentItem("word", 0.0, 0.5, True),
+        AlignmentItem("word", 0.0, 0.5, 0.5),
         AlignmentItem("word", 0.0, 0.5, 1.01),
         AlignmentItem("word", 0.0, 0.5, -0.01),
         AlignmentItem("word", 0.0, 0.5, float("nan")),
@@ -376,13 +377,13 @@ def test_acceptance_rejects_nonrecoverable_timestamp_damage(
 
 
 @pytest.mark.parametrize("length", [1, 2, 3, 4])
-def test_fast_chinese_syllables_keep_text_and_minimum_probability(length: int) -> None:
+def test_fast_chinese_syllables_keep_text(length: int) -> None:
     text = "我" + "的" * length + "书"
     candidate = AlignedTranscript(
         text,
         (
-            AlignmentItem("我", 0.0, 0.08, 0.9),
-            *(AlignmentItem("的", 0.08, 0.08, 0.5) for _ in range(length)),
+            AlignmentItem("我", 0.0, 0.08),
+            *(AlignmentItem("的", 0.08, 0.08) for _ in range(length)),
             AlignmentItem("书", 0.08, 0.16),
         ),
     )
@@ -391,7 +392,7 @@ def test_fast_chinese_syllables_keep_text_and_minimum_probability(length: int) -
     )
     assert accepted == AlignedTranscript(
         text,
-        (AlignmentItem(text[:-1], 0.0, 0.08, 0.5), candidate.items[-1]),
+        (AlignmentItem(text[:-1], 0.0, 0.08), candidate.items[-1]),
     )
     assert report == CleanupReport(
         merged_zero_duration_items=length, first_start=0.08, last_end=0.08

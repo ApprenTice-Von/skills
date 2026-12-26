@@ -2,14 +2,24 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from scripts.asr.cohere import MODELS
-from scripts.model_artifacts import (
-    model_has_required_files,
-)
 
 IDENTITY_MARKER = ".model_identity.json"
+
+
+def _nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def model_has_required_files(model_dir: Path, filenames: Sequence[str]) -> bool:
+    return model_dir.is_dir() and all(
+        _nonempty_file(model_dir / filename) for filename in filenames
+    )
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

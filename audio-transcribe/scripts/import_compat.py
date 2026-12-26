@@ -14,12 +14,9 @@ def describe_import_error(module: str, exc: Exception) -> str:
             + (f"; missing_module={missing}" if missing else "")
         )
         current = current.__cause__
-    if "k2" in missing_names:
-        category = "optional-module/compatibility"
-    elif missing_names:
-        category = "required-dependency-missing"
-    else:
-        category = "import-compatibility"
+    category = (
+        "required-dependency-missing" if missing_names else "import-compatibility"
+    )
     packages = {"huggingface_hub": "huggingface-hub"}
     package = packages.get(module.split(".")[0], module.split(".")[0])
     return (

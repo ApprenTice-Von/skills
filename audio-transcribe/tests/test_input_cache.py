@@ -3,13 +3,13 @@ import wave
 import pytest
 from audio_transcribe_contract import load_result
 
-from scripts import artifacts, transcribe
+from scripts import pipeline, transcribe
 from scripts.asr.alignment import AlignedTranscript, AlignmentItem
 from scripts.language_detection import detect_language
 
 
 @pytest.mark.usefixtures("installed_models")
-def test_language_is_detected_once_and_reused(tmp_path, monkeypatch):
+def test_language_is_detected_once_and_cache_hit_skips_decode(tmp_path, monkeypatch):
     calls = []
 
     def engine(data, request, execution):
@@ -22,21 +22,30 @@ def test_language_is_detected_once_and_reused(tmp_path, monkeypatch):
     with wave.open(str(path), "wb") as f:
         f.setparams((1, 2, 16000, 0, "NONE", ""))
         f.writeframes(bytes(32000))
-    for step in ("first", "hit", "recover"):
-        result = transcribe.run_transcribe(
+
+    first = transcribe.run_transcribe(
+        path,
+        provider="cohere-nano",
+        engine=engine,
+        results_dir=tmp_path / "results",
+    )
+    bundle = load_result(first.manifest_path)
+    assert bundle.transcript["language"] == "zh"
+    assert bundle.transcript["segments"][0]["text"] == "臺灣"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            pipeline, "detect_language", lambda _: pytest.fail("redetected on hit")
+        )
+        hit = transcribe.run_transcribe(
             path,
             provider="cohere-nano",
+            decoder=lambda _: pytest.fail("redecoded on hit"),
             engine=engine,
             results_dir=tmp_path / "results",
         )
-        bundle = load_result(result.manifest_path)
-        assert bundle.transcript["language"] == "zh"
-        assert bundle.transcript["segments"][0]["text"] == "臺灣"
-        monkeypatch.setattr(
-            artifacts, "detect_language", lambda _: pytest.fail("redetected")
-        )
-        if step == "hit":
-            bundle.transcript_path.unlink()
+    assert hit.status == "cached"
+    assert hit.manifest_path == first.manifest_path
     assert calls == ["lingua"]
 
 

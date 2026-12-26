@@ -1,15 +1,43 @@
-import importlib.util
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from scripts import check_dependencies
-from scripts.dependency_policy import (
-    BASE_IMPORTS,
-    COHERE_IMPORTS,
-    TORCH_IMPORTS,
-)
+from scripts.dependency_policy import BASE_IMPORTS, COHERE_IMPORTS, TORCH_IMPORTS
+
+
+def _probe_payload(
+    *,
+    failed_modules: dict[str, str] | None = None,
+    pytorch: dict[str, Any] | None = None,
+    transformers_pinned: bool = True,
+) -> dict[str, Any]:
+    failed = failed_modules or {}
+    return {
+        "modules": {
+            name: (
+                {"ok": False, "actual": failed[name], "error": failed[name]}
+                if name in failed
+                else {"ok": True, "actual": "importable", "error": ""}
+            )
+            for name in check_dependencies.ALL_PROBE_MODULES
+        },
+        "pytorch": pytorch
+        if pytorch is not None
+        else {
+            "ok": True,
+            "info": {
+                "version": "2.7.1+cu126",
+                "cuda_build": "12.6",
+                "cuda_available": True,
+                "bf16_supported": True,
+            },
+            "error": "",
+        },
+        "transformers_pinned": transformers_pinned,
+    }
 
 
 def test_model_check_requires_revision_marker_and_required_files(
@@ -28,47 +56,34 @@ def test_model_check_requires_revision_marker_and_required_files(
     assert result["status"] == "pass"
 
 
-def test_cohere_import_check_runs_in_a_clean_process() -> None:
-    if importlib.util.find_spec("transformers") is None:
-        pytest.skip("cohere optional dependencies are not installed")
-    imported, actual, error = check_dependencies.check_module_import("transformers")
-    assert imported is True
-    assert actual
-    assert error == ""
-
-
-def test_pytorch_build_check_runs_in_a_clean_process(monkeypatch) -> None:
+def test_environment_probe_runs_in_one_clean_process(monkeypatch) -> None:
     calls: list[list[str]] = []
+    payload = _probe_payload(
+        pytorch={
+            "ok": True,
+            "info": {
+                "version": "2.7.1+cpu",
+                "cuda_build": None,
+                "cuda_available": False,
+                "bf16_supported": False,
+            },
+            "error": "",
+        }
+    )
 
     def run(command):
         calls.append(command)
-        return (
-            0,
-            json.dumps(
-                {
-                    "version": "2.7.1+cpu",
-                    "cuda_build": None,
-                    "cuda_available": False,
-                    "bf16_supported": False,
-                }
-            ),
-            "",
-        )
+        return 0, json.dumps(payload), ""
 
     monkeypatch.setattr(check_dependencies, "run_command", run)
+    result = check_dependencies.probe_environment()
 
-    ok, probe, error = check_dependencies.check_pytorch_build()
-
-    assert ok is True
-    assert probe == {
-        "version": "2.7.1+cpu",
-        "cuda_build": None,
-        "cuda_available": False,
-        "bf16_supported": False,
-    }
-    assert error == ""
+    assert len(calls) == 1
     assert calls[0][0] == check_dependencies.sys.executable
     assert calls[0][1] == "-c"
+    assert result["pytorch"]["ok"] is True
+    assert result["pytorch"]["info"]["cuda_build"] is None
+    assert result["transformers_pinned"] is True
 
 
 def test_report_has_provider_statuses_and_stable_shape(
@@ -77,17 +92,13 @@ def test_report_has_provider_statuses_and_stable_shape(
     (tmp_path / "pyproject.toml").touch()
     (tmp_path / "uv.lock").touch()
     monkeypatch.setattr(check_dependencies.shutil, "which", lambda _name: "uv")
+    probe_calls: list[list[str]] = []
 
     def run_probe(command):
         if command[0] == "uv":
             return 0, "uv ready", ""
-        if command[-1] == check_dependencies.PYTORCH_PROBE:
-            return (
-                0,
-                '{"version":"2.7.1+cu126","cuda_build":"12.6","cuda_available":true,"bf16_supported":true}',
-                "",
-            )
-        return 0, '{"result":"importable"}', ""
+        probe_calls.append(command)
+        return 0, json.dumps(_probe_payload()), ""
 
     monkeypatch.setattr(check_dependencies, "run_command", run_probe)
     monkeypatch.setattr(
@@ -99,6 +110,7 @@ def test_report_has_provider_statuses_and_stable_shape(
     )
 
     report = check_dependencies.run_check(tmp_path)
+    assert len(probe_calls) == 1
     assert report["providers"] == {
         "cohere-nano": {"status": "ready"},
         "cohere": {"status": "ready"},
@@ -169,14 +181,7 @@ def test_missing_core_import_blocks_all_providers() -> None:
 
 
 @pytest.mark.parametrize(
-    (
-        "probe_ok",
-        "probe",
-        "build_status",
-        "cuda_status",
-        "runtime",
-        "expected_fix",
-    ),
+    ("probe_ok", "probe", "build_status", "cuda_status", "runtime", "expected_fix"),
     [
         (
             True,
@@ -217,23 +222,11 @@ def test_missing_core_import_blocks_all_providers() -> None:
             True,
             check_dependencies.CUDA_SYNC_COMMAND,
         ),
-        (
-            False,
-            {},
-            "fail",
-            "warn",
-            False,
-            None,
-        ),
+        (False, {}, "fail", "warn", False, None),
     ],
 )
 def test_pytorch_checker_maps_build_and_runtime(
-    probe_ok,
-    probe,
-    build_status,
-    cuda_status,
-    runtime,
-    expected_fix,
+    probe_ok, probe, build_status, cuda_status, runtime, expected_fix
 ) -> None:
     checks, actual_runtime = check_dependencies.pytorch_checks(
         probe_ok, probe, "torch import failed"
@@ -255,70 +248,39 @@ def test_pytorch_checker_maps_build_and_runtime(
 
 
 @pytest.mark.parametrize(
-    ("probe_ok", "probe", "expected_fix"),
+    ("pytorch_probe", "expected_fix"),
     [
         (
-            True,
             {
-                "version": "2.7.1+cpu",
-                "cuda_build": None,
-                "cuda_available": False,
-                "bf16_supported": False,
-            },
-            check_dependencies.CPU_SYNC_COMMAND,
-        ),
-        (
-            True,
-            {
-                "version": "2.7.1+cu126",
-                "cuda_build": "12.6",
-                "cuda_available": True,
-                "bf16_supported": True,
-            },
-            check_dependencies.CUDA_SYNC_COMMAND,
-        ),
-    ],
-)
-def test_dependency_sync_fix_follows_detected_build(
-    probe_ok, probe, expected_fix
-) -> None:
-    assert check_dependencies.dependency_sync_fix(probe_ok, probe) == expected_fix
-
-
-@pytest.mark.parametrize(
-    ("probe_result", "expected_fix"),
-    [
-        (
-            (
-                True,
-                {
+                "ok": True,
+                "info": {
                     "version": "2.7.1+cpu",
                     "cuda_build": None,
                     "cuda_available": False,
                     "bf16_supported": False,
                 },
-                "",
-            ),
+                "error": "",
+            },
             check_dependencies.CPU_SYNC_COMMAND,
         ),
         (
-            (
-                True,
-                {
+            {
+                "ok": True,
+                "info": {
                     "version": "2.7.1+cu126",
                     "cuda_build": "12.6",
                     "cuda_available": True,
                     "bf16_supported": True,
                 },
-                "",
-            ),
+                "error": "",
+            },
             check_dependencies.CUDA_SYNC_COMMAND,
         ),
-        ((False, {}, "torch import failed"), None),
+        ({"ok": False, "info": {}, "error": "torch import failed"}, None),
     ],
 )
 def test_shared_dependency_fixes_follow_pytorch_build(
-    monkeypatch, tmp_path: Path, probe_result, expected_fix
+    monkeypatch, tmp_path: Path, pytorch_probe, expected_fix
 ) -> None:
     (tmp_path / "pyproject.toml").touch()
     (tmp_path / "uv.lock").touch()
@@ -334,13 +296,11 @@ def test_shared_dependency_fixes_follow_pytorch_build(
     )
     monkeypatch.setattr(
         check_dependencies,
-        "check_module_import",
-        lambda _module: (False, "import failed", "import failed"),
-    )
-    monkeypatch.setattr(
-        check_dependencies,
-        "check_pytorch_build",
-        lambda: probe_result,
+        "probe_environment",
+        lambda: _probe_payload(
+            failed_modules={m: "import failed" for m in BASE_IMPORTS + TORCH_IMPORTS},
+            pytorch=pytorch_probe,
+        ),
     )
     monkeypatch.setattr(
         check_dependencies,
@@ -368,37 +328,29 @@ def test_shared_dependency_fixes_follow_pytorch_build(
         assert actual_fix == expected_fix
 
 
-def test_provider_readiness_allows_nano_in_cuda_environment() -> None:
+def test_provider_readiness_allows_nano_in_cuda_and_requires_torch() -> None:
     imports = {module: True for module in BASE_IMPORTS + TORCH_IMPORTS}
-
-    providers = check_dependencies.provider_readiness(
+    assert check_dependencies.provider_readiness(
         imports,
         nano_model_ready=True,
         cohere_imports=True,
         cuda_ready=True,
         cohere_model_ready=True,
-    )
-
-    assert providers == {
+    ) == {
         "cohere-nano": {"status": "ready"},
         "cohere": {"status": "ready"},
     }
-
-
-def test_provider_readiness_requires_torch_for_nano() -> None:
-    imports = {module: True for module in BASE_IMPORTS + TORCH_IMPORTS}
     imports["torch"] = False
-
-    providers = check_dependencies.provider_readiness(
+    assert check_dependencies.provider_readiness(
         imports,
         nano_model_ready=True,
         cohere_imports=True,
         cuda_ready=False,
         cohere_model_ready=True,
-    )
-
-    assert providers["cohere-nano"]["status"] == "not_ready"
-    assert providers["cohere"]["status"] == "not_ready"
+    ) == {
+        "cohere-nano": {"status": "not_ready"},
+        "cohere": {"status": "not_ready"},
+    }
 
 
 def test_main_compresses_pass_lines_in_terminal_but_keeps_them_in_log(

@@ -4,7 +4,7 @@
 
 ## 运行目录与写入失败
 
-`scripts/runtime_paths.py` 是本 Skill 的运行数据路径来源。CLI 的 `--data-dir` 优先于 `AUDIO_TRANSCRIBE_DATA_DIR`，未配置时使用 Skill 根目录。布局保留 `<data-dir>/.cache/logs/`、`<data-dir>/.cache/uv/` 和 `<data-dir>/results/`；转写 workspace 跟随结果目录，字幕和总结的任务内 artifact 跟随各自 job。所有 CLI 日志始终留在 `.cache/logs/`，不搬迁到结果目录。
+`scripts/runtime_paths.py` 是本 Skill 的运行数据路径来源。CLI 的 `--data-dir` 优先于 `AUDIO_TRANSCRIBE_DATA_DIR`，未配置时使用 Skill 根目录。布局保留 `<data-dir>/.cache/logs/`、`<data-dir>/.cache/uv/` 和 `<data-dir>/results/`。所有 CLI 日志始终留在 `.cache/logs/`，不搬迁到结果目录。
 
 所有命令启动时解析绝对路径，再传给业务入口。源码、模板、`.venv`、已安装模型、第三方库及系统临时目录不因数据目录设置而迁移。显式 `UV_CACHE_DIR` 优先；直接使用 `uv run` 时应在启动 uv 前设置它。历史任务在原目录继续可用；切换根目录不自动查找或迁移其他目录的任务，字幕 job 已保存的绝对 artifact 路径语义不变。
 
@@ -30,18 +30,18 @@
 ## Setup 与依赖
 
 - 使用 Python 3.12 和 `uv`，先运行只读检查器。已有环境配置授权时，对适用依赖失败执行一次对应 setup 并复查；模型缺失或安装校验失败时只安装所需模型并复查，不重复同步环境。复查仍失败则报告并停止自动修复。不得据此删除或替换现有 `.venv`。
-- 合同包 0.6.0 从 GitHub tag `audio-transcribe-contract-v0.6.0` 的 `audio-transcribe/packages/audio-transcribe-contract` 子目录安装，锁文件固定解析到的提交。安装、依赖检查和转写入口均核对已安装版本与项目固定版本、公共 schema 及生产所需 API。版本或接口不符时同步当前环境。拉取失败时检查 Git、GitHub 网络访问和 setup 日志，不改回本地路径或复制合同实现。
-- 从此 Skill 目录运行 `.\scripts\setup\setup_windows.bat --environment cpu|cuda`。默认 `cpu` 同步 CPU extra（CPU PyTorch wheel）并验证 `torch.version.cuda is None`；`cuda` 同步同名互斥 extra（CUDA 12.6 wheel），复用模型安装器的连续导入与 CUDA 检查，不下载模型。Python bootstrap 接受相同 `--environment`。`cpu` 与 `cuda` extra 互斥，切换或开发同步时只指定目标 extra，禁止同时启用或使用 `--all-extras`。
-- 必需依赖缺失、已安装包不一致或所请求的完整版使用 CPU build，适用对应环境同步；可选模块误触发或其他导入兼容异常保留原始原因，不盲目重装。CUDA build 已正确但 GPU runtime 不可用时诊断 GPU/driver，不进入依赖重装。项目文件缺失、Python 版本错误、子进程启动失败、权限或日志/报告写入失败分别诊断，不作为缺包处理。
+- 合同包 0.6.0 从 GitHub tag `audio-transcribe-contract-v0.6.0` 的 `audio-transcribe/packages/audio-transcribe-contract` 子目录安装，锁文件固定解析到的提交。安装与依赖检查核对已安装版本与项目固定版本、公共 schema 及生产所需 API。版本或接口不符时同步当前环境。拉取失败时检查 Git、GitHub 网络访问和 setup 日志，不改回本地路径或复制合同实现。
+- 从此 Skill 目录运行 `.\scripts\setup\setup_windows.bat --environment cpu|cuda`。默认 `cpu` 同步 CPU extra（CPU PyTorch wheel）并验证 `torch.version.cuda is None`；`cuda` 同步同名互斥 extra（CUDA 12.6 wheel），验证 Cohere 导入与 CUDA/BF16 环境，不下载模型。Python bootstrap 接受相同 `--environment`。`cpu` 与 `cuda` extra 互斥，切换或开发同步时只指定目标 extra，禁止同时启用或使用 `--all-extras`。
+- 必需依赖缺失、已安装包不一致或所请求的完整版使用 CPU build，适用对应环境同步；导入兼容异常保留原始原因，不盲目重装。CUDA build 已正确但 GPU runtime 不可用时诊断 GPU/driver，不进入依赖重装。项目文件缺失、Python 版本错误、子进程启动失败、权限或日志/报告写入失败分别诊断，不作为缺包处理。
 - 依赖安装完成后，使用 `uv run --no-sync python` 运行转写命令和 setup 子命令。
 - 依赖同步失败时，检查 setup 日志、`pyproject.toml` 和 `uv.lock`，停止本轮自动修复，不重复 setup。
 - 生产解码使用 PyAV。只有 [benchmark 数据准备](../benchmark/README.md) 需要打包的 ffmpeg。
 
 ### 连续导入兼容
 
-各模块独立检查通过但 `cohere:imports` 失败时，两个模型均未就绪；依据组合检查的原始异常和日志诊断，不忽略该失败。
+依赖检查器在单次子进程中按基础依赖、PyTorch、Cohere 依赖顺序逐模块探测，并同时收集 PyTorch/CUDA/BF16 与 transformers 固定提交状态。`cohere:imports` 失败时两个模型均未就绪；依据原始异常和日志诊断，不忽略该失败。
 
-必需依赖缺失、可选模块误触发或兼容异常分别诊断；不能把任意 ImportError 或子进程启动失败归为缺包，也不得把安装可选 `k2` 当作通用修复。CUDA build 与 GPU runtime 由独立 PyTorch 检查项区分，驱动或 GPU 问题不会由安装可选模块解决。
+必需依赖缺失与导入兼容异常分别诊断；不能把任意 ImportError 或子进程启动失败归为缺包。CUDA build 与 GPU runtime 由独立 PyTorch 检查项区分，驱动或 GPU 问题不通过重装依赖解决。
 
 ## 模型安装
 
@@ -100,24 +100,17 @@ marker 缺失、损坏、不匹配或模型文件不完整时，按环境策略�
 
 ## 公共 Artifact 验证
 
-读取已有转写时，把 `manifest.json` 路径传给 `audio_transcribe_contract.load_result()`。校验通过即可使用返回的正文，无需原音频、本地模型、日志或 workspace。校验失败时停止使用该结果。需要恢复时，用原音频重新运行转写命令，保留公共 JSON 原样。校验范围见[公共 contract 与发布](ARCHITECTURE.md#公共-contract-与发布)。
+读取已有转写时，把 `manifest.json` 路径传给 `audio_transcribe_contract.load_result()`。校验通过即可使用返回的正文，无需原音频、本地模型或日志。校验失败时停止使用该结果。需要重建时，用原音频重新运行转写命令，保留公共 JSON 原样。校验范围见[公共 contract 与发布](ARCHITECTURE.md#公共-contract-与发布)。
 
-`load_manifest()` 只供生产端检查恢复所需的元数据，正文缺失或损坏时也可能成功。旧公共 schema 和旧入口/API 不迁移，需要当前格式时重新运行转写命令。
+`load_manifest()` 只供生产端检查元数据，正文缺失或损坏时也可能成功。旧公共 schema 和旧入口/API 不迁移，需要当前格式时重新运行转写命令。
 
 ## Cache 恢复
 
-恢复只由生产命令执行，consumer loader 不修复文件。输入音频仍需存在；命令计算 `audio_id` 和当前 resolved request 的 `config_digest`，定位本地结果目录及其固定 `workspace/result.json`。manifest 不记录或控制私有路径。Provider、语种检测策略或其他配置变化会定位到不同结果，不能仅凭相同音频复用另一配置。
+缓存复用与重建只由生产命令执行，consumer loader 不修复文件。输入音频仍需存在；命令计算 `audio_id` 和当前 resolved request 的 `config_digest`，定位本地结果目录。Provider、语种检测策略或其他配置变化会定位到不同结果，不能仅凭相同音频复用另一配置。
 
-有效且匹配当前请求的 bundle 直接命中 cache，无需日志或 workspace。有效 manifest 若与当前音频或 resolved request 不匹配，停止执行并保留文件。
+缓存查找时直接比对原音频 SHA-256、字节大小、采样率与当前 resolved request，并通过 `load_result()` 校验正文摘要。有效且匹配当前请求的 bundle 直接命中 cache，信任 `manifest.json` 中的 `sample_count`/`duration` 并跳过音频解码，无需日志。有效 manifest 若与当前音频或 resolved request 不匹配，停止执行并保留文件。
 
-manifest 或正文缺失、损坏时，优先严格读取 workspace snapshot；snapshot 不可用时重新转写。
-
-- manifest 元数据有效且身份匹配：重建 SHA-256 相同时精确恢复，保留原 manifest 字节；不同时允许重新发布，仅更新 `artifact_sha256.transcript`，保留原 artifact 相对路径和其他元数据。SHA-256 覆盖整个正文文件，包括元数据、segments、items 和 JSON 字节格式。
-- manifest 缺失或无效：允许使用当前音频、resolved request 和合法 snapshot 重新发布；不承诺复现历史结果字节。
-
-发布前在临时 staging 目录验证完整两文件 candidate；loader 仍严格检查候选正文与候选 manifest 的 digest 一致。重建失败或 candidate 无效时保留已有公共文件。正式正文替换后才安装 manifest；安装失败时尝试恢复原正文。强制终止或磁盘持续故障可能阻断回滚，下次运行必须重新验证，不以部分文件判断成功。临时 staging 目录不属于公共入口。
-
-result lock 覆盖检查、重建与发布。如果某个进程阻塞在 lock 上，删除锁文件前先检查运行中的转写进程。详细协议见 [架构](ARCHITECTURE.md#公共-contract-与发布)。
+manifest 或正文缺失、损坏时，重新解码并转写，随后先原子写入 `transcript.json`，再原子写入 `manifest.json`。不保留私有 workspace 快照或进程文件锁；写入中断后重新运行原命令即可重建。详细协议见[架构](ARCHITECTURE.md#公共-contract-与发布)。
 
 ## 目录汇总与退出码
 
@@ -129,7 +122,6 @@ result lock 覆盖检查、重建与发布。如果某个进程阻塞在 lock �
 | --- | --- | --- |
 | `published` | 本次推理并发布 | `manifest` 绝对路径 |
 | `cached` | 已验证的完整结果 | `manifest` 绝对路径 |
-| `restored` | 由快照恢复发布 | `manifest` 绝对路径 |
 | `no_speech` | 无可识别语音 | `reason` |
 | `failed` | 此文件处理失败 | `reason` |
 | `unprocessed` | 整批停止后未执行 | `reason` |
@@ -143,8 +135,8 @@ result lock 覆盖检查、重建与发布。如果某个进程阻塞在 lock �
 ## 日志
 
 - 单文件 CLI 成功时输出耗时和 `manifest.json` 绝对路径。
-- 不得根据部分文件、workspace 文件或结果目录名声称成功。
+- 不得根据部分文件或结果目录名声称成功。
 - 单文件无可识别语音时，CLI 向 stderr 输出 `Transcription skipped (no speech): ...` 并以 `3` 退出。参数解析失败返回 `2`，发生在日志创建前。单文件转写失败时输出 `Transcription failed: ...` 并以 `1` 退出。失败或无语音时，若已建立日志，在 stderr 附上 `Full log` 路径。
 - 报告失败时，应包含精确命令、简洁错误、可用的结果或日志路径，以及是否存在完整 manifest。
 - 报告中不得包含 transcript 文本、其他 workflow 的 Cookie 内容、原始模型对象或不必要的敏感本地路径。
-- CLI 通过参数解析后在数据目录的 `.cache/logs/` 建立日志，包括解码和请求解析失败；`--results-dir` 不移动它。Python API 未指定日志路径时保留结果目录内的 `transcribe.log`：cache hit 不改写首次日志，已有 manifest 的恢复尝试追加，日志缺失时可重新创建。日志不属于公共结果合同。
+- CLI 通过参数解析后在数据目录的 `.cache/logs/` 建立日志，包括解码和请求解析失败；`--results-dir` 不移动它。Python API 未指定日志路径时保留结果目录内的 `transcribe.log`：cache hit 不改写首次日志，已有 manifest 的重建尝试追加，日志缺失时可重新创建。日志不属于公共结果合同。

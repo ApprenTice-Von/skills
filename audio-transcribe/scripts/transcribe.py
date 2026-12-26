@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Callable, Iterator
 
 from scripts.asr.cohere import add_execution_arguments
 from scripts.asr.errors import NoSpeechDetectedError as NoSpeechDetectedError
@@ -13,14 +16,31 @@ from scripts.batch import BatchReport, run_folder
 from scripts.pipeline import SUPPORTED_PROVIDERS, run_transcribe
 from scripts.pipeline import TranscribeOutcome as TranscribeOutcome
 from scripts.process_logging import (
-    LoggingSession,
+    configure_file_logging,
     create_timestamped_log_path,
     filesystem_cli,
-    filtered_log_messages,
 )
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 
 EXIT_CODE_NO_SPEECH = 3
+_FILTERED_MESSAGE_PREFIXES = {
+    "transformers.generation.utils": "Setting `pad_token_id` to `eos_token_id`",
+}
+
+
+@contextmanager
+def filtered_log_messages() -> Iterator[None]:
+    installed: list[tuple[logging.Logger, Callable[[logging.LogRecord], bool]]] = []
+    for name, prefix in _FILTERED_MESSAGE_PREFIXES.items():
+        target = logging.getLogger(name)
+        predicate = lambda record, p=prefix: not record.getMessage().startswith(p)  # noqa: E731
+        target.addFilter(predicate)
+        installed.append((target, predicate))
+    try:
+        yield
+    finally:
+        for target, predicate in reversed(installed):
+            target.removeFilter(predicate)
 
 
 def _progress(
@@ -79,43 +99,43 @@ def main(argv: list[str] | None = None) -> int:
     paths.configure_uv(os.environ)
     startup_path = create_timestamped_log_path(paths.logs_dir, "transcribe")
     started = time.perf_counter()
-    session = LoggingSession(startup_path).start()
-    try:
-        with session, filtered_log_messages():
-            results_dir = (args.results_dir or paths.results_dir).resolve()
-            if args.audio_path.is_dir():
-                root = args.audio_path.absolute()
-                report = run_folder(
-                    root,
-                    recursive=args.recursive,
+    with configure_file_logging(startup_path):
+        try:
+            with filtered_log_messages():
+                results_dir = (args.results_dir or paths.results_dir).resolve()
+                if args.audio_path.is_dir():
+                    root = args.audio_path.absolute()
+                    report = run_folder(
+                        root,
+                        recursive=args.recursive,
+                        provider=args.provider,
+                        batch_size=args.batch_size,
+                        cpu_threads=args.cpu_threads,
+                        results_dir=results_dir,
+                        log_path=startup_path,
+                        progress=lambda i, total, path, status, seconds: _progress(
+                            i, total, path.relative_to(root), status, seconds
+                        ),
+                    )
+                    return _print_report(report, startup_path)
+                outcome = run_transcribe(
+                    args.audio_path,
                     provider=args.provider,
                     batch_size=args.batch_size,
                     cpu_threads=args.cpu_threads,
                     results_dir=results_dir,
                     log_path=startup_path,
-                    progress=lambda i, total, path, status, seconds: _progress(
-                        i, total, path.relative_to(root), status, seconds
-                    ),
                 )
-                return _print_report(report, startup_path)
-            outcome = run_transcribe(
-                args.audio_path,
-                provider=args.provider,
-                batch_size=args.batch_size,
-                cpu_threads=args.cpu_threads,
-                results_dir=results_dir,
-                log_path=startup_path,
-            )
-    except NoSpeechDetectedError as exc:
-        print(f"Transcription skipped (no speech): {exc}", file=sys.stderr)
-        if startup_path.is_file():
-            print(f"Full log: {startup_path}", file=sys.stderr)
-        return EXIT_CODE_NO_SPEECH
-    except Exception as exc:
-        print(f"Transcription failed: {exc}", file=sys.stderr)
-        if startup_path.is_file():
-            print(f"Full log: {startup_path}", file=sys.stderr)
-        return 1
+        except NoSpeechDetectedError as exc:
+            print(f"Transcription skipped (no speech): {exc}", file=sys.stderr)
+            if startup_path.is_file():
+                print(f"Full log: {startup_path}", file=sys.stderr)
+            return EXIT_CODE_NO_SPEECH
+        except Exception as exc:
+            print(f"Transcription failed: {exc}", file=sys.stderr)
+            if startup_path.is_file():
+                print(f"Full log: {startup_path}", file=sys.stderr)
+            return 1
     elapsed = time.perf_counter() - started
     print(f"[Stage] Transcribe completed in {_format_elapsed(elapsed)}")
     print(f"manifest: {outcome.manifest_path}")

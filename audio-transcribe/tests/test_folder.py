@@ -69,8 +69,9 @@ def test_folder_cache_restore_and_recursion(folder, tmp_path):
     assert calls == ["load", 1]
     calls.clear()
     load_result(Path(items[0]["manifest"])).transcript_path.unlink()
-    assert [i["status"] for i in run(0)["items"]] == ["restored", "cached"]
-    assert not calls
+    assert [i["status"] for i in run(0)["items"]] == ["published", "cached"]
+    assert calls == ["load", 1]
+    calls.clear()
     items = run(0, "--recursive")["items"]
     assert [i["status"] for i in items] == ["cached", "cached", "published"]
     assert calls == ["load", 2]

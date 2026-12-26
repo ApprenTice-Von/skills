@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import argparse
 import os
-from dataclasses import dataclass, field
 from importlib.metadata import distribution
 from pathlib import Path
-from time import perf_counter
 from typing import Any
 
 from scripts.asr.alignment import (
@@ -80,16 +78,6 @@ def execution_policy(
     }
 
 
-@dataclass
-class TranscriptionTrace:
-    split_at: float = 0.0
-    batch_count: int = 0
-    chunk_end_samples: list[int] = field(default_factory=list)
-    chunk_end_items: list[int] = field(default_factory=list)
-    alignment_errors: int = 0
-    unaligned_words: int = 0
-
-
 class CohereRuntime:
     def __init__(self, path: Path, config: dict[str, Any]):
         self.path = path
@@ -99,13 +87,12 @@ class CohereRuntime:
         if not pinned_transformers():
             raise RuntimeError("请检查 Cohere 环境的 Transformers 提交")
         import torch
+        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
         from transformers.models.cohere_asr_v2.processing_cohere_asr_v2 import (
             _is_chinese_or_japanese_script,
         )
 
         self._compact_script = _is_chinese_or_japanese_script
-        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
-
         torch.set_num_threads(self.config["cpu_threads"])
         self.processor: Any = AutoProcessor.from_pretrained(
             str(self.path), local_files_only=True
@@ -157,29 +144,19 @@ class CohereRuntime:
             raise ValueError("Cohere 原生切片未覆盖全部采样")
         return parts
 
-    def transcribe(
-        self, samples: Any, *, diagnostic_trace: TranscriptionTrace | None = None
-    ) -> AlignedTranscript:
+    def transcribe(self, samples: Any) -> AlignedTranscript:
         import torch
 
         torch.manual_seed(self.config["seed"])
         parts = self.split(samples)
-        trace = diagnostic_trace
-        if trace is not None:
-            trace.split_at = perf_counter()
         size = self.config["batch_size"]
-        texts = []
-        items = []
+        texts: list[str] = []
+        items: list[AlignmentItem] = []
         offset = 0
         for start in range(0, len(parts), size):
-            if trace is not None:
-                trace.batch_count += 1
             batch = parts[start : start + size]
             for part, row in zip(batch, self.infer(batch), strict=True):
-                if trace is not None:
-                    trace.alignment_errors += int(bool(row["alignment_error"]))
-                    trace.unaligned_words += len(row["unaligned_words"])
-                elif row["alignment_error"] or row["unaligned_words"]:
+                if row["alignment_error"] or row["unaligned_words"]:
                     raise AlignmentContractError(
                         f"Cohere 第 {len(texts) + 1} 片有未对齐文字"
                     )
@@ -194,9 +171,6 @@ class CohereRuntime:
                         )
                     )
                 offset += len(part)
-                if trace is not None:
-                    trace.chunk_end_samples.append(offset)
-                    trace.chunk_end_items.append(len(items))
 
         compact = self._compact_script("".join(texts))
         return AlignedTranscript(

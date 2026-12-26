@@ -7,14 +7,13 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from scripts.asr.alignment import AlignmentContractError, accept_transcription
-from scripts.asr.cohere import (
-    COMMIT,
-    MODELS,
-    CohereRuntime,
-    TranscriptionTrace,
-    execution_policy,
+from scripts.asr.alignment import (
+    AlignedTranscript,
+    AlignmentContractError,
+    AlignmentItem,
+    accept_transcription,
 )
+from scripts.asr.cohere import COMMIT, MODELS, CohereRuntime, execution_policy
 from scripts.asr.decode import SAMPLE_RATE, decode_audio
 from scripts.asr.errors import NoSpeechDetectedError
 from scripts.io_utils import sha256_file
@@ -32,7 +31,7 @@ class Cohere:
         name, revision, digest = MODELS[provider]
         self.path = MODELS_DIR / name
         self.provider = provider
-        self.config = dict(
+        self.config: dict[str, Any] = dict(
             model=name,
             revision=revision,
             sha256=digest,
@@ -40,7 +39,6 @@ class Cohere:
             **execution_policy(provider, cpu_threads, batch_size=batch_size),
             language="auto",
         )
-
         self.gpu = self.config["device"] == "cuda"
 
     def prepare(self) -> None:
@@ -65,15 +63,50 @@ class Cohere:
             torch.cuda.reset_peak_memory_stats()
         audio = decode_audio(path)
         decoded = perf_counter()
-        trace = TranscriptionTrace()
-        candidate = self.runtime.transcribe(audio, diagnostic_trace=trace)
+
+        torch.manual_seed(self.config["seed"])
+        parts = self.runtime.split(audio)
+        split_at = perf_counter()
+
+        size = self.config["batch_size"]
+        texts: list[str] = []
+        items: list[AlignmentItem] = []
+        chunk_end_samples: list[int] = []
+        chunk_end_items: list[int] = []
+        batch_count = 0
+        alignment_errors = 0
+        unaligned_words = 0
+        offset = 0
+        for batch_start in range(0, len(parts), size):
+            batch_count += 1
+            batch = parts[batch_start : batch_start + size]
+            for part, row in zip(batch, self.runtime.infer(batch), strict=True):
+                alignment_errors += int(bool(row["alignment_error"]))
+                unaligned_words += len(row["unaligned_words"])
+                texts.append(row["text"])
+                for word in row["chunks"]:
+                    word_start, word_end = word["timestamp"]
+                    items.append(
+                        AlignmentItem(
+                            word["text"],
+                            offset / SAMPLE_RATE + word_start,
+                            offset / SAMPLE_RATE + word_end,
+                        )
+                    )
+                offset += len(part)
+                chunk_end_samples.append(offset)
+                chunk_end_items.append(len(items))
+
+        compact = self.runtime._compact_script("".join(texts))
+        candidate = AlignedTranscript(
+            ("" if compact else " ").join(filter(None, texts)), tuple(items)
+        )
         end = perf_counter()
+
         last = 0.0
         boundaries = []
         invalid = begin = 0
-        for cut, stop in zip(
-            trace.chunk_end_samples, trace.chunk_end_items, strict=True
-        ):
+        for cut, stop in zip(chunk_end_samples, chunk_end_items, strict=True):
             words = candidate.items[begin:stop]
             for word in words:
                 invalid += int(
@@ -84,7 +117,8 @@ class Cohere:
                 [words[0].start, words[-1].end] if words else [None, None]
             )
             begin = stop
-        if trace.alignment_errors or trace.unaligned_words:
+
+        if alignment_errors or unaligned_words:
             acceptance = "alignment_error"
         else:
             try:
@@ -95,19 +129,20 @@ class Cohere:
                 acceptance = "no_speech"
             else:
                 acceptance = "accepted"
+
         return dict(
             status="succeeded",
-            worker_seconds=perf_counter() - start,
-            provider_stage_seconds=end - trace.split_at,
+            transcribe_seconds=perf_counter() - start,
+            provider_stage_seconds=end - split_at,
             decode_seconds=decoded - start,
-            split_seconds=trace.split_at - decoded,
-            chunk_count=len(trace.chunk_end_samples),
-            batch_count=trace.batch_count,
-            chunk_end_samples=trace.chunk_end_samples,
+            split_seconds=split_at - decoded,
+            chunk_count=len(chunk_end_samples),
+            batch_count=batch_count,
+            chunk_end_samples=chunk_end_samples,
             chunk_speech_bounds_seconds=boundaries,
             transcript_acceptance=acceptance,
-            alignment_errors=trace.alignment_errors,
-            unaligned_words=trace.unaligned_words,
+            alignment_errors=alignment_errors,
+            unaligned_words=unaligned_words,
             invalid_timestamps=invalid,
             timed_words=len(candidate.items),
             cuda_free_before_mib=free_mib,

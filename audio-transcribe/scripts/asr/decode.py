@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import numpy as np
 
 SAMPLE_RATE = 16_000
+
+
+def audio_preparation_identity() -> dict[str, Any]:
+    return {
+        "sample_rate": SAMPLE_RATE,
+        "channels": "mono",
+        "sample_format": "float32",
+        "dependencies": {name: version(name) for name in ("av", "numpy")},
+    }
 
 
 def decode_audio(path: Path) -> np.ndarray:

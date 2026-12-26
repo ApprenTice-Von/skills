@@ -93,7 +93,7 @@ def run_folder(
 ) -> BatchReport:
     started = perf_counter()
     counts: dict[str, int] = dict.fromkeys(
-        ("published", "cached", "restored", "no_speech", "failed", "unprocessed"), 0
+        ("published", "cached", "no_speech", "failed", "unprocessed"), 0
     )
     items: list[BatchItem] = []
     engine = pipeline.LazyEngine()

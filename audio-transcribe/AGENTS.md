@@ -6,7 +6,7 @@
 
 `audio-transcribe` 是面向本地音频文件的转写 Agent Skill，负责音频身份、Provider 选择、ASR pipeline、转写 cache、公开 artifact 发布和结果复用。
 
-生产 Skill 不下载媒体，也不处理 Bilibili 元数据、字幕选择、总结 prompt 或 summary job。开发用 benchmark 可以通过其明确的数据准备流程下载固定测试素材，但不得把该能力引入生产转写路径。其他 Skill 只能通过公开的 `manifest.json` 和 `audio-transcribe-contract` 使用结果，不得 import 本项目源码或读取、修改内部 `workspace/`。
+生产 Skill 不下载媒体，也不处理 Bilibili 元数据、字幕选择、总结 prompt 或 summary job。开发用 benchmark 可以通过其明确的数据准备流程下载固定测试素材，但不得把该能力引入生产转写路径。其他 Skill 只能通过公开的 `manifest.json` 和 `audio-transcribe-contract` 使用结果，不得 import 本项目源码。
 
 ## 权威来源
 
@@ -32,7 +32,7 @@
 | manifest、公开 artifact、result identity、cache 或恢复 | `README.md`、`SKILL.md`、`references/ARCHITECTURE.md`、`references/ERROR-HANDLING.md` | `tests/test_result_contract.py`、`tests/test_public_artifacts.py`、`tests/test_input_cache.py` |
 | 生产 alignment 或原生切片 | `references/ARCHITECTURE.md` | `tests/test_cohere.py`、`tests/test_alignment.py` 中与改动相关的测试 |
 | Provider、execution policy、模型 revision 或 setup | `references/ARCHITECTURE.md`、`references/ERROR-HANDLING.md` | `tests/test_model_identity.py`、`tests/test_setup_revisions.py`、`tests/test_check_dependencies.py` 及相关 pipeline 测试 |
-| benchmark runner、worker、指标、数据、reference、报告或恢复 | `benchmark/README.md` | 按 `benchmark/README.md` 的维护规则选择聚焦测试 |
+| benchmark runner、指标、数据、reference、报告或恢复 | `benchmark/README.md` | 按 `benchmark/README.md` 的维护规则选择聚焦测试 |
 | 纯文档 | 对应长期文档 | 检查命令、路径、模块名、Markdown 链接和冲突标记，并运行 `git diff --check` |
 
 修改暂存目录、日志初始化、依赖导入兼容、模型身份校验、alignment 接受或恢复与发布诊断实现时，按[开发实现约束](references/DEVELOPMENT.md)的对应章节读取已验证的易错点；普通转写、安装和恢复任务无需加载该文档。

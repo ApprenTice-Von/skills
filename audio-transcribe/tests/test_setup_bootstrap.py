@@ -1,9 +1,9 @@
-import logging
+import subprocess
 
 import pytest
 
-from scripts.process_logging import ProcessResult, SetupError
-from scripts.setup import bootstrap, environment, install_core, install_model
+from scripts.process_logging import SetupError
+from scripts.setup import bootstrap
 
 
 @pytest.mark.parametrize("profile", [None, "cpu", "cuda"])
@@ -12,37 +12,29 @@ def test_setup_syncs_only_selected_environment_and_verifies_without_models(
 ):
     commands = []
     verified = []
-    loggers = []
 
-    class Logger:
-        def __init__(self, log_path):
-            self.log_path = log_path
-            self.logger = logging.getLogger(__name__)
-            self.closed = False
-            loggers.append(self)
+    def fake_run(command, description, **_kwargs):
+        commands.append(list(command))
+        return subprocess.CompletedProcess(command, 0, stdout="")
 
-        def step(self, *args):
-            pass
-
-        def run(self, command, *args, **kwargs):
-            commands.append(command)
-            return ProcessResult(0, "")
-
-        def close(self):
-            self.closed = True
-
-    monkeypatch.setattr(bootstrap, "ProcessLogger", Logger)
-    monkeypatch.setattr(environment, "read_python_version", lambda *args: (3, 12, 1))
+    monkeypatch.setattr(bootstrap, "run_logged", fake_run)
     monkeypatch.setattr(
-        install_core, "verify_core_imports", lambda *args: verified.append("core")
+        bootstrap, "read_python_version", lambda *args, **kwargs: (3, 12, 1)
     )
     monkeypatch.setattr(
-        install_core, "verify_cpu_pytorch_build", lambda *args: verified.append("cpu")
+        bootstrap,
+        "verify_core_imports",
+        lambda *args, **kwargs: verified.append("core"),
     )
     monkeypatch.setattr(
-        install_model,
+        bootstrap,
+        "verify_cpu_pytorch_build",
+        lambda *args, **kwargs: verified.append("cpu"),
+    )
+    monkeypatch.setattr(
+        bootstrap,
         "verify_cuda_environment",
-        lambda *args: verified.append("cuda"),
+        lambda *args, **kwargs: verified.append("cuda"),
     )
     selected = profile or "cpu"
     kwargs = {} if profile is None else {"environment": profile}
@@ -52,8 +44,7 @@ def test_setup_syncs_only_selected_environment_and_verifies_without_models(
         ["uv", "sync", "--python", "3.12", "--no-dev", "--extra", selected]
     ]
     assert verified == ["core", selected]
-    assert returned == loggers[0].log_path
-    assert loggers[0].closed
+    assert returned.is_file()
     assert not (tmp_path / "models").exists()
 
 

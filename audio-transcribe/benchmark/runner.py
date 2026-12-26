@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
-import os
+import gc
 import platform
 import subprocess
 import sys
+import time
+import wave
 from datetime import date
-from importlib.metadata import distributions
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -21,7 +21,9 @@ from benchmark import (
     PROVIDERS,
     REFERENCE_MANIFEST,
     ROOT,
+    execution_overrides,
 )
+from benchmark.cohere import Cohere
 from benchmark.metrics import (
     COMPARISON_POLICY,
     compare_reference,
@@ -33,18 +35,21 @@ from benchmark.reference import (
     load_reference_manifest,
     load_reference_samples,
 )
-from benchmark.report import (
-    run_id,
-    validate_config,
-    validate_hardware,
-    validate_report_header,
-    validate_results,
-    write_report,
-)
-from benchmark.worker import WorkerSession
+from benchmark.report import run_id, validate_config, write_report
 from scripts.asr.cohere import add_execution_arguments
 from scripts.io_utils import read_json
 from scripts.model_identity import MODEL_REVISIONS
+
+
+def wav_sample_count(path: Path) -> int:
+    with wave.open(str(path), "rb") as stream:
+        if stream.getnchannels() != 1 or stream.getframerate() != 16_000:
+            raise ValueError(f"Benchmark sample must be mono 16 kHz PCM WAV: {path}")
+        return stream.getnframes()
+
+
+def wav_duration(path: Path) -> float:
+    return wav_sample_count(path) / 16_000
 
 
 def build_matrix(
@@ -81,109 +86,23 @@ def build_matrix(
     return runs
 
 
-def _command(*args: str) -> str:
-    return subprocess.run(
-        args, cwd=ROOT, capture_output=True, text=True, timeout=5, check=True
-    ).stdout.strip()
-
-
-def _cpu_model() -> str:
-    if sys.platform == "win32":
-        try:
-            import winreg
-
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-            ) as key:
-                value, _kind = winreg.QueryValueEx(key, "ProcessorNameString")
-                if str(value).strip():
-                    return str(value).strip()
-        except OSError:
-            pass
-    return (platform.processor() or platform.machine()).strip()
-
-
-def _physical_memory_bytes() -> int:
-    if sys.platform == "win32":
-
-        class MemoryStatus(ctypes.Structure):
-            _fields_ = [
-                ("length", ctypes.c_ulong),
-                ("memory_load", ctypes.c_ulong),
-                ("total_physical", ctypes.c_ulonglong),
-                ("available_physical", ctypes.c_ulonglong),
-                ("total_page_file", ctypes.c_ulonglong),
-                ("available_page_file", ctypes.c_ulonglong),
-                ("total_virtual", ctypes.c_ulonglong),
-                ("available_virtual", ctypes.c_ulonglong),
-                ("available_extended_virtual", ctypes.c_ulonglong),
-            ]
-
-        status = MemoryStatus()
-        status.length = ctypes.sizeof(status)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            raise OSError("GlobalMemoryStatusEx failed")
-        return int(status.total_physical)
-    page_size = os.sysconf("SC_PAGE_SIZE")
-    page_count = os.sysconf("SC_PHYS_PAGES")
-    return int(page_size * page_count)
-
-
-def _gpus() -> list[dict[str, Any]]:
-    try:
-        output = _command(
-            "nvidia-smi",
-            "--query-gpu=index,name,memory.total",
-            "--format=csv,noheader,nounits",
-        )
-    except FileNotFoundError:
-        return []
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError("Could not collect NVIDIA GPU identity") from exc
-    devices = []
-    for line in output.splitlines():
-        fields = [field.strip() for field in line.split(",", 2)]
-        if len(fields) != 3:
-            raise RuntimeError("nvidia-smi returned an invalid GPU identity")
-        index, name, memory_mib = fields
-        devices.append(
-            {
-                "index": int(index),
-                "name": name,
-                "memory_total_bytes": int(memory_mib) * 1024 * 1024,
-            }
-        )
-    return sorted(devices, key=lambda item: item["index"])
-
-
-def hardware_identity() -> dict[str, Any]:
-    return validate_hardware(
-        {
-            "cpu_model": _cpu_model(),
-            "logical_cpu_count": os.cpu_count(),
-            "physical_memory_bytes": _physical_memory_bytes(),
-            "gpus": _gpus(),
-        }
-    )
-
-
 def environment() -> dict[str, Any]:
     try:
-        commit = _command("git", "rev-parse", "HEAD")
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         commit = None
     return {
-        "hardware": hardware_identity(),
-        "audit": {
-            "platform": platform.platform(),
-            "python": sys.version,
-            "commit": commit,
-            "dependencies": "\n".join(
-                sorted(f"{dist.name}=={dist.version}" for dist in distributions())
-            ),
-            "model_revisions": MODEL_REVISIONS,
-        },
+        "platform": platform.platform(),
+        "python": sys.version,
+        "commit": commit,
+        "model_revisions": MODEL_REVISIONS,
     }
 
 
@@ -245,38 +164,57 @@ def _load_references(
         manifest,
         keys,
         data_dir=DATA_DIR,
-        samples_manifest_path=DATA_DIR / "samples.json",
         normalize_units=normalize_text,
         unit_digest=unit_digest,
     )
     return manifest, references
 
 
+def _measure_transcribe(
+    model: Cohere, run: dict[str, Any], sample: Path
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    duration = wav_duration(sample)
+    try:
+        response = model.transcribe(sample)
+    except Exception as exc:
+        response = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+    wall_seconds = time.perf_counter() - started
+    return {
+        **run,
+        **response,
+        "run_id": run_id(run),
+        "model_configuration": model.config,
+        "wall_seconds": wall_seconds,
+        "audio_seconds": duration,
+        "rtf": wall_seconds / duration,
+    }
+
+
+def _release_model(model: Cohere | None) -> None:
+    if model is None:
+        return
+    gpu = model.gpu
+    del model
+    gc.collect()
+    if gpu and "torch" in sys.modules:
+        torch = sys.modules["torch"]
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     report_path: Path = args.report
-    saved = (
-        validate_report_header(read_json(report_path)) if report_path.exists() else None
-    )
-    config = resolve_config(args, saved["config"] if saved is not None else None)
+    saved = read_json(report_path) if report_path.exists() else None
+    if saved is not None and not isinstance(saved, dict):
+        raise ValueError("Benchmark report must be a JSON object.")
+    config = resolve_config(args, saved.get("config") if saved is not None else None)
     manifest, references = _load_references(config)
     reference_set = freeze_reference_set(manifest, references)
     if saved is not None:
         report = saved
-        if report["reference_set"] != reference_set:
-            raise ValueError(
-                "Benchmark reference identity changed; use a new report path."
-            )
-        validate_results(report, references)
-        if report["environment"]["hardware"] != hardware_identity():
-            raise ValueError(
-                "Benchmark hardware differs from the existing report; "
-                "use a new report path."
-            )
-        print(
-            "Benchmark hardware matches. Use a new report path if code, dependencies, "
-            "or models changed.",
-            file=sys.stderr,
-        )
+        report.setdefault("warmups", [])
+        report.setdefault("runs", [])
     else:
         report = {
             "config": config,
@@ -302,13 +240,36 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         ]
         if not provider_runs:
             continue
-        session: WorkerSession | None = None
+        model: Cohere | None = None
         try:
+            model = Cohere(provider, **execution_overrides(config))
+            first = provider_runs[0]
+            first_sample = DATA_DIR / f"{first['language']}-{first['minutes']}min.wav"
+            warmup_run = {**first, "repetition": 0}
+            print(f"预热 {provider}…", end="  ", file=sys.stderr, flush=True)
+            try:
+                model.prepare()
+                warmup = _measure_transcribe(model, warmup_run, first_sample)
+            except Exception as exc:
+                warmup = {
+                    **warmup_run,
+                    "run_id": run_id(warmup_run),
+                    "model_configuration": model.config,
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            report["warmups"].append(warmup)
+            write_report(report_path, report)
+            if warmup.get("status") == "succeeded":
+                print("预热完成", file=sys.stderr, flush=True)
+            else:
+                print(
+                    f"预热失败  {warmup.get('error', '未知错误')}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
             for run in provider_runs:
-                if session is None or not session.alive:
-                    if session is not None:
-                        session.close()
-                    session = WorkerSession(provider)
                 position += 1
                 print(
                     f"[{position}/{total}] {provider}  {run['language']} {run['minutes']} 分钟",
@@ -321,17 +282,13 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 reference = references[(run["language"], run["minutes"])]
                 sample = DATA_DIR / f"{run['language']}-{run['minutes']}min.wav"
-                warmup = session.ensure_warmup(run, sample)
-                if not warmup.pop("already_prepared", False):
-                    report["warmups"].append(warmup)
-                    write_report(report_path, report)
                 if warmup.get("status") == "succeeded":
-                    result = session.run(run, sample)
+                    result = _measure_transcribe(model, run, sample)
                 else:
                     result = {
                         **run,
                         "run_id": identifier,
-                        "session_id": session.session_id,
+                        "model_configuration": model.config,
                         "status": "failed",
                         "error": f"warmup failed: {warmup.get('error', 'unknown error')}",
                     }
@@ -354,12 +311,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     )
                 else:
                     print(f"失败  {result.get('error', '未知错误')}", flush=True)
-                if not session.alive:
-                    session.close()
-                    session = None
         finally:
-            if session is not None:
-                session.close()
+            _release_model(model)
+            model = None
     write_report(report_path, report)
     return report
 

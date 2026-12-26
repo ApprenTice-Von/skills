@@ -25,10 +25,6 @@ class AlignmentContractError(RuntimeError):
     """Provider text and timestamp items violate the alignment contract."""
 
 
-class AlignmentEndOutOfBoundsError(AlignmentContractError):
-    """An otherwise valid alignment item extends past the audio end."""
-
-
 @dataclass(frozen=True)
 class AlignmentItem:
     text: str
@@ -65,21 +61,6 @@ class CleanupReport:
     def has_changes(self) -> bool:
         return any(self.counts)
 
-    def validate(self) -> None:
-        if any(type(count) is not int or count < 0 for count in self.counts):
-            raise AlignmentContractError("Invalid alignment cleanup report counts.")
-        if not self.has_changes:
-            if self.first_start is not None or self.last_end is not None:
-                raise AlignmentContractError("Invalid alignment cleanup report bounds.")
-        elif (
-            self.first_start is None
-            or self.last_end is None
-            or not _is_finite_number(self.first_start)
-            or not _is_finite_number(self.last_end)
-            or self.last_end < self.first_start
-        ):
-            raise AlignmentContractError("Invalid alignment cleanup report bounds.")
-
 
 def log_cleanup_report(
     logger: Logger, provider: str, chunk: str, report: CleanupReport
@@ -95,10 +76,6 @@ def log_cleanup_report(
             report.first_start,
             report.last_end,
         )
-
-
-# Transitional aliases for pipeline callers. There is only one item definition.
-TranscriptWord = AlignmentItem
 
 
 def _is_skippable_source_character(char: str) -> bool:
@@ -122,9 +99,8 @@ def _contract_error(
     expected: Any,
     actual: Any,
     reason: str,
-    error_type: type[AlignmentContractError] = AlignmentContractError,
 ) -> AlignmentContractError:
-    return error_type(
+    return AlignmentContractError(
         "ASR alignment contract mismatch: "
         f"chunk={chunk_index}, language={language}, item_index={item_index}, "
         f"expected={expected!r}, actual={actual!r}, reason={reason}"
@@ -259,31 +235,22 @@ def validate_alignment(
     )
     previous_end = 0.0
     for index, item in enumerate(alignment.items):
-        valid = (
+        if not (
             _is_finite_number(item.start)
             and _is_finite_number(item.end)
             and item.start >= 0.0
             and item.start >= previous_end
             and item.end > item.start
-            and (
-                item.probability is None
-                or (
-                    _is_finite_number(item.probability)
-                    and 0.0 <= item.probability <= 1.0
-                )
-            )
-        )
-        if not valid or item.end > duration:
+            and item.end <= duration
+            and item.probability is None
+        ):
             raise _contract_error(
                 chunk_index=chunk_index,
                 language=language,
                 item_index=index,
-                expected=f"finite ordered time satisfying 0 <= start < end <= {duration}",
+                expected=f"finite ordered time satisfying 0 <= start < end <= {duration} and null probability",
                 actual=item,
                 reason="invalid timestamp item",
-                error_type=AlignmentEndOutOfBoundsError
-                if valid
-                else AlignmentContractError,
             )
         previous_end = item.end
 
@@ -295,21 +262,17 @@ def _validate_provider_candidate(
     language: str,
 ) -> None:
     for index, item in enumerate(alignment.items):
-        probability = item.probability
-        valid_probability = probability is None or (
-            _is_finite_number(probability) and 0.0 <= probability <= 1.0
-        )
         if not (
             _is_finite_number(item.start)
             and _is_finite_number(item.end)
             and item.end >= item.start
-            and valid_probability
+            and item.probability is None
         ):
             raise _contract_error(
                 chunk_index=chunk_index,
                 language=language,
                 item_index=index,
-                expected="finite provider time satisfying start <= end and valid probability",
+                expected="finite provider time satisfying start <= end and null probability",
                 actual=item,
                 reason="invalid provider timestamp item",
             )
@@ -390,7 +353,6 @@ def accept_provider_transcript(
         groups,
         out_of_bounds | dropped_zero,
         positive,
-        candidate.items,
     )
     if not cleaned.items and all(
         _is_skippable_source_character(char) for char in cleaned.text
@@ -482,7 +444,6 @@ def _clean_alignment(
     groups: dict[int, list[int]],
     dropped: set[int],
     positive: dict[int, AlignmentItem],
-    original: tuple[AlignmentItem, ...],
 ) -> AlignedTranscript:
     characters: list[str] = []
     first: dict[int, int] = {}
@@ -500,15 +461,9 @@ def _clean_alignment(
     for index, members in groups.items():
         item = positive[index]
         if len(members) > 1:
-            probabilities = [
-                probability
-                for member in members
-                if (probability := original[member].probability) is not None
-            ]
             item = replace(
                 item,
                 text=cleaned_text[first[members[0]] : last[members[-1]] + 1],
-                probability=min(probabilities, default=None),
             )
         items.append(item)
     return AlignedTranscript(cleaned_text, tuple(items))

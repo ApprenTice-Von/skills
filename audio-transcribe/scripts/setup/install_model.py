@@ -2,64 +2,107 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 from pathlib import Path
+from typing import Callable, Sequence
 
-from scripts.dependency_policy import (
-    COHERE_IMPORTS,
-    PYTORCH_PROBE,
-    TORCH_IMPORTS,
-    parse_pytorch_probe,
-    supports_cohere,
-)
+from scripts.dependency_policy import COHERE_IMPORTS, TORCH_IMPORTS
 from scripts.import_compat import probe_statement
-from scripts.model_identity import MODEL_FILES, MODEL_REVISIONS
-from scripts.process_logging import ProcessLogger, SetupError, filesystem_cli
+from scripts.io_utils import create_staging_directory, write_json_atomic
+from scripts.model_identity import (
+    IDENTITY_MARKER,
+    MODEL_FILES,
+    MODEL_REVISIONS,
+    installed_revision_matches,
+    model_has_required_files,
+)
+from scripts.process_logging import (
+    SetupError,
+    configure_file_logging,
+    create_timestamped_log_path,
+    filesystem_cli,
+    get_logger,
+    run_logged,
+)
 from scripts.runtime_paths import add_data_dir_argument
-from scripts.setup.download_models import download_model
-from scripts.setup.environment import (
+from scripts.setup.bootstrap import (
     SetupPaths,
+    _step,
     assert_python_312,
     configure_environment,
-    create_log_path,
     read_python_version,
+    verify_cuda_environment,
 )
 
+Downloader = Callable[..., object]
 
-def verify_cuda_environment(python: Path, logger: ProcessLogger) -> None:
-    imports = TORCH_IMPORTS + COHERE_IMPORTS
-    try:
-        logger.run(
-            [python, "-c", probe_statement(imports)],
-            "Verify Cohere imports",
-            env=os.environ,
-        )
-    except SetupError as exc:
-        raise SetupError(
-            f"Cohere import verification failed: {exc}. Inspect the full log; "
-            "only repair missing required dependencies with "
-            r"uv sync --python 3.12 --no-dev --extra cuda "
-            "before installing Cohere models."
-        ) from exc
-    result = logger.run(
-        [python, "-c", PYTORCH_PROBE],
-        "Verify Cohere CUDA environment",
-        env=os.environ,
+
+def _snapshot_download(
+    *, repo_id: str, revision: str, local_dir: Path, allow_patterns: Sequence[str]
+) -> None:
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(
+        repo_id=repo_id,
+        revision=revision,
+        local_dir=str(local_dir),
+        allow_patterns=list(allow_patterns),
     )
+
+
+def download_model(
+    repo_id: str,
+    revision: str,
+    model_dir: Path,
+    required_files: Sequence[str],
+    *,
+    downloader: Downloader | None = None,
+) -> bool:
+    if model_has_required_files(
+        model_dir, required_files
+    ) and installed_revision_matches(model_dir, repo_id, revision):
+        return False
+
+    model_dir.parent.mkdir(parents=True, exist_ok=True)
+    temporary_dir = create_staging_directory(
+        model_dir.parent, prefix=f".{model_dir.name}."
+    )
+    backup_dir = model_dir.with_name(f".{model_dir.name}.old")
+    download_fn = downloader or _snapshot_download
     try:
-        probe = parse_pytorch_probe(result.output)
-    except ValueError as exc:
-        raise SetupError("Unable to inspect the installed PyTorch build.") from exc
-    if probe["cuda_build"] is None:
-        raise SetupError(
-            "Cohere requires a CUDA-enabled PyTorch build. Run "
-            r"uv sync --python 3.12 --no-dev --extra cuda."
+        download_fn(
+            repo_id=repo_id,
+            revision=revision,
+            local_dir=temporary_dir,
+            allow_patterns=list(required_files),
         )
-    if not supports_cohere(probe):
-        raise SetupError(
-            "Cohere requires an available CUDA GPU with BF16 support and compatible driver; "
-            f"the installed PyTorch build targets CUDA {probe['cuda_build']}."
+        if not model_has_required_files(temporary_dir, required_files):
+            raise SetupError(f"Downloaded model is missing required files: {model_dir}")
+        write_json_atomic(
+            temporary_dir / IDENTITY_MARKER,
+            {"repo": repo_id, "revision": revision},
         )
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        if model_dir.exists():
+            model_dir.replace(backup_dir)
+        try:
+            temporary_dir.replace(model_dir)
+        except Exception:
+            if backup_dir.exists() and not model_dir.exists():
+                backup_dir.replace(model_dir)
+            raise
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+    except Exception:
+        if backup_dir.exists() and not model_dir.exists():
+            backup_dir.replace(model_dir)
+        raise
+    finally:
+        if temporary_dir.exists():
+            shutil.rmtree(temporary_dir)
+    return True
 
 
 def run_model_setup(
@@ -68,50 +111,46 @@ def run_model_setup(
     root = root or Path(__file__).resolve().parents[2]
     paths = SetupPaths.from_root(root, data_dir)
     configure_environment(paths, os.environ)
-    logger = ProcessLogger(create_log_path(paths))
+    log_path = create_timestamped_log_path(paths.logs_dir, "setup")
+    logger = get_logger("setup")
     python = Path(sys.executable).resolve()
-    print(f"Full log: {logger.log_path}")
-    try:
+    with configure_file_logging(log_path) as active_log:
+        print(f"Full log: {active_log}")
         if python != paths.venv_python.resolve():
             raise SetupError(
                 "Run model setup with "
                 rf"uv run --no-sync python -m scripts.setup.install_model --model {model}"
             )
-
         if model not in MODEL_REVISIONS:
             raise SetupError(f"Unsupported model: {model}")
         identity = MODEL_REVISIONS[model]
-        logger.step(1, 2, "Verify Cohere environment")
-        assert_python_312(read_python_version(python, logger), "Existing .venv")
+        _step(logger, 1, 2, "Verify Cohere environment")
+        assert_python_312(
+            read_python_version(python, logger=logger, log_path=active_log),
+            "Existing .venv",
+        )
         if model == "cohere":
-            verify_cuda_environment(python, logger)
+            verify_cuda_environment(python, logger=logger, log_path=active_log)
         else:
-            logger.run(
+            run_logged(
                 [python, "-c", probe_statement(TORCH_IMPORTS + COHERE_IMPORTS)],
                 "Verify Cohere imports",
+                logger=logger,
+                log_path=active_log,
                 env=os.environ,
             )
-        logger.step(2, 2, f"Download and verify {model}")
+        _step(logger, 2, 2, f"Download and verify {model}")
         download_model(
-            python,
             identity["repo"],
             identity["revision"],
             paths.models_dir / identity["logical_id"],
             MODEL_FILES,
-            logger,
-            os.environ,
         )
-
         print(f"{model} model setup completed.")
-        return logger.log_path
-    except Exception:
-        logger.logger.exception("Model setup failed")
-        raise
-    finally:
-        logger.close()
+        return active_log
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Download local ASR models.")
     parser.add_argument(
         "--model",
@@ -120,12 +159,12 @@ def parse_args() -> argparse.Namespace:
         help="Model family to download.",
     )
     add_data_dir_argument(parser)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 @filesystem_cli
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     try:
         run_model_setup(args.model, data_dir=args.data_dir)
     except SetupError as exc:

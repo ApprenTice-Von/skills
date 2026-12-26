@@ -1,24 +1,15 @@
 from __future__ import annotations
 
-import errno
-import hashlib
 import json
-import logging
-import multiprocessing
 import os
 import shutil
-import time
 from pathlib import Path
 
 import pytest
 from audio_transcribe_contract import ResultValidationError, load_result
 from result_fixtures import resolved_request
 
-from scripts.artifacts import (
-    publish_result,
-    result_lock,
-    write_workspace_result,
-)
+from scripts.artifacts import publish_result
 from scripts.asr.alignment import AlignedTranscript, AlignmentItem
 from scripts.io_utils import canonical_sha256, read_json, write_json_atomic
 from scripts.model_identity import MODEL_REVISIONS
@@ -48,23 +39,12 @@ def _engine_calls(calls: list[int]):
 
 
 def _publication_inputs(
-    result_dir: Path,
-    *,
-    provider: str = "cohere-nano",
-) -> tuple[dict[str, object], dict[str, object]]:
+    *, provider: str = "cohere-nano"
+) -> tuple[dict[str, object], dict[str, object], AlignedTranscript]:
     canonical_request = resolved_request(provider)
     audio_id = "a" * 64
     config_digest = canonical_sha256(canonical_request)
-    write_workspace_result(
-        result_dir / "workspace" / "result.json",
-        audio_id=audio_id,
-        config_digest=config_digest,
-        text="ok",
-        items=[AlignmentItem("ok", 0.0, 0.5, None)],
-        duration=1.0,
-        provider=provider,
-    )
-    (result_dir / "transcribe.log").write_text("test\n", encoding="utf-8")
+    alignment = AlignedTranscript("ok", (AlignmentItem("ok", 0.0, 0.5, None),))
     return (
         {
             "id": audio_id,
@@ -74,131 +54,8 @@ def _publication_inputs(
             "duration": 1.0,
         },
         {"config_digest": config_digest, **canonical_request},
+        alignment,
     )
-
-
-def _change_workspace_text(result_dir: Path) -> None:
-    path = result_dir / "workspace" / "result.json"
-    workspace = read_json(path)
-    workspace["text"] = "private replacement"
-    workspace["items"] = [
-        {"text": "private replacement", "start": 0.0, "end": 0.5, "probability": None}
-    ]
-    write_json_atomic(path, workspace)
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows sandbox directory permissions")
-def test_publication_uses_accessible_staging_and_cleans_up(
-    workspace_tmp_path, monkeypatch
-):
-    result_dir = workspace_tmp_path / "result"
-    audio, request = _publication_inputs(result_dir)
-    original_mkdir = os.mkdir
-
-    def deny_private_directory(path, mode=0o777, *, dir_fd=None):
-        if mode == 0o700:
-            raise PermissionError("private directory ACL excludes sandbox identity")
-        return original_mkdir(path, mode, dir_fd=dir_fd)
-
-    monkeypatch.setattr(os, "mkdir", deny_private_directory)
-    manifest_path = publish_result(result_dir, audio=audio, request=request)
-    load_result(manifest_path)
-    assert not list(result_dir.glob(".publication-*"))
-
-
-@pytest.mark.parametrize("changed_result", [True, False])
-def test_repair_preserves_custom_manifest_metadata_and_logs_after_install(
-    workspace_tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    changed_result: bool,
-) -> None:
-    result_dir = workspace_tmp_path / "result"
-    audio, request = _publication_inputs(result_dir)
-    caplog.set_level(logging.INFO, logger=get_logger("scripts.artifacts").name)
-    path = publish_result(result_dir, audio=audio, request=request)
-    assert len(caplog.records) == 1
-    assert caplog.records[0].levelno == logging.INFO
-    manifest = read_json(path)
-    manifest["artifacts"]["transcript"] = "nested/body.json"
-    # Noncanonical formatting must survive exact recovery byte for byte.
-    path.write_text(json.dumps(manifest, indent=4), encoding="utf-8")
-    original_bytes = path.read_bytes()
-    original_snapshot = json.loads(original_bytes)
-    old_digest = manifest["artifact_sha256"]["transcript"]
-    body = result_dir / "nested" / "body.json"
-    body.parent.mkdir()
-    (result_dir / "transcript.json").rename(body)
-    load_result(path)
-    body.write_bytes(b"damaged")
-    if changed_result:
-        _change_workspace_text(result_dir)
-    # Observe the actual loader snapshot to guard against in-place mutation.
-    monkeypatch.setattr("scripts.artifacts.load_manifest", lambda _: manifest)
-    caplog.clear()
-    real_replace = os.replace
-
-    def replace(source, destination):
-        assert not caplog.records
-        return real_replace(source, destination)
-
-    monkeypatch.setattr("scripts.artifacts.os.replace", replace)
-    publish_result(result_dir, audio=audio, request=request, replace_existing=True)
-    result = load_result(path)
-    new_digest = hashlib.sha256(body.read_bytes()).hexdigest()
-    assert result.transcript_path == body
-    assert manifest == original_snapshot
-    assert result.manifest == {
-        **original_snapshot,
-        "artifact_sha256": {"transcript": new_digest},
-    }
-    assert (old_digest != new_digest) == changed_result
-    if not changed_result:
-        assert path.read_bytes() == original_bytes
-    assert not (result_dir / "transcript.json").exists()
-    assert len(caplog.records) == 1
-    record = caplog.records[0]
-    assert record.levelno == (logging.WARNING if changed_result else logging.INFO)
-    message = record.getMessage()
-    for value in (audio["id"], request["config_digest"], old_digest, new_digest):
-        assert value in message
-    assert "private replacement" not in message
-
-
-def test_complete_bundle_ignores_changed_workspace(
-    workspace_tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    result_dir = workspace_tmp_path / "result"
-    audio, request = _publication_inputs(result_dir)
-    path = publish_result(result_dir, audio=audio, request=request)
-    _change_workspace_text(result_dir)
-    before = {p: p.read_bytes() for p in result_dir.iterdir() if p.is_file()}
-    monkeypatch.setattr(
-        "scripts.artifacts.load_workspace_result",
-        lambda *_args, **_kwargs: pytest.fail("workspace read for valid bundle"),
-    )
-    caplog.clear()
-    caplog.set_level(logging.INFO, logger=get_logger("scripts.artifacts").name)
-    assert (
-        publish_result(result_dir, audio=audio, request=request, replace_existing=True)
-        == path
-    )
-    assert {p: p.read_bytes() for p in before} == before
-    assert not caplog.records
-
-
-def _hold_result_lock(
-    result_dir: str,
-    acquired,
-    release,
-) -> None:
-    from scripts.artifacts import result_lock
-
-    with result_lock(Path(result_dir)):
-        acquired.set()
-        release.wait(10)
 
 
 def test_canonical_config_digest_is_stable_and_rejects_nan() -> None:
@@ -211,124 +68,55 @@ def test_canonical_config_digest_is_stable_and_rejects_nan() -> None:
         canonical_sha256({"invalid": float("nan")})
 
 
-def test_result_lock_serializes_windows_processes(
-    workspace_tmp_path: Path,
-) -> None:
-    context = multiprocessing.get_context("spawn")
-    first_acquired = context.Event()
-    first_release = context.Event()
-    second_acquired = context.Event()
-    second_release = context.Event()
-    result_dir = str(workspace_tmp_path / "result")
-    first = context.Process(
-        target=_hold_result_lock,
-        args=(result_dir, first_acquired, first_release),
-    )
-    second = context.Process(
-        target=_hold_result_lock,
-        args=(result_dir, second_acquired, second_release),
-    )
-    try:
-        first.start()
-        assert first_acquired.wait(5)
-        second.start()
-        time.sleep(0.25)
-        assert not second_acquired.is_set()
-        first_release.set()
-        assert second_acquired.wait(5)
-        second_release.set()
-    finally:
-        first_release.set()
-        second_release.set()
-        first.join(5)
-        second.join(5)
-        if first.is_alive():
-            first.terminate()
-        if second.is_alive():
-            second.terminate()
-    assert first.exitcode == 0
-    assert second.exitcode == 0
-
-
-def test_result_lock_does_not_unlock_after_acquisition_failure(
-    workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    acquisition_error = OSError(errno.EDEADLK, "lock acquisition failed")
-    calls: list[int] = []
-    if os.name == "nt":
-        import msvcrt
-
-        lock_module = msvcrt
-        lock_mode = msvcrt.LK_LOCK
-        lock_function = "locking"
-    else:
-        import fcntl
-
-        lock_module = fcntl
-        lock_mode = fcntl.LOCK_EX
-        lock_function = "flock"
-
-    def fail_lock(_fd: int, mode: int, *_args: int) -> None:
-        calls.append(mode)
-        if mode == lock_mode:
-            raise acquisition_error
-        raise PermissionError("attempted to release an unowned lock")
-
-    monkeypatch.setattr(lock_module, lock_function, fail_lock)
-
-    with pytest.raises(OSError) as caught:
-        with result_lock(workspace_tmp_path / "result"):
-            pass
-
-    assert caught.value is acquisition_error
-    assert calls == [lock_mode]
-
-
 def test_model_revisions_are_full_pinned_commits() -> None:
     for identity in MODEL_REVISIONS.values():
         assert len(bytes.fromhex(identity["revision"])) == 20
 
 
-def test_content_identity_reuses_result_after_input_rename(
+def test_content_identity_reuses_result_after_input_rename_without_redecoding(
     workspace_tmp_path: Path,
 ) -> None:
     first = workspace_tmp_path / "first.audio"
     second = workspace_tmp_path / "renamed.audio"
     first.write_bytes(b"same audio bytes")
     calls: list[int] = []
+    decode_calls: list[int] = []
     results = workspace_tmp_path / "results"
 
-    first_manifest = run_transcribe(
+    def decoder(_path: Path) -> list[float]:
+        decode_calls.append(1)
+        return _samples()
+
+    first_outcome = run_transcribe(
         first,
         provider="cohere-nano",
         results_dir=results,
-        decoder=lambda _path: _samples(),
+        decoder=decoder,
         engine=_engine_calls(calls),
-    ).manifest_path
+    )
     first.rename(second)
-    second_manifest = run_transcribe(
+    second_outcome = run_transcribe(
         second,
         provider="cohere-nano",
         results_dir=results,
-        decoder=lambda _path: _samples(),
+        decoder=decoder,
         engine=_engine_calls(calls),
-    ).manifest_path
+    )
 
-    assert first_manifest == second_manifest
+    assert first_outcome.status == "published"
+    assert second_outcome.status == "cached"
+    assert first_outcome.manifest_path == second_outcome.manifest_path
     assert calls == [1]
-    manifest = load_result(first_manifest).manifest
+    assert decode_calls == [1]
+
+    manifest = load_result(first_outcome.manifest_path).manifest
     assert manifest["request"]["provider"] == "cohere-nano"
     assert "text_normalization" not in manifest["request"]
-    assert manifest["request"]["alignment_policy"] == {
-        "timestamp_resolution_ms": 0,
-        "zero_duration": "merge_in_bounds_drop_runs_and_oob",
-        "max_in_bounds_zero_duration_run": 4,
-        "bounds_reconciliation": "clamp_and_drop_oob",
-        "ordering": "reconcile_monotonic",
-    }
     assert len(manifest["request"]["config_digest"]) == 64
-    assert first_manifest.parent.name.endswith(manifest["request"]["config_digest"])
-    transcript = read_json(first_manifest.parent / "transcript.json")
+    assert first_outcome.manifest_path.parent.name.endswith(
+        manifest["request"]["config_digest"]
+    )
+    transcript = read_json(first_outcome.manifest_path.parent / "transcript.json")
     assert transcript["segments"] == [
         {"end": 0.6, "id": 0, "start": 0.0, "text": "你好。"}
     ]
@@ -340,14 +128,6 @@ def test_content_identity_reuses_result_after_input_rename(
         )
         == request["config_digest"]
     )
-    changed_policy = {
-        key: value for key, value in request.items() if key != "config_digest"
-    }
-    changed_policy["alignment_policy"] = {
-        **request["alignment_policy"],
-        "max_in_bounds_zero_duration_run": 3,
-    }
-    assert canonical_sha256(changed_policy) != request["config_digest"]
 
 
 def test_production_reuses_bundle_without_private_state(
@@ -368,10 +148,15 @@ def test_production_reuses_bundle_without_private_state(
     destination.parent.mkdir(parents=True)
     for name in ("manifest.json", "transcript.json"):
         shutil.copy2(source.parent / name, destination.parent / name)
-    assert (
-        run_transcribe(audio, results_dir=copy_root, **kwargs).manifest_path
-        == destination
+    outcome = run_transcribe(
+        audio,
+        provider="cohere-nano",
+        results_dir=copy_root,
+        decoder=lambda _path: pytest.fail("cache hit should not decode"),
+        engine=_engine_calls(calls),
     )
+    assert outcome.manifest_path == destination
+    assert outcome.status == "cached"
     assert calls == [1]
     assert not (destination.parent / "workspace").exists()
     assert not (destination.parent / "transcribe.log").exists()
@@ -405,7 +190,7 @@ def test_first_success_log_is_complete_and_cache_calls_do_not_modify_it(
     assert b"engine completed" in original_log
     cached = run_transcribe(audio, **kwargs)
     assert cached.manifest_path == manifest_path
-    assert cached.manifest_path.is_file()
+    assert cached.status == "cached"
     assert log_path.read_bytes() == original_log
 
 
@@ -436,8 +221,9 @@ def test_failed_attempt_log_is_replaced_by_first_success(
     assert "Transcription invocation:" in log_text
 
 
-def test_malformed_manifest_is_republished_from_workspace(
-    workspace_tmp_path: Path,
+@pytest.mark.parametrize("damage", ["missing_body", "corrupt_body", "corrupt_manifest"])
+def test_damaged_bundle_retranscribes_and_republishes(
+    workspace_tmp_path: Path, damage: str
 ) -> None:
     audio = workspace_tmp_path / "audio.bin"
     audio.write_bytes(b"audio")
@@ -449,97 +235,44 @@ def test_malformed_manifest_is_republished_from_workspace(
         "engine": _engine_calls(calls),
     }
     manifest_path = run_transcribe(audio, **kwargs).manifest_path
-    manifest_path.write_text("{", encoding="utf-8")
+    body = manifest_path.parent / "transcript.json"
+    if damage == "missing_body":
+        body.unlink()
+    elif damage == "corrupt_body":
+        body.write_bytes(b"damaged")
+    else:
+        manifest_path.write_text("{", encoding="utf-8")
 
-    run_transcribe(audio, **kwargs)
-
-    load_result(manifest_path)
-    assert calls == [1]
-
-
-@pytest.mark.parametrize("manifest_valid", [True, False])
-@pytest.mark.parametrize("changed_result", [True, False])
-def test_missing_cache_falls_back_to_inference(
-    workspace_tmp_path: Path, manifest_valid: bool, changed_result: bool
-) -> None:
-    audio = workspace_tmp_path / "audio.bin"
-    audio.write_bytes(b"audio")
-    calls: list[int] = []
-    kwargs = {
-        "provider": "cohere-nano",
-        "results_dir": workspace_tmp_path / "results",
-        "decoder": lambda _path: _samples(),
-        "engine": _engine_calls(calls),
-    }
-    path = run_transcribe(audio, **kwargs).manifest_path
-    original = path.read_bytes()
-    (path.parent / "workspace" / "result.json").unlink()
-    (path.parent / "transcript.json").unlink()
-    if not manifest_valid:
-        path.write_text("{", encoding="utf-8")
-    if changed_result:
-
-        def changed_engine(*_args):
-            calls.append(1)
-            return AlignedTranscript(
-                "再见。", (AlignmentItem("再见。", 0.0, 0.5, None),)
-            )
-
-        kwargs["engine"] = changed_engine
-    run_transcribe(audio, **kwargs)
+    outcome = run_transcribe(audio, **kwargs)
+    assert outcome.status == "published"
     assert calls == [1, 1]
-    result = load_result(path)
-    assert (path.read_bytes() != original) == changed_result
-    assert result.transcript["segments"][0]["text"] == (
-        "再见。" if changed_result else "你好。"
-    )
+    assert load_result(manifest_path).transcript["segments"][0]["text"] == "你好。"
 
 
-@pytest.mark.parametrize("phase", ["validation", "manifest_install"])
-@pytest.mark.parametrize("manifest_valid", [True, False])
-@pytest.mark.parametrize("changed_result", [True, False])
-def test_publication_failure_preserves_previous_files(
-    workspace_tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    phase: str,
-    manifest_valid: bool,
-    changed_result: bool,
-    caplog: pytest.LogCaptureFixture,
+def test_manifest_write_failure_does_not_publish_manifest(
+    workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result_dir = workspace_tmp_path / "result"
-    audio, request = _publication_inputs(result_dir)
-    manifest_path = publish_result(result_dir, audio=audio, request=request)
-    if changed_result:
-        _change_workspace_text(result_dir)
-    body = result_dir / "transcript.json"
-    body.write_text("damaged body", encoding="utf-8")
-    if not manifest_valid:
-        manifest_path.write_text("{", encoding="utf-8")
-    before = {path: path.read_bytes() for path in (manifest_path, body)}
-    caplog.clear()
-    caplog.set_level(logging.INFO, logger=get_logger("scripts.artifacts").name)
-    if phase == "validation":
+    audio, request, alignment = _publication_inputs()
+    manifest_path = result_dir / "manifest.json"
+    real_replace = os.replace
 
-        def validate(path, *, manifest=None):
-            if path.parent.name.startswith(".publication-"):
-                raise ResultValidationError("candidate rejected")
-            return load_result(path, manifest=manifest)
+    def fail_manifest(source, destination):
+        if Path(destination) == manifest_path:
+            raise OSError("manifest install failed")
+        return real_replace(source, destination)
 
-        monkeypatch.setattr("scripts.artifacts.load_result", validate)
-    else:
-        real_replace = os.replace
-
-        def replace(source, destination):
-            if Path(destination) == manifest_path:
-                raise OSError("manifest install failed")
-            return real_replace(source, destination)
-
-        monkeypatch.setattr("scripts.artifacts.os.replace", replace)
-    with pytest.raises((ResultValidationError, OSError)):
-        publish_result(result_dir, audio=audio, request=request, replace_existing=True)
-    assert {path: path.read_bytes() for path in before} == before
-    assert not list(result_dir.glob(".publication-*"))
-    assert not caplog.records
+    monkeypatch.setattr("scripts.io_utils.os.replace", fail_manifest)
+    with pytest.raises(OSError, match="manifest install failed"):
+        publish_result(
+            result_dir,
+            audio=audio,
+            request=request,
+            alignment=alignment,
+            language="en",
+        )
+    assert not manifest_path.exists()
+    assert not list(result_dir.glob("*.tmp"))
 
 
 @pytest.mark.parametrize("identity", ["audio", "request"])
@@ -574,26 +307,12 @@ def test_valid_manifest_for_other_identity_is_not_republished(
     assert (path.parent / "transcript.json").read_bytes() == body_before
 
 
-def test_sample_precision_segment_end_recovers_identically(
-    workspace_tmp_path: Path,
-) -> None:
+def test_sample_precision_segment_end_preserved(workspace_tmp_path: Path) -> None:
     result_dir = workspace_tmp_path / "result"
-    workspace_path = result_dir / "workspace" / "result.json"
     duration = 102377 / 16000
     audio_id = "a" * 64
     canonical_request = resolved_request("cohere-nano")
     config_digest = canonical_sha256(canonical_request)
-    write_workspace_result(
-        workspace_path,
-        audio_id=audio_id,
-        config_digest=config_digest,
-        text="末",
-        items=[AlignmentItem("末", 6.08, duration, None)],
-        duration=duration,
-        provider="cohere-nano",
-    )
-    (result_dir / "transcribe.log").write_text("test\n", encoding="utf-8")
-
     manifest_path = publish_result(
         result_dir,
         audio={
@@ -604,277 +323,35 @@ def test_sample_precision_segment_end_recovers_identically(
             "duration": duration,
         },
         request={"config_digest": config_digest, **canonical_request},
+        alignment=AlignedTranscript("末", (AlignmentItem("末", 6.08, duration, None),)),
+        language="zh",
     )
-    transcript_path = result_dir / "transcript.json"
-    original_manifest = manifest_path.read_bytes()
-    original_transcript = transcript_path.read_bytes()
-    manifest = read_json(manifest_path)
-
-    assert load_result(manifest_path).transcript["segments"][0]["end"] == duration
-    assert load_result(manifest_path).transcript["items"][0]["end"] == duration
-
-    transcript_path.unlink()
-    publish_result(
-        manifest_path.parent,
-        audio=manifest["audio"],
-        request=manifest["request"],
-        replace_existing=True,
-    )
-
-    assert transcript_path.read_bytes() == original_transcript
-    assert manifest_path.read_bytes() == original_manifest
-    assert read_json(manifest_path)["artifact_sha256"] == manifest["artifact_sha256"]
-
-
-def test_automatic_transcription_does_not_run_vad_for_engine(
-    workspace_tmp_path: Path,
-) -> None:
-    audio = workspace_tmp_path / "audio.bin"
-    audio.write_bytes(b"audio")
-
-    run_transcribe(
-        audio,
-        provider="cohere-nano",
-        results_dir=workspace_tmp_path / "results",
-        decoder=lambda _path: _samples(),
-        engine=_engine_calls([]),
-    )
-
-
-def test_invalid_workspace_without_manifest_is_rebuilt(
-    workspace_tmp_path: Path,
-) -> None:
-    audio = workspace_tmp_path / "audio.bin"
-    audio.write_bytes(b"audio")
-    calls: list[int] = []
-    kwargs = {
-        "provider": "cohere-nano",
-        "results_dir": workspace_tmp_path / "results",
-        "decoder": lambda _path: _samples(),
-        "engine": _engine_calls(calls),
-    }
-    first = run_transcribe(audio, **kwargs).manifest_path
-    workspace_path = first.parent / "workspace" / "result.json"
-    workspace_path.write_text("{", encoding="utf-8")
-    first.unlink()
-    (first.parent / "transcript.json").unlink()
-
-    rebuilt = run_transcribe(audio, **kwargs).manifest_path
-
-    assert rebuilt == first
-    assert calls == [1, 1]
-    load_result(rebuilt)
-
-
-def test_missing_public_artifact_is_rebuilt_without_inference(
-    workspace_tmp_path: Path,
-) -> None:
-    audio = workspace_tmp_path / "audio.bin"
-    audio.write_bytes(b"audio")
-    calls: list[int] = []
-    kwargs = {
-        "provider": "cohere-nano",
-        "results_dir": workspace_tmp_path / "results",
-        "decoder": lambda _path: _samples(),
-        "engine": _engine_calls(calls),
-    }
-    manifest_path = run_transcribe(audio, **kwargs).manifest_path
-    original_manifest = manifest_path.read_bytes()
-    (manifest_path.parent / "transcript.json").unlink()
-
-    assert run_transcribe(audio, **kwargs).manifest_path == manifest_path
-    assert calls == [1]
-    assert manifest_path.read_bytes() == original_manifest
-    load_result(manifest_path)
-
-
-def test_workspace_without_current_fields_is_rejected(
-    workspace_tmp_path: Path,
-) -> None:
-    result_dir = workspace_tmp_path / "result"
-    workspace_path = result_dir / "workspace" / "result.json"
-    audio_id = "a" * 64
-    canonical_request = resolved_request("cohere-nano")
-    config_digest = canonical_sha256(canonical_request)
-    write_json_atomic(
-        workspace_path,
-        {
-            "schema_version": 1,
-            "plan": {
-                "source": {"sample_count": 16_000, "sample_rate": 16_000},
-                "provider_request": {
-                    "provider": "cohere-nano",
-                    "language": "zh",
-                },
-            },
-            "text": "原文。",
-            "words": [
-                {"text": "原文", "start": 0.0, "end": 0.5, "probability": None},
-                {"text": "。", "start": 0.5, "end": 0.6, "probability": None},
-            ],
-            "segments": [],
-        },
-    )
-    (result_dir / "transcribe.log").write_text("test\n", encoding="utf-8")
-
-    with pytest.raises(ResultValidationError, match="Invalid workspace result"):
-        publish_result(
-            result_dir,
-            audio={
-                "id": audio_id,
-                "size": 10,
-                "sample_count": 16_000,
-                "sample_rate": 16_000,
-                "duration": 1.0,
-            },
-            request={"config_digest": config_digest, **canonical_request},
-        )
-
-
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda workspace: workspace.__setitem__("extra", True),
-        lambda workspace: workspace.__setitem__("audio_id", "b" * 64),
-        lambda workspace: workspace.__setitem__("config_digest", "c" * 64),
-        lambda workspace: workspace.__setitem__("duration", "1.0"),
-        lambda workspace: workspace.__setitem__("duration", 2.0),
-        lambda workspace: workspace.__setitem__("provider", 1),
-        lambda workspace: workspace.__setitem__("provider", "cohere"),
-        lambda workspace: workspace.__setitem__("language", []),
-        lambda workspace: workspace.__setitem__("language", "invalid"),
-        lambda workspace: workspace["items"][0].__setitem__("extra", True),
-        lambda workspace: workspace["items"][0].__setitem__("start", "0.0"),
-        lambda workspace: workspace["items"][0].__setitem__("end", 0.0),
-        lambda workspace: workspace["items"][0].__setitem__("probability", True),
-    ],
-)
-def test_publication_rejects_corrupt_workspace_shape_and_types(
-    workspace_tmp_path: Path,
-    mutate,
-) -> None:
-    result_dir = workspace_tmp_path / "result"
-    audio, request = _publication_inputs(result_dir)
-    workspace_path = result_dir / "workspace" / "result.json"
-    workspace = read_json(workspace_path)
-    mutate(workspace)
-    write_json_atomic(workspace_path, workspace)
-
-    with pytest.raises(ResultValidationError, match="Invalid workspace result"):
-        publish_result(result_dir, audio=audio, request=request)
-
-    assert not (result_dir / "manifest.json").exists()
-
-
-def test_publication_rejects_cohere_probability_in_workspace(
-    workspace_tmp_path: Path,
-) -> None:
-    result_dir = workspace_tmp_path / "result"
-    audio, request = _publication_inputs(result_dir, provider="cohere")
-    workspace_path = result_dir / "workspace" / "result.json"
-    workspace = read_json(workspace_path)
-    workspace["items"][0]["probability"] = 0.9
-    write_json_atomic(workspace_path, workspace)
-
-    with pytest.raises(ResultValidationError, match="Invalid workspace result"):
-        publish_result(result_dir, audio=audio, request=request)
-
-
-def test_candidate_validation_failure_never_publishes_manifest(
-    workspace_tmp_path: Path,
-) -> None:
-    result_dir = workspace_tmp_path / "result"
-    audio, request = _publication_inputs(result_dir)
-    request.pop("alignment_policy")
-    request["config_digest"] = canonical_sha256(
-        {key: value for key, value in request.items() if key != "config_digest"}
-    )
-    workspace_path = result_dir / "workspace" / "result.json"
-    workspace = read_json(workspace_path)
-    workspace["config_digest"] = request["config_digest"]
-    write_json_atomic(workspace_path, workspace)
-
-    with pytest.raises(ResultValidationError, match="alignment_policy"):
-        publish_result(result_dir, audio=audio, request=request)
-
-    assert not (result_dir / "manifest.json").exists()
-    assert not (result_dir / "transcript.json").exists()
-    assert not list(result_dir.glob(".publication-*"))
+    loaded = load_result(manifest_path)
+    assert loaded.transcript["segments"][0]["end"] == duration
+    assert loaded.transcript["items"][0]["end"] == duration
 
 
 def test_existing_complete_manifest_is_never_overwritten(
     workspace_tmp_path: Path,
 ) -> None:
     result_dir = workspace_tmp_path / "result"
-    audio, request = _publication_inputs(result_dir)
-    manifest_path = publish_result(result_dir, audio=audio, request=request)
+    audio, request, alignment = _publication_inputs()
+    manifest_path = publish_result(
+        result_dir, audio=audio, request=request, alignment=alignment, language="en"
+    )
     before = {
         path.name: path.read_bytes() for path in result_dir.iterdir() if path.is_file()
     }
 
     with pytest.raises(ResultValidationError, match="already exists"):
-        publish_result(result_dir, audio=audio, request=request)
+        publish_result(
+            result_dir, audio=audio, request=request, alignment=alignment, language="en"
+        )
 
     assert {
         path.name: path.read_bytes() for path in result_dir.iterdir() if path.is_file()
     } == before
     load_result(manifest_path)
-
-
-def test_recovery_republishes_workspace_that_changes_published_digest(
-    workspace_tmp_path: Path,
-) -> None:
-    audio = workspace_tmp_path / "audio.bin"
-    audio.write_bytes(b"audio")
-    kwargs = {
-        "provider": "cohere-nano",
-        "results_dir": workspace_tmp_path / "results",
-        "decoder": lambda _path: _samples(),
-        "engine": _engine_calls([]),
-    }
-    manifest_path = run_transcribe(audio, **kwargs).manifest_path
-    original = load_result(manifest_path)
-    workspace_path = manifest_path.parent / "workspace" / "result.json"
-    workspace = read_json(workspace_path)
-    workspace["text"] = "再见。"
-    workspace["items"] = [
-        {"text": "再见", "start": 0.0, "end": 0.5, "probability": None},
-        {"text": "。", "start": 0.5, "end": 0.6, "probability": None},
-    ]
-    write_json_atomic(workspace_path, workspace)
-    (manifest_path.parent / "transcript.json").unlink()
-
-    assert run_transcribe(audio, **kwargs).manifest_path == manifest_path
-    result = load_result(manifest_path)
-    assert result.manifest["audio"] == original.manifest["audio"]
-    assert result.manifest["request"] == original.manifest["request"]
-    assert result.manifest["artifact_sha256"] != original.manifest["artifact_sha256"]
-    assert result.transcript["segments"][0]["text"] == "再见。"
-    log = (manifest_path.parent / "transcribe.log").read_text(encoding="utf-8")
-    assert "WARNING" in log
-    assert original.manifest["artifact_sha256"]["transcript"] in log
-    assert result.manifest["artifact_sha256"]["transcript"] in log
-    assert "再见" not in log and "你好" not in log
-
-
-@pytest.mark.parametrize("identity_field", ["audio_id", "config_digest"])
-def test_recovery_rejects_workspace_with_wrong_identity(
-    workspace_tmp_path: Path,
-    identity_field: str,
-) -> None:
-    result_dir = workspace_tmp_path / "result"
-    audio, request = _publication_inputs(result_dir)
-    manifest_path = publish_result(result_dir, audio=audio, request=request)
-    workspace_path = result_dir / "workspace" / "result.json"
-    workspace = read_json(workspace_path)
-    workspace[identity_field] = "f" * 64
-    write_json_atomic(workspace_path, workspace)
-    (result_dir / "transcript.json").unlink()
-
-    with pytest.raises(ResultValidationError, match="Invalid workspace result"):
-        publish_result(result_dir, audio=audio, request=request, replace_existing=True)
-
-    assert manifest_path.is_file()
 
 
 def test_empty_result_never_publishes_complete_manifest(
@@ -922,102 +399,37 @@ def test_fake_engine_uses_provider_acceptance_boundary(
     assert log_text.count("action=reconcile merged_zero_duration=1") == 1
 
 
-def test_workspace_preserves_unicode_text_and_items(workspace_tmp_path: Path) -> None:
-    workspace_path = workspace_tmp_path / "result.json"
-
-    write_workspace_result(
-        workspace_path,
-        audio_id="a" * 64,
-        config_digest="b" * 64,
-        text="Ａ臺灣㍿。",
-        items=[AlignmentItem("Ａ臺灣㍿。", 0.0, 0.5, None)],
-        duration=1.0,
-        provider="cohere-nano",
+def test_unicode_and_traditional_characters_preserved(workspace_tmp_path: Path) -> None:
+    result_dir = workspace_tmp_path / "result"
+    audio, request, _ = _publication_inputs()
+    manifest_path = publish_result(
+        result_dir,
+        audio=audio,
+        request=request,
+        alignment=AlignedTranscript(
+            "Ａ臺灣彷彿。",
+            (
+                AlignmentItem("Ａ臺灣", 0.0, 0.2, None),
+                AlignmentItem("彷", 0.2, 0.3, None),
+                AlignmentItem("彿", 0.3, 0.5, None),
+            ),
+        ),
+        language="zh",
     )
-
-    workspace = read_json(workspace_path)
-    assert workspace["audio_id"] == "a" * 64
-    assert workspace["config_digest"] == "b" * 64
-    assert "schema_version" not in workspace
-    assert workspace["language"] == "zh"
-    assert workspace["text"] == "Ａ臺灣㍿。"
-    assert workspace["items"][0]["text"] == "Ａ臺灣㍿。"
+    transcript = load_result(manifest_path).transcript
+    assert transcript["segments"][0]["text"] == "Ａ臺灣彷彿。"
+    assert [item["text"] for item in transcript["items"]] == ["Ａ臺灣", "彷", "彿"]
 
 
-def test_workspace_preserves_traditional_characters_across_items(
-    workspace_tmp_path: Path,
-) -> None:
-    workspace_path = workspace_tmp_path / "result.json"
-
-    write_workspace_result(
-        workspace_path,
-        audio_id="a" * 64,
-        config_digest="b" * 64,
-        text="彷彿",
-        items=[
-            AlignmentItem("彷", 0.0, 0.2, None),
-            AlignmentItem("彿", 0.2, 0.5, None),
-        ],
-        duration=1.0,
-        provider="cohere-nano",
-    )
-
-    assert read_json(workspace_path)["items"] == [
-        {"text": "彷", "start": 0.0, "end": 0.2, "probability": None},
-        {"text": "彿", "start": 0.2, "end": 0.5, "probability": None},
-    ]
-
-
-def test_cache_hit_and_workspace_recovery_avoid_duplicate_manifest_and_workspace_reads(
-    workspace_tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import audio_transcribe_contract._loader as contract_loader
-
-    import scripts.artifacts as artifacts_mod
-    from scripts import pipeline
-
-    audio = workspace_tmp_path / "audio.bin"
-    audio.write_bytes(b"audio")
-    kwargs = {
-        "provider": "cohere-nano",
-        "results_dir": workspace_tmp_path / "results",
-        "decoder": lambda _path: _samples(),
-        "engine": _engine_calls([]),
-    }
-    manifest_path = run_transcribe(audio, **kwargs).manifest_path
-
-    # 1. Cache hit: manifest loaded once, workspace never loaded.
-    manifest_paths: list[Path] = []
-    workspace_loads = 0
-    real_load_manifest = contract_loader.load_manifest
-    real_load_workspace = artifacts_mod.load_workspace_result
-
-    def count_manifest(path):
-        manifest_paths.append(Path(path).resolve())
-        return real_load_manifest(path)
-
-    def count_workspace(*args, **kwargs):
-        nonlocal workspace_loads
-        workspace_loads += 1
-        return real_load_workspace(*args, **kwargs)
-
-    monkeypatch.setattr(contract_loader, "load_manifest", count_manifest)
-    monkeypatch.setattr(artifacts_mod, "load_manifest", count_manifest)
-    monkeypatch.setattr(artifacts_mod, "load_workspace_result", count_workspace)
-    monkeypatch.setattr(pipeline, "load_workspace_result", count_workspace)
-
-    assert run_transcribe(audio, **kwargs).manifest_path == manifest_path
-    assert manifest_paths == [manifest_path]
-    assert workspace_loads == 0
-
-    # 2. Recovery from valid workspace when body is damaged:
-    # existing manifest loaded once (plus staged candidate validation),
-    # workspace validated once.
-    (manifest_path.parent / "transcript.json").write_bytes(b"damaged")
-    manifest_paths.clear()
-    workspace_loads = 0
-    assert run_transcribe(audio, **kwargs).manifest_path == manifest_path
-    assert manifest_paths.count(manifest_path) == 1
-    assert workspace_loads == 1
-    load_result(manifest_path)
+def test_publish_rejects_non_null_probability(workspace_tmp_path: Path) -> None:
+    result_dir = workspace_tmp_path / "result"
+    audio, request, _ = _publication_inputs(provider="cohere")
+    with pytest.raises(ResultValidationError, match="null probability"):
+        publish_result(
+            result_dir,
+            audio=audio,
+            request=request,
+            alignment=AlignedTranscript("ok", (AlignmentItem("ok", 0.0, 0.5, 0.9),)),
+            language="en",
+        )
+    assert not (result_dir / "manifest.json").exists()

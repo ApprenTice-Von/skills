@@ -8,7 +8,7 @@ from typing import Any
 
 _NORMALIZATION_FORM = "NFKC"
 COMPARISON_POLICY = {
-    "wall_time": "worker round trip including WAV header lookup and transcription, without a configuration decode",
+    "wall_time": "in-process run timing including WAV header lookup and transcription",
     "text_normalization": {"unicode_normalization": _NORMALIZATION_FORM},
     "zh_units": "remove Unicode whitespace and punctuation after NFKC",
     "en_units": "Unicode words after NFKC and casefold; preserve internal ' and ’",

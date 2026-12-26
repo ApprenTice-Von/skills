@@ -7,8 +7,6 @@ dependencies = [
     "av>=18.0.0",
     "huggingface-hub",
     "transformers @ https://github.com/huggingface/transformers/archive/7e9e270f4cc745639346a7a334924d672c1866fd.zip",
-    "librosa",
-    "soundfile",
     "numpy",
     "lingua-language-detector==2.2.0",
 ]

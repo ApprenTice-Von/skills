@@ -10,7 +10,7 @@ import pytest
 from benchmark import runner as benchmark
 from scripts import transcribe
 from scripts.asr.alignment import AlignedTranscript, AlignmentItem
-from scripts.process_logging import filtered_log_messages
+from scripts.transcribe import filtered_log_messages
 
 pytestmark = pytest.mark.usefixtures("installed_models")
 

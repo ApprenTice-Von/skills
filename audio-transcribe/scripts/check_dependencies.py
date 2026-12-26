@@ -11,17 +11,16 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from scripts.asr.cohere import pinned_transformers
 from scripts.dependency_policy import (
     BASE_IMPORTS,
     COHERE_IMPORTS,
-    PYTORCH_PROBE,
     TORCH_IMPORTS,
     parse_pytorch_probe,
     supports_cohere,
 )
-from scripts.import_compat import probe_statement
+from scripts.io_utils import write_json_atomic
 from scripts.model_identity import (
     MODEL_FILES,
     MODEL_REVISIONS,
@@ -29,16 +28,63 @@ from scripts.model_identity import (
     validate_installation,
 )
 from scripts.process_logging import (
-    LoggingSession,
+    FilesystemFailure,
+    configure_file_logging,
     filesystem_cli,
     get_logger,
-    publish_check_report,
 )
 from scripts.runtime_paths import RuntimePaths, add_data_dir_argument
 
 SKILL_NAME = "audio-transcribe"
 CPU_SYNC_COMMAND = "uv sync --python 3.12 --no-dev --extra cpu"
 CUDA_SYNC_COMMAND = "uv sync --python 3.12 --no-dev --extra cuda"
+ALL_PROBE_MODULES = BASE_IMPORTS + TORCH_IMPORTS + COHERE_IMPORTS
+
+ENVIRONMENT_PROBE_SCRIPT = f"""
+import json
+import traceback
+from importlib import import_module
+from scripts.import_compat import describe_import_error
+
+modules = {{}}
+for name in {ALL_PROBE_MODULES!r}:
+    try:
+        import_module(name)
+        if name == "audio_transcribe_contract":
+            from scripts.dependency_policy import verify_contract
+            verify_contract()
+        modules[name] = {{"ok": True, "actual": "importable"}}
+    except Exception as exc:
+        modules[name] = {{"ok": False, "error": describe_import_error(name, exc)}}
+        traceback.print_exc()
+
+pytorch = {{"ok": False, "info": {{}}, "error": "torch import failed"}}
+if modules.get("torch", {{}}).get("ok"):
+    try:
+        from scripts.dependency_policy import pytorch_capabilities
+        pytorch = {{"ok": True, "info": pytorch_capabilities(), "error": ""}}
+    except Exception as exc:
+        pytorch = {{"ok": False, "info": {{}}, "error": f"{{type(exc).__name__}}: {{exc}}"}}
+        traceback.print_exc()
+
+transformers_pinned = False
+if modules.get("transformers", {{}}).get("ok"):
+    try:
+        from scripts.asr.cohere import pinned_transformers
+        transformers_pinned = bool(pinned_transformers())
+    except Exception:
+        traceback.print_exc()
+
+print(
+    json.dumps(
+        {{
+            "modules": modules,
+            "pytorch": pytorch,
+            "transformers_pinned": transformers_pinned,
+        }}
+    )
+)
+"""
 
 
 def item(
@@ -73,39 +119,69 @@ def run_command(command: list[str]) -> tuple[int, str, str]:
         return 1, "", f"{type(exc).__name__}: {exc}"
 
 
-def check_module_import(module: str) -> tuple[bool, str, str]:
-    """Import one dependency in a clean interpreter process."""
-    return check_import_sequence((module,))
-
-
-def check_import_sequence(modules: tuple[str, ...]) -> tuple[bool, str, str]:
-    code, stdout, stderr = run_command([sys.executable, "-c", probe_statement(modules)])
+def probe_environment() -> dict[str, Any]:
+    """Probe all imports, PyTorch/CUDA capabilities, and transformers commit in one subprocess."""
+    code, stdout, stderr = run_command([sys.executable, "-c", ENVIRONMENT_PROBE_SCRIPT])
     if stderr:
         logging.getLogger("audio_transcribe.dependency_probe").debug("%s", stderr)
+    failure_message = (
+        f"Probe process failed or returned invalid output: {stderr or stdout}"
+    )
+    if code != 0:
+        return _failed_probe(failure_message)
     try:
         payload = json.loads(stdout.splitlines()[-1])
-        if not isinstance(payload, dict):
-            raise ValueError("Import probe must return an object")
-        actual = payload.get("error", payload.get("result", "invalid probe output"))
-        if not isinstance(actual, str) or not (
-            "error" in payload or "result" in payload
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("modules"), dict)
+            or not isinstance(payload.get("pytorch"), dict)
+            or not isinstance(payload.get("transformers_pinned"), bool)
         ):
-            raise ValueError("Import probe must return a result or error string")
+            raise ValueError("Invalid environment probe payload")
+        modules: dict[str, dict[str, Any]] = {}
+        for name in ALL_PROBE_MODULES:
+            entry = payload["modules"].get(name)
+            if not isinstance(entry, dict) or not isinstance(entry.get("ok"), bool):
+                raise ValueError(f"Missing probe result for {name}")
+            if entry["ok"]:
+                actual = entry.get("actual", "importable")
+                if not isinstance(actual, str):
+                    raise ValueError(f"Invalid actual value for {name}")
+                modules[name] = {"ok": True, "actual": actual, "error": ""}
+            else:
+                error = entry.get("error")
+                if not isinstance(error, str) or not error:
+                    raise ValueError(f"Invalid error value for {name}")
+                modules[name] = {"ok": False, "actual": error, "error": error}
+        raw_pytorch = payload["pytorch"]
+        if not isinstance(raw_pytorch.get("ok"), bool):
+            raise ValueError("Invalid pytorch probe status")
+        if raw_pytorch["ok"]:
+            pytorch_info = parse_pytorch_probe(json.dumps(raw_pytorch.get("info")))
+            pytorch = {"ok": True, "info": pytorch_info, "error": ""}
+        else:
+            pytorch_error = raw_pytorch.get("error")
+            if not isinstance(pytorch_error, str):
+                raise ValueError("Invalid pytorch probe error")
+            pytorch = {"ok": False, "info": {}, "error": pytorch_error}
+        return {
+            "modules": modules,
+            "pytorch": pytorch,
+            "transformers_pinned": payload["transformers_pinned"],
+        }
     except (IndexError, ValueError):
-        actual = f"Probe process failed or returned invalid output: {stderr or stdout}"
-        return False, actual, actual
-    return code == 0, actual, "" if code == 0 else actual
+        return _failed_probe(failure_message)
 
 
-def check_pytorch_build() -> tuple[bool, dict[str, str | bool | None], str]:
-    """Inspect the PyTorch build and GPU runtime in a clean interpreter process."""
-    code, stdout, stderr = run_command([sys.executable, "-c", PYTORCH_PROBE])
-    if code != 0:
-        return False, {}, (stderr or stdout)[:300]
-    try:
-        return True, parse_pytorch_probe(stdout), ""
-    except ValueError as exc:
-        return False, {}, str(exc)
+def _failed_probe(message: str) -> dict[str, Any]:
+    return {
+        "modules": {
+            name: {"ok": False, "actual": message, "error": message}
+            for name in ALL_PROBE_MODULES
+        },
+        "pytorch": {"ok": False, "info": {}, "error": message},
+        "transformers_pinned": False,
+    }
 
 
 def dependency_sync_fix(probe_ok: bool, probe: dict[str, str | bool | None]) -> str:
@@ -292,8 +368,13 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
             "Use the Skill .venv Python 3.12.",
         )
     )
-    pytorch_ok, pytorch, pytorch_error = check_pytorch_build()
+
+    probe = probe_environment()
+    pytorch_ok = probe["pytorch"]["ok"]
+    pytorch = probe["pytorch"]["info"]
+    pytorch_error = probe["pytorch"]["error"]
     sync_fix = dependency_sync_fix(pytorch_ok, pytorch)
+
     if uv and (root / "uv.lock").is_file():
         code, out, err = run_command([uv, "pip", "check", "--python", str(python)])
         checks.append(
@@ -322,15 +403,15 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
 
     import_status: dict[str, bool] = {}
     for module in BASE_IMPORTS + TORCH_IMPORTS:
-        imported_ok, actual, stderr = check_module_import(module)
-        if imported_ok:
+        result = probe["modules"][module]
+        if result["ok"]:
             import_status[module] = True
             checks.append(
                 item(
                     f"import:{module}",
                     "pass",
                     "module imports",
-                    actual,
+                    result["actual"],
                     "Module imported successfully.",
                 )
             )
@@ -341,11 +422,12 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
                     f"import:{module}",
                     "fail",
                     "module imports",
-                    actual or "import failed",
-                    stderr or actual,
+                    result["actual"] or "import failed",
+                    result["error"] or result["actual"],
                     sync_fix,
                 )
             )
+
     installed = {}
     for name, identity in MODEL_REVISIONS.items():
         check = model_check(
@@ -356,20 +438,38 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
         )
         installed[name] = check["status"] == "pass"
         checks.append(check)
-    combined_ok, actual, error = check_import_sequence(TORCH_IMPORTS + COHERE_IMPORTS)
-    if combined_ok and not pinned_transformers():
+
+    failed_cohere = next(
+        (
+            probe["modules"][name]
+            for name in TORCH_IMPORTS + COHERE_IMPORTS
+            if not probe["modules"][name]["ok"]
+        ),
+        None,
+    )
+    if failed_cohere is not None:
         combined_ok = False
-        error = "Transformers revision mismatch."
+        cohere_actual = failed_cohere["actual"]
+        cohere_error = failed_cohere["error"]
+    elif not probe["transformers_pinned"]:
+        combined_ok = False
+        cohere_actual = "importable"
+        cohere_error = "Transformers revision mismatch."
+    else:
+        combined_ok = True
+        cohere_actual = "importable"
+        cohere_error = ""
     checks.append(
         item(
             "cohere:imports",
             "pass" if combined_ok else "fail",
             "Pinned Cohere runtime",
-            actual,
-            error or "Combined imports succeeded.",
+            cohere_actual,
+            cohere_error or "Combined imports succeeded.",
             sync_fix,
         )
     )
+
     pytorch_check_items, cuda_ready = pytorch_checks(pytorch_ok, pytorch, pytorch_error)
     checks.extend(pytorch_check_items)
     providers = provider_readiness(
@@ -411,6 +511,21 @@ def run_check(root: Path | None = None) -> dict[str, Any]:
     }
 
 
+def _publish_check_report(report: dict[str, Any], path: Path, log_path: Path) -> None:
+    report["logs"] = {"report": str(path), "log": str(log_path)}
+    try:
+        write_json_atomic(path, report)
+    except OSError as exc:
+        failure = FilesystemFailure("publish check report", path, exc)
+        get_logger(__name__).error("Process failed: %s", failure, exc_info=failure)
+        print(f"Error: {failure}\nFull log: {log_path}", file=sys.stderr)
+        raise _ReportPublishError(failure) from exc
+
+
+class _ReportPublishError(RuntimeError):
+    pass
+
+
 @filesystem_cli
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -422,12 +537,15 @@ def main(argv: list[str] | None = None) -> int:
     paths = RuntimePaths.resolve(args.data_dir, root=args.root)
     paths.configure_uv(os.environ)
     logs_dir = paths.logs_dir
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    stamp = f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid4().hex[:6]}"
     json_path = logs_dir / f"dependency-check-{stamp}.json"
     log_path = logs_dir / f"dependency-check-{stamp}.log"
-    with LoggingSession(log_path):
+    with configure_file_logging(log_path):
         report = run_check(args.root)
-        publish_check_report(report, json_path, log_path)
+        try:
+            _publish_check_report(report, json_path, log_path)
+        except _ReportPublishError:
+            return 1
         check_lines = [
             f"[{check['status'].upper()}] {check['id']}: {check['message']}"
             for check in report["checks"]

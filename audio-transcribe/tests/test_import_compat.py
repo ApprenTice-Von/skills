@@ -1,23 +1,18 @@
+import importlib.util
+import json
+
 import pytest
 
 from scripts import check_dependencies, import_compat
-from scripts.dependency_policy import COHERE_IMPORTS, TORCH_IMPORTS
 
 
-@pytest.mark.parametrize(
-    "name,category",
-    [
-        ("transformers", "required-dependency-missing"),
-        ("k2", "optional-module/compatibility"),
-    ],
-)
-def test_missing_dependency_diagnostics(name, category):
-    missing = ModuleNotFoundError("missing dependency", name=name)
+def test_missing_dependency_diagnostics():
+    missing = ModuleNotFoundError("missing dependency", name="transformers")
     failure = ImportError("lazy import failed")
     failure.__cause__ = missing
     diagnostic = import_compat.describe_import_error("transformers", failure)
-    assert f"missing_module={name}" in diagnostic
-    assert category in diagnostic
+    assert "missing_module=transformers" in diagnostic
+    assert "required-dependency-missing" in diagnostic
     assert "ImportError" in diagnostic and "ModuleNotFoundError" in diagnostic
 
 
@@ -27,35 +22,41 @@ def test_process_launch_failure_is_not_reported_as_missing_package(monkeypatch):
         "run_command",
         lambda command: (1, "", "PermissionError: denied"),
     )
-    ok, actual, error = check_dependencies.check_import_sequence(("transformers",))
-    assert not ok
-    assert "Probe process failed" in actual
-    assert "PermissionError" in error
-    assert "required-dependency-missing" not in error
+    probe = check_dependencies.probe_environment()
+    entry = probe["modules"]["transformers"]
+    assert not entry["ok"]
+    assert "Probe process failed" in entry["actual"]
+    assert "PermissionError" in entry["error"]
+    assert "required-dependency-missing" not in entry["error"]
 
 
-def test_combined_failure_blocks_both_providers(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        check_dependencies, "check_module_import", lambda name: (True, "importable", "")
-    )
+def test_cohere_import_failure_blocks_both_providers(monkeypatch, tmp_path):
+    modules = {
+        name: {"ok": True, "actual": "importable", "error": ""}
+        for name in check_dependencies.ALL_PROBE_MODULES
+    }
+    modules["transformers"] = {
+        "ok": False,
+        "actual": "import conflict",
+        "error": "import conflict",
+    }
     monkeypatch.setattr(
         check_dependencies,
-        "check_import_sequence",
-        lambda names: (False, "import conflict", "import conflict"),
-    )
-    monkeypatch.setattr(
-        check_dependencies,
-        "check_pytorch_build",
-        lambda: (
-            True,
-            {
-                "version": "2",
-                "cuda_build": "12.6",
-                "cuda_available": True,
-                "bf16_supported": True,
+        "probe_environment",
+        lambda: {
+            "modules": modules,
+            "pytorch": {
+                "ok": True,
+                "info": {
+                    "version": "2",
+                    "cuda_build": "12.6",
+                    "cuda_available": True,
+                    "bf16_supported": True,
+                },
+                "error": "",
             },
-            "",
-        ),
+            "transformers_pinned": True,
+        },
     )
     monkeypatch.setattr(
         check_dependencies,
@@ -69,34 +70,46 @@ def test_combined_failure_blocks_both_providers(monkeypatch, tmp_path):
     assert report["providers"]["cohere-nano"]["status"] == "not_ready"
 
 
-def test_real_continuous_import_in_existing_cohere_environment():
-    import importlib.util
-
+def test_real_single_process_probe_in_existing_cohere_environment():
     if importlib.util.find_spec("transformers") is None:
         pytest.skip("Cohere dependencies are not installed")
-    ok, actual, error = check_dependencies.check_import_sequence(
-        TORCH_IMPORTS + COHERE_IMPORTS
-    )
-    assert ok, error
-    assert actual == "importable"
+    probe = check_dependencies.probe_environment()
+    for name, entry in probe["modules"].items():
+        assert entry["ok"], f"{name}: {entry['error']}"
+    assert probe["pytorch"]["ok"]
+    assert probe["transformers_pinned"] is True
 
 
 def test_probe_logs_complete_traceback_and_retains_original_diagnostic(
     monkeypatch, caplog
 ):
-    import json
-
-    diagnostic = "importing=transformers; ImportError: conflict; missing_module=k2"
-    traceback = "Traceback (most recent call last):\n" + "context\n" * 100 + diagnostic
+    diagnostic = "importing=transformers; ImportError: conflict"
+    traceback_text = (
+        "Traceback (most recent call last):\n" + "context\n" * 20 + diagnostic
+    )
+    payload = {
+        "modules": {
+            name: (
+                {"ok": False, "error": diagnostic}
+                if name == "transformers"
+                else {"ok": True, "actual": "importable"}
+            )
+            for name in check_dependencies.ALL_PROBE_MODULES
+        },
+        "pytorch": {"ok": False, "info": {}, "error": "torch failed"},
+        "transformers_pinned": False,
+    }
     monkeypatch.setattr(
         check_dependencies,
         "run_command",
-        lambda command: (1, json.dumps({"error": diagnostic}), traceback),
+        lambda command: (0, json.dumps(payload), traceback_text),
     )
     with caplog.at_level("DEBUG", logger="audio_transcribe.dependency_probe"):
-        ok, actual, error = check_dependencies.check_import_sequence(("transformers",))
-    assert not ok and actual == error == diagnostic
-    assert traceback in caplog.text
+        probe = check_dependencies.probe_environment()
+    entry = probe["modules"]["transformers"]
+    assert not entry["ok"]
+    assert entry["actual"] == entry["error"] == diagnostic
+    assert traceback_text in caplog.text
 
 
 def test_import_error_with_module_name_is_not_a_missing_dependency():
@@ -107,11 +120,11 @@ def test_import_error_with_module_name_is_not_a_missing_dependency():
     assert "changed_api" in diagnostic
 
 
-@pytest.mark.parametrize("payload", ["[]", "{}", '{"result": false}', "not JSON"])
+@pytest.mark.parametrize("payload", ["[]", "{}", '{"modules": {}}', "not JSON"])
 def test_invalid_probe_output_is_not_ready(monkeypatch, payload):
     monkeypatch.setattr(
         check_dependencies, "run_command", lambda command: (0, payload, "")
     )
-    ok, _, error = check_dependencies.check_import_sequence(("transformers",))
-    assert not ok
-    assert "invalid output" in error
+    probe = check_dependencies.probe_environment()
+    assert not probe["modules"]["transformers"]["ok"]
+    assert "invalid output" in probe["modules"]["transformers"]["error"]

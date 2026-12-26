@@ -34,43 +34,48 @@ def test_runtime_paths_precedence_and_invocation_snapshot(tmp_path, monkeypatch)
     assert not paths.data_dir.exists()
 
 
-@pytest.mark.parametrize("operation", ["mkdir", "open", "capture"])
+def test_configure_file_logging_captures_warnings_and_restores_state(tmp_path):
+    logger = logs.get_logger()
+    warnings_logger = logging.getLogger("py.warnings")
+    state = (list(logger.handlers), logger.level, logger.propagate)
+    warning_state = (list(warnings_logger.handlers), warnings_logger.propagate)
+    log_path = tmp_path / ".cache" / "logs" / "session.log"
+
+    with logs.configure_file_logging(log_path):
+        warnings.warn("runtime warning sample", UserWarning, stacklevel=1)
+
+    assert (list(logger.handlers), logger.level, logger.propagate) == state
+    assert (list(warnings_logger.handlers), warnings_logger.propagate) == warning_state
+    assert "runtime warning sample" in log_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("operation", ["mkdir", "open"])
 def test_log_start_failure_restores_all_logger_state(tmp_path, monkeypatch, operation):
     logger = logs.get_logger()
     state = (list(logger.handlers), logger.level, logger.propagate, logger.disabled)
-    warning_hook = warnings.showwarning
     warning_logger = logging.getLogger("py.warnings")
     warning_handlers = list(warning_logger.handlers)
     path = tmp_path / ".cache" / "logs" / "failure.log"
-    session = logs.LoggingSession(path)
 
     def deny(*args, **kwargs):
         raise PermissionError(errno.EACCES, "permission denied", str(path))
 
     if operation == "mkdir":
         monkeypatch.setattr(Path, "mkdir", deny)
-    elif operation == "open":
-        monkeypatch.setattr(logging, "FileHandler", deny)
     else:
-        original_capture = session.capture_logger
+        monkeypatch.setattr(logging, "FileHandler", deny)
 
-        def fail_capture(name):
-            original_capture(name)
-            deny()
+    with pytest.raises(OSError, match="log not created"):
+        with logs.configure_file_logging(path):
+            pass
 
-        monkeypatch.setattr(session, "capture_logger", fail_capture)
-    with pytest.raises(OSError):
-        session.start()
     assert (
         list(logger.handlers),
         logger.level,
         logger.propagate,
         logger.disabled,
     ) == state
-    assert warnings.showwarning is warning_hook
     assert warning_logger.handlers == warning_handlers
-    assert logs.LoggingSession.current() is None
-    # 部分初始化创建了文件时也不得留下打开的句柄。
     if path.exists():
         path.unlink()
 
@@ -84,13 +89,13 @@ def test_cli_stops_before_business_when_log_cannot_start(
     def deny(*args, **kwargs):
         raise PermissionError(errno.EACCES, "permission denied")
 
-    monkeypatch.setattr(logs.LoggingSession, "_make_file_handler", deny)
+    monkeypatch.setattr(logging, "FileHandler", deny)
 
     def unexpected(*args, **kwargs):
         pytest.fail("business or dependency installation ran after log startup failure")
 
     monkeypatch.setattr(check_dependencies, "run_check", unexpected)
-    monkeypatch.setattr(logs.ProcessLogger, "run", unexpected)
+    monkeypatch.setattr(bootstrap, "run_logged", unexpected)
     main = check_dependencies.main if entry == "check" else bootstrap.main
     assert main(["--data-dir", str(data_dir)]) == 1
     terminal = capsys.readouterr()
@@ -99,8 +104,6 @@ def test_cli_stops_before_business_when_log_cannot_start(
     assert "PermissionError" in terminal.err and "13" in terminal.err
     assert "log not created" in terminal.err
     assert "Full log:" not in terminal.err and "Traceback" not in terminal.err
-    assert logs.LoggingSession.current() is None
-    assert not data_dir.exists()
 
 
 @pytest.mark.parametrize("operation", ["write", "replace"])
@@ -116,20 +119,23 @@ def test_check_report_publish_failure_returns_failure_without_false_path(
         }
 
     monkeypatch.setattr(check_dependencies, "run_check", ready)
-    original_write = Path.write_text
-
-    def deny_write(path, *args, **kwargs):
-        if path.suffix == ".tmp":
-            raise PermissionError(errno.EACCES, "report denied", str(path))
-        return original_write(path, *args, **kwargs)
-
-    def deny_replace(*args, **kwargs):
-        raise PermissionError(errno.EACCES, "report denied")
 
     if operation == "write":
-        monkeypatch.setattr(Path, "write_text", deny_write)
+        monkeypatch.setattr(
+            check_dependencies,
+            "write_json_atomic",
+            lambda path, _val: (_ for _ in ()).throw(
+                PermissionError(errno.EACCES, "report denied", str(path))
+            ),
+        )
     else:
-        monkeypatch.setattr(logs.os, "replace", deny_replace)
+        monkeypatch.setattr(
+            "scripts.io_utils.os.replace",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                PermissionError(errno.EACCES, "report denied")
+            ),
+        )
+
     assert check_dependencies.main(["--data-dir", str(tmp_path)]) == 1
     terminal = capsys.readouterr()
     assert "JSON report:" not in terminal.out
@@ -139,7 +145,6 @@ def test_check_report_publish_failure_returns_failure_without_false_path(
     assert len(list((tmp_path / ".cache" / "logs").glob("*.log"))) == 1
     assert not list(tmp_path.rglob("*.json"))
     assert not list(tmp_path.rglob("*.tmp"))
-    assert logs.LoggingSession.current() is None
 
 
 def test_check_uses_writable_data_without_writing_skill_root(tmp_path, monkeypatch):
@@ -236,7 +241,6 @@ def test_transcribe_cli_results_override_keeps_log_in_data(
     def fake_run(audio, **kwargs):
         assert kwargs["results_dir"] == results.resolve()
         assert kwargs["log_path"].parent == data / ".cache" / "logs"
-        assert logs.LoggingSession.current() is not None
         return transcribe.TranscribeOutcome(results / "manifest.json")
 
     monkeypatch.setattr(transcribe, "run_transcribe", fake_run)
@@ -262,7 +266,7 @@ def test_transcribe_log_failure_does_not_decode_or_publish(
     def unexpected(*args, **kwargs):
         pytest.fail("transcription ran after log startup failure")
 
-    monkeypatch.setattr(logs.LoggingSession, "_make_file_handler", deny)
+    monkeypatch.setattr(logging, "FileHandler", deny)
     monkeypatch.setattr(transcribe, "run_transcribe", unexpected)
     assert transcribe.main(["audio.wav", "--data-dir", str(tmp_path)]) == 1
     terminal = capsys.readouterr()
@@ -272,17 +276,15 @@ def test_transcribe_log_failure_does_not_decode_or_publish(
 
 
 def test_setup_paths_move_only_data_not_environment_or_models(tmp_path):
-    from scripts.setup.environment import SetupPaths, configure_environment
-
     source = tmp_path / "source"
     data = tmp_path / "data"
-    paths = SetupPaths.from_root(source, data)
+    paths = bootstrap.SetupPaths.from_root(source, data)
     assert paths.logs_dir == data / ".cache" / "logs"
     assert paths.results_dir == data / "results"
     assert paths.models_dir == source / "models"
     assert paths.venv_dir == source / ".venv"
     environment = {}
-    configure_environment(paths, environment)
+    bootstrap.configure_environment(paths, environment)
     assert not source.exists() and not data.exists()
     assert environment["UV_CACHE_DIR"] == str(data / ".cache" / "uv")
 
