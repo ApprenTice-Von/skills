@@ -1,8 +1,8 @@
 # Skills 架构瘦身、缺陷修复与测试精简开发计划
 
-状态：进行中（待按模块分阶段实施）
+状态：已完成（2026-12-26 归档）
 
-本文档面向新会话中的开发者与 Coding Agent，提供跨 Skill 与各 Skill 的可执行改造清单、已确认的边界决策、精确文件与符号、防回归护栏及验证约定。
+本文档记录全部 5 个 Skill 的架构瘦身、缺陷修复、测试精简及最终验收结果，供后续维护查阅；当前生产行为以各 Skill 目录内的 `SKILL.md`、`README.md` 与 `references/` 为准。
 
 ## 一、仓库前提与已确认的边界决策
 
@@ -68,7 +68,7 @@
 ### 3.2 实测并移除未使用依赖 `librosa` 与 `soundfile`
 
 - **涉及文件**：`audio-transcribe/pyproject.toml`、`audio-transcribe/uv.lock`。
-- **实施方案**：先在干净隔离虚拟环境中去掉 `librosa` 与 `soundfile`，实测 Cohere 完整版与 Nano 真实推理（当前解码已完全走 PyAV + NumPy）；确认 `transformers` 无隐藏引用后从 `pyproject.toml` 移除并重锁 `uv.lock`（若实测某路径隐式依赖 `soundfile`，至少移除 `librosa` 及其 `scipy`/`scikit-learn`/`numba` 整棵依赖树）。
+- **实测与实施结论**：已在干净隔离虚拟环境（去掉 `librosa` 与 `soundfile` 重新 `uv sync --python 3.12 --no-dev --extra cuda`，确认 `librosa`/`soundfile`/`scipy` 均未安装）实测 `cohere-nano`（CPU FP32）与 `cohere`（CUDA 12.6 BF16）对真实中英文 10s 音频的完整 `run_transcribe` + `load_result` 链路，退出码均为 `0` 且正常输出分段、时间戳与语种。确认无隐藏引用后，已从 `pyproject.toml` 移除 `librosa` 与 `soundfile` 并重锁 `uv.lock`（移除含 `scipy`/`scikit-learn`/`numba`/`llvmlite` 在内的 17 个传递包）。
 
 ### 3.3 清理死代码、简化对齐与合并 `scripts/setup/`
 
@@ -159,14 +159,14 @@
   - 将 `run-codex --sandbox` 默认值改为 `None`（非 review 模式解析时再回落 `read-only`），使 `review=True` 能准确识别并拒绝用户显式传入的 `--sandbox` 及 `--image`。
   - 保留自定义 model slug 路径上的 `--effort max` 透传（不误删）。
   - `probe` 与委派执行两条 `TimeoutExpired` 路径均兼容 `bytes`/`str`/`None` 输出截断后的已产生 `stdout`/`stderr`。
-  - 将冷门上游 CLI 参数收敛为统一 `-- <extra_args>` 透传，合并 `probe_*` 与 `main()` 重复样板；实测 `agy` stdin 稳定后再决定是否统一 8000 字符双路径。
+  - 将冷门上游 CLI 参数收敛为统一 `-- <extra_args>` 透传，合并 `probe_*` 与 `main()` 重复样板；8000 字符双路径因本次在 Antigravity 会话内执行、避免递归调用 `agy -p` 与消耗额度，已保留现有安全双路径。
 
 ### 6.2 `article-format-correction`（`scripts/check_format.py`）
 
 - **修复行内公式与链接解析顺序**：重构行内代码、URL、行内公式 `$...$` 与 Markdown 链接的掩码次序，避免 `$dp[i](j)$` 被误报 `link-angle-brackets`，同时保证含 `$` 的 URL（如 `[a](https://example.com/$1)`）与链接文本中的公式不互相干扰。
 - **修复展示公式闭合与同行正文漏检**：`_collect_display_math_lines` 在 `in_block` 为真时支持行尾 `$$` 闭合；对单行 `$$...$$ 正文` 不再翻转进入永久多行块，也不再整行跳过以正常检查同行正文。
 - **修复英文句末专有名词漏报与清理死代码**：同时修正 `PROPER_NOUN_TOKEN_RE` 的主体与结尾否定前瞻，仅允许词内点号（保留 `Node.js` 与路径/文件名边界，修复 `github.`/`python.` 漏报）；删除未使用的 `CJK_RE`、`_mask_inline_code` 无用返回值 `spans` 与等价条件 `or len(stripped) == 2`。
-- **待实施前确认**：Step 9（`no-space-fullwidth`）是否要将行内代码/公式紧邻全角标点的空格（如 `` `Python` 。``）与行首结构前缀区分占位符并纳入检查。
+- **已确认并补齐 Step 9（`no-space-fullwidth`）**：通过区分内容占位符（`CONTENT_PLACEHOLDER`，覆盖行内代码、行内/单行展示公式、Markdown 链接/图片目标及裸 URL）与结构占位符（`STRUCTURAL_PLACEHOLDER`，覆盖行首 Markdown 结构前缀与 HTML 标签），将行内代码、公式、链接/图片及裸 URL 紧邻全角标点的多余空格（如 `` `Python` 。``、`「 `Python` 」`、`$x$ ，$y$`、`[示例](<url>) 。`）纳入报错，同时继续豁免行首结构前缀（`- `、`> `、`# `、`1. `）、HTML 标签与表格竖线 `|`。
 
 ---
 
@@ -188,3 +188,17 @@
    ```
 
 3. **需同步的常驻文档**：各 Skill 的 `SKILL.md`、`README.md` 与 `references/`（含 [audio-transcribe/references/ARCHITECTURE.md](../../audio-transcribe/references/ARCHITECTURE.md)、[audio-transcribe/references/ERROR-HANDLING.md](../../audio-transcribe/references/ERROR-HANDLING.md)、[audio-transcribe/benchmark/README.md](../../audio-transcribe/benchmark/README.md)、[bili-audiosummary/references/ARCHITECTURE.md](../../bili-audiosummary/references/ARCHITECTURE.md)、[bili-audiosummary/references/OPERATIONS.md](../../bili-audiosummary/references/OPERATIONS.md)、[subtitle-creator/references/ARCHITECTURE.md](../../subtitle-creator/references/ARCHITECTURE.md)、[subtitle-creator/references/SUBTITLE-RENDERING.md](../../subtitle-creator/references/SUBTITLE-RENDERING.md)、[subscription-orchestrator/README.md](../../subscription-orchestrator/README.md)）。
+
+## 八、最终验收记录（2026-12-26）
+
+全部 5 个 Skill 已完成改造、文档同步、跨 Skill `scripts/process_logging.py` 一致性核查与独立验证（均在独立 `.cache/test-runs/` 下执行并已清理，未触碰 `packages/audio-transcribe-contract/`）：
+
+| Skill | Pytest | Ruff check / format | Pyright | 备注 |
+| --- | ---: | --- | --- | --- |
+| `audio-transcribe` | 400 passed | 通过 | 0 errors | 隔离实测确认移除 `librosa`/`soundfile`；`process_logging.py` 126 行 |
+| `bili-audiosummary` | 258 passed | 通过 | 0 errors | `process_logging.py` 134 行；`test_windows_launchers.py` 压减至 10 用例 |
+| `subtitle-creator` | 272 passed | 通过 | 0 errors | `process_logging.py` 95 行；保留等长快速路径与稀疏确定切点 |
+| `subscription-orchestrator` | 38 passed | 通过 | 0 errors | 5 处调用点统一屏蔽计费 Key；保留 8000 字符安全双路径 |
+| `article-format-correction` | 15 passed | 通过 | 0 errors | 含已确认补齐的 Step 9 内容/结构占位符区分检查 |
+
+- 仓库级文档检查：`uv run --script .github/scripts/check_docs.py` 全仓通过，0 issues。
